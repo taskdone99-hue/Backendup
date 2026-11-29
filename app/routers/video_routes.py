@@ -52,17 +52,27 @@ videos_router = APIRouter(
 )
 
 
-def _get_owned_video_or_404(
-    db: Session, video_id: int, current_user: models.User
+
+def _get_owned_video_by_uid_or_404(
+    db: Session, video_uid: str, current_user: models.User
 ) -> models.Reel:
-    video = db.query(models.Reel).filter(models.Reel.id == video_id).first()
+    video = (
+        db.query(models.Reel)
+        .filter(models.Reel.video_uid == video_uid)
+        .first()
+    )
     if video is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Video not found",
+        )
     if video.user_id != current_user.id:
         raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="You can only manage your own videos"
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only manage your own videos",
         )
     return video
+
 
 
 from app.routers.content_routes import _to_reel_detail
@@ -246,19 +256,23 @@ def add_collaborator(
     return schemas.CollaboratorsResponse(message="Collaborator added", collaborators=collaborators)
 
 
-@router.put("/{video_id}/revenue-split", response_model=schemas.RevenueSplitResponse)
+
+@videos_router.put(
+    "/uid/{video_uid}/revenue-split",
+    response_model=schemas.RevenueSplitResponse,
+)
+
+@videos_router.put(
+    "/{video_id}/revenue-split",
+    response_model=schemas.RevenueSplitResponse,
+)
 def update_revenue_split(
     video_id: int,
     payload: schemas.RevenueSplitUpdateRequest,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """
-    Replaces the video's entire revenue split in one call. Every entry must
-    be the video's creator or an already-tagged collaborator (add them via
-    POST /api/videos/:id/collaborators first) — this stops revenue being
-    routed to someone with no credited involvement in the video.
-    """
+    """Replace the video's entire revenue split using its numeric ID."""
     video = _get_owned_video_or_404(db, video_id, current_user)
 
     collaborator_ids = {
@@ -268,6 +282,7 @@ def update_revenue_split(
         .all()
     }
     allowed_ids = collaborator_ids | {video.user_id}
+
     for entry in payload.splits:
         if entry.user_id not in allowed_ids:
             raise HTTPException(
@@ -281,12 +296,16 @@ def update_revenue_split(
     db.query(models.ReelRevenueShare).filter(
         models.ReelRevenueShare.reel_id == video_id
     ).delete(synchronize_session=False)
+
     for entry in payload.splits:
         db.add(
             models.ReelRevenueShare(
-                reel_id=video_id, user_id=entry.user_id, percentage=entry.percentage
+                reel_id=video_id,
+                user_id=entry.user_id,
+                percentage=entry.percentage,
             )
         )
+
     db.commit()
 
     splits = (
@@ -294,12 +313,78 @@ def update_revenue_split(
         .filter(models.ReelRevenueShare.reel_id == video_id)
         .all()
     )
+
     return schemas.RevenueSplitResponse(
         message="Revenue split updated",
         splits=[
-            schemas.RevenueShareOut(user_id=s.user_id, percentage=s.percentage) for s in splits
+            schemas.RevenueShareOut(
+                user_id=s.user_id,
+                percentage=s.percentage,
+            )
+            for s in splits
         ],
     )
+
+def update_revenue_split_by_uid(
+    video_uid: str,
+    payload: schemas.RevenueSplitUpdateRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Replace the revenue split using the video's public UID."""
+    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
+    video_id = video.id
+
+    collaborator_ids = {
+        row[0]
+        for row in db.query(models.ReelCollaborator.user_id)
+        .filter(models.ReelCollaborator.reel_id == video_id)
+        .all()
+    }
+    allowed_ids = collaborator_ids | {video.user_id}
+
+    for entry in payload.splits:
+        if entry.user_id not in allowed_ids:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"User {entry.user_id} must be the creator or a tagged "
+                    "collaborator before getting a revenue share"
+                ),
+            )
+
+    db.query(models.ReelRevenueShare).filter(
+        models.ReelRevenueShare.reel_id == video_id
+    ).delete(synchronize_session=False)
+
+    for entry in payload.splits:
+        db.add(
+            models.ReelRevenueShare(
+                reel_id=video_id,
+                user_id=entry.user_id,
+                percentage=entry.percentage,
+            )
+        )
+
+    db.commit()
+
+    splits = (
+        db.query(models.ReelRevenueShare)
+        .filter(models.ReelRevenueShare.reel_id == video_id)
+        .all()
+    )
+
+    return schemas.RevenueSplitResponse(
+        message="Revenue split updated",
+        splits=[
+            schemas.RevenueShareOut(
+                user_id=s.user_id,
+                percentage=s.percentage,
+            )
+            for s in splits
+        ],
+    )
+
 
 
 # ==========================================================================
