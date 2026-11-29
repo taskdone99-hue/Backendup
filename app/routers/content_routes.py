@@ -1127,9 +1127,11 @@ def get_reels_home_feed(
     muted_ids = set(muted_user_ids(db, current_user.id, for_stories=False))
     author_ids = [uid for uid in author_ids if uid not in muted_ids]
     query = db.query(models.Reel).filter(
-        models.Reel.user_id.in_(author_ids),
-        visible_reels_clause(db, current_user.id),
-    )
+    models.Reel.user_id.in_(author_ids),
+    visible_reels_clause(db, current_user.id),
+    models.Reel.upload_status == "PUBLISHED",
+    models.Reel.video_url.isnot(None),
+)
     query = _exclude_not_interested(
         query, db, current_user.id, "reel", models.Reel.id
     )
@@ -1154,7 +1156,11 @@ def get_reels_feed(
     viewer_id = current_user.id if current_user else None
     query = db.query(models.Reel).join(models.User, models.Reel.user_id == models.User.id)
     query = query.filter(_visible_authors_clause(db, viewer_id))
-    query = query.filter(visible_reels_clause(db, viewer_id))
+    query = query.filter(
+        visible_reels_clause(db, viewer_id),
+        models.Reel.upload_status == "PUBLISHED",
+        models.Reel.video_url.isnot(None),
+    )
     query = _exclude_not_interested(
         query, db, viewer_id, "reel", models.Reel.id
     )
@@ -1214,8 +1220,12 @@ def get_trending_reels(
         .outerjoin(likes_subq, models.Reel.id == likes_subq.c.reel_id)
         .outerjoin(watch_subq, models.Reel.id == watch_subq.c.reel_id)
         .filter(score > 0)
-        .filter(_visible_authors_clause(db, viewer_id))
-        .filter(visible_reels_clause(db, viewer_id))
+.filter(_visible_authors_clause(db, viewer_id))
+.filter(
+    visible_reels_clause(db, viewer_id),
+    models.Reel.upload_status == "PUBLISHED",
+    models.Reel.video_url.isnot(None),
+)
         .order_by(score.desc(), models.Reel.created_at.desc())
     )
     query = _exclude_not_interested(
