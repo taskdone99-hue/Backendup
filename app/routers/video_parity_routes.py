@@ -9,7 +9,7 @@ from app import models
 from app.auth import get_current_user
 from app.database import get_db
 from app.services import tag_service
-from app.routers.long_video_routes import _out
+from app.routers.long_video_routes import _out, delete_video as _delete_video_by_id
 
 router = APIRouter(tags=["Videos", "Video Insights"])
 
@@ -20,6 +20,14 @@ def _video(db: Session, video_id: int):
         raise HTTPException(404, "Video not found")
     return row
 
+
+
+
+def _video_by_uid(db: Session, video_uid: str):
+    row = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    if row is None:
+        raise HTTPException(404, "Video not found")
+    return row
 
 def _owned(db: Session, video_id: int, user):
     row = _video(db, video_id)
@@ -89,6 +97,45 @@ def unsave_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_
     hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
     return {"message": "Video unsaved", "video_id": video_id, "saved": False,
             "saves_count": None if hidden else count, "save_count_hidden": hidden}
+
+
+# Public UID endpoints for long-form Video records (not Reel records).
+@router.post("/api/videos/uid/{video_uid}/save", status_code=201)
+def save_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    if video.visibility != "public" and video.user_id != user.id:
+        raise HTTPException(404, "Video not found")
+    saved = db.query(models.VideoSavedItem).filter_by(video_id=video.id, user_id=user.id).first()
+    if saved is None:
+        db.add(models.VideoSavedItem(video_id=video.id, user_id=user.id))
+        db.commit()
+    count = db.query(models.VideoSavedItem).filter_by(video_id=video.id).count()
+    hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
+    return {"message": "Video saved", "video_uid": video_uid, "video_id": video.id,
+            "saved": True, "saves_count": None if hidden else count,
+            "save_count_hidden": hidden}
+
+
+@router.delete("/api/videos/uid/{video_uid}/save")
+def unsave_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    saved = db.query(models.VideoSavedItem).filter_by(video_id=video.id, user_id=user.id).first()
+    if saved is not None:
+        db.delete(saved)
+        db.commit()
+    count = db.query(models.VideoSavedItem).filter_by(video_id=video.id).count()
+    hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
+    return {"message": "Video unsaved", "video_uid": video_uid, "video_id": video.id,
+            "saved": False, "saves_count": None if hidden else count,
+            "save_count_hidden": hidden}
+
+
+@router.delete("/api/videos/uid/{video_uid}")
+def delete_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    if video.user_id != user.id:
+        raise HTTPException(403, "You can only delete your own videos")
+    return _delete_video_by_id(video.id, db, user)
 
 
 class VideoTagIn(BaseModel):
