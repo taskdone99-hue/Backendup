@@ -128,6 +128,7 @@ app.include_router(content_routes.router)
 app.include_router(content_search_routes.router)
 app.include_router(content_routes.reels_router)
 app.include_router(content_routes.video_uid_remix_router)  # UID-based video remix APIs
+app.include_router(content_routes.videos_feed_router)
 app.include_router(watch_routes.router)
 app.include_router(comment_routes.router)
 app.include_router(video_parity_routes.router)  # Static Video routes before /{video_id}
