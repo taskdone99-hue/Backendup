@@ -42,6 +42,7 @@ from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_bl
 
 router = APIRouter(prefix="/api/posts", tags=["posts"])
 reels_router = APIRouter(prefix="/api/reels", tags=["reels"])
+video_uid_remix_router = APIRouter(prefix="/api/videos/uid", tags=["Videos"])
 
 
 # ---- internal helpers ----
@@ -220,6 +221,14 @@ def _get_reel_or_404(db: Session, reel_id: int) -> models.Reel:
     reel = db.query(models.Reel).filter(models.Reel.id == reel_id).first()
     if reel is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reel not found")
+    return reel
+
+
+def _get_reel_by_video_uid_or_404(db: Session, video_uid: str) -> models.Reel:
+    """Resolve the shared Reel/video-content row by its public UID."""
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == video_uid).first()
+    if reel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
     return reel
 
 
@@ -1495,16 +1504,35 @@ def remix_reel_audio(
     the same shape as a "use this audio" remix.
     """
     original = _get_reel_or_404(db, reel_id)
+    return _create_audio_remix(db, original, file, caption, current_user)
+
+
+@reels_router.get("/{reel_id}/remixes", response_model=schemas.PaginatedReelDetailResponse)
+def get_reel_remixes(
+    reel_id: int,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """All reels remixed from this one (models.Reel.remixed_from_id), newest
+    first — the "N remixes" list a client shows under a reel's audio/remix
+    button."""
+    original = _get_reel_or_404(db, reel_id)
+    viewer_id = current_user.id if current_user else None
+    return _get_remixes_for_original(db, original, limit, offset, viewer_id)
+
+
+def _create_audio_remix(
+    db: Session,
+    original: models.Reel,
+    file: UploadFile,
+    caption: str | None,
+    current_user: models.User,
+) -> schemas.ReelDetailOut:
+    """Shared implementation for numeric and UID audio-remix endpoints."""
     require_reel_viewable(db, original, current_user.id)
 
-    # If the original doesn't already have a saved Audio row (e.g. it was
-    # uploaded with its own baked-in sound, never explicitly "used" an
-    # existing one), back-fill one now so the remix — and this original —
-    # both point at the same audio_id and show up together under
-    # GET /api/audio/{id}/reels. ASSUMPTION: the audio_url itself is the
-    # original reel's video_url (audio and video aren't stored separately
-    # anywhere in this codebase); flag if a real extracted-audio file is
-    # expected instead.
     if original.audio_id is None:
         audio = models.Audio(
             title=original.title or original.caption or f"Original audio · reel {original.id}",
@@ -1522,9 +1550,7 @@ def remix_reel_audio(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Reels must be a video file"
         )
 
-    # Extract and store the real duration for the remixed reel too.
     duration_seconds = get_video_duration(url)
-
     remix = models.Reel(
         user_id=current_user.id,
         caption=caption,
@@ -1539,28 +1565,92 @@ def remix_reel_audio(
     return _to_reel_detail(db, remix, current_user.id)
 
 
-@reels_router.get("/{reel_id}/remixes", response_model=schemas.PaginatedReelDetailResponse)
-def get_reel_remixes(
-    reel_id: int,
+def _get_remixes_for_original(
+    db: Session,
+    original: models.Reel,
+    limit: int,
+    offset: int,
+    viewer_id: int | None,
+) -> schemas.PaginatedReelDetailResponse:
+    require_reel_viewable(db, original, viewer_id)
+    query = db.query(models.Reel).filter(
+        models.Reel.remixed_from_id == original.id,
+        visible_reels_clause(db, viewer_id),
+    )
+    total = query.count()
+    reels = query.order_by(models.Reel.created_at.desc()).offset(offset).limit(limit).all()
+    items = [_to_reel_detail(db, reel, viewer_id) for reel in reels]
+    return schemas.PaginatedReelDetailResponse(
+        total=total, limit=limit, offset=offset, items=items
+    )
+
+
+@reels_router.post(
+    "/uid/{reel_uid}/audio-remix",
+    response_model=schemas.ReelDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def remix_reel_audio_by_uid(
+    reel_uid: str,
+    file: UploadFile,
+    caption: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Create a reel remix using the original reel's public video UID."""
+    original = _get_reel_by_video_uid_or_404(db, reel_uid)
+    return _create_audio_remix(db, original, file, caption, current_user)
+
+
+@reels_router.get(
+    "/uid/{reel_uid}/remixes",
+    response_model=schemas.PaginatedReelDetailResponse,
+)
+def get_reel_remixes_by_uid(
+    reel_uid: str,
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User | None = Depends(get_current_user_optional),
 ):
-    """All reels remixed from this one (models.Reel.remixed_from_id), newest
-    first — the "N remixes" list a client shows under a reel's audio/remix
-    button."""
-    original = _get_reel_or_404(db, reel_id)
+    """List remixes for a reel identified by its public video UID."""
+    original = _get_reel_by_video_uid_or_404(db, reel_uid)
     viewer_id = current_user.id if current_user else None
-    require_reel_viewable(db, original, viewer_id)
+    return _get_remixes_for_original(db, original, limit, offset, viewer_id)
 
-    query = db.query(models.Reel).filter(
-        models.Reel.remixed_from_id == reel_id, visible_reels_clause(db, viewer_id)
-    )
-    total = query.count()
-    reels = query.order_by(models.Reel.created_at.desc()).offset(offset).limit(limit).all()
-    items = [_to_reel_detail(db, r, viewer_id) for r in reels]
-    return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
+
+@video_uid_remix_router.post(
+    "/{video_uid}/audio-remix",
+    response_model=schemas.ReelDetailOut,
+    status_code=status.HTTP_201_CREATED,
+)
+def remix_video_audio_by_uid(
+    video_uid: str,
+    file: UploadFile,
+    caption: str | None = Form(default=None),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Video alias for audio remix; resolves the same shared Reel row by UID."""
+    original = _get_reel_by_video_uid_or_404(db, video_uid)
+    return _create_audio_remix(db, original, file, caption, current_user)
+
+
+@video_uid_remix_router.get(
+    "/{video_uid}/remixes",
+    response_model=schemas.PaginatedReelDetailResponse,
+)
+def get_video_remixes_by_uid(
+    video_uid: str,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """Video alias for listing remixes of the shared video-content row."""
+    original = _get_reel_by_video_uid_or_404(db, video_uid)
+    viewer_id = current_user.id if current_user else None
+    return _get_remixes_for_original(db, original, limit, offset, viewer_id)
 
 
 @reels_router.post("/{reel_id}/save", response_model=schemas.MessageResponse)
