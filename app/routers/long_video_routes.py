@@ -176,6 +176,15 @@ def _owned(db: Session, video_id: int, user: models.User) -> models.Video:
     return row
 
 
+def _owned_by_uid(db: Session, video_uid: str, user: models.User) -> models.Video:
+    row = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Video not found")
+    if row.user_id != user.id:
+        raise HTTPException(status_code=403, detail="You can only manage your own videos")
+    return row
+
+
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_video(
     file: UploadFile = File(..., description="Upload a horizontal video up to 7 minutes (MP4 recommended)"),
@@ -377,6 +386,36 @@ def get_video(
     row = db.query(models.Video).filter(models.Video.id == video_id).first()
     if row is None or (row.visibility == "private" and row.user_id != current_user.id):
         raise HTTPException(status_code=404, detail="Video not found")
+    return _out(row, db, current_user.id)
+
+
+@router.patch("/uid/{video_uid}")
+@router.put("/uid/{video_uid}")
+def update_video_by_uid(
+    video_uid: str,
+    payload: VideoUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    row = _owned_by_uid(db, video_uid, current_user)
+    updates = payload.model_dump(exclude_unset=True)
+    coordinates = updates.pop("location_coordinates", None)
+
+    if "editor_state" in updates and updates["editor_state"] is not None:
+        updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
+
+    for key, value in updates.items():
+        setattr(row, key, value)
+
+    if coordinates is not None:
+        row.location_latitude = coordinates.get("latitude")
+        row.location_longitude = coordinates.get("longitude")
+
+    if "location_name" in updates:
+        row.location = updates["location_name"]
+
+    db.commit()
+    db.refresh(row)
     return _out(row, db, current_user.id)
 
 
