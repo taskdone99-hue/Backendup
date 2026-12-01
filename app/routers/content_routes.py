@@ -1318,11 +1318,41 @@ async def update_reel(
 
     if "caption" in updates:
         reel.caption = updates["caption"]
+    if "title" in updates:
+        reel.title = updates["title"]
     if "source" in updates and updates["source"] is not None:
         reel.source = updates["source"]
 
+    if "language" in updates:
+        language = updates["language"]
+        reel.language = language.strip() if language else None
+
+    if "hashtags" in updates:
+        reel.hashtags = updates["hashtags"]
+
     if "ai_generated" in updates and updates["ai_generated"] is not None:
         reel.ai_generated = updates["ai_generated"]
+
+    enum_fields = {
+        "audience": "audience",
+        "age_restriction": "age_restriction",
+        "visibility": "visibility",
+    }
+    for payload_field, model_field in enum_fields.items():
+        if payload_field in updates and updates[payload_field] is not None:
+            reel_value = updates[payload_field]
+            setattr(reel, model_field, reel_value.value)
+
+    boolean_fields = (
+        "comments_enabled",
+        "hide_like_count",
+        "hide_comments",
+        "remixing_enabled",
+        "downloads_enabled",
+    )
+    for field in boolean_fields:
+        if field in updates and updates[field] is not None:
+            setattr(reel, field, updates[field])
 
     if "editor_state" in updates:
         reel.editor_state = editor_state_service.check_object(updates["editor_state"])
@@ -1363,6 +1393,25 @@ async def update_reel(
     await tag_service.notify_new_tags(db, "reel", reel.id, current_user, new_tags)
     db.refresh(reel)
     return _to_reel_detail(db, reel, current_user.id)
+
+
+@reels_router.put("/uid/{reel_uid}/metadata", response_model=schemas.ReelDetailOut)
+async def update_reel_metadata_by_uid(
+    reel_uid: str,
+    payload: schemas.ReelUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Update editable Reel fields using its public UID."""
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+
+    if reel.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only update your own reels",
+        )
+
+    return await update_reel(reel.id, payload, db, current_user)
 
 
 @reels_router.delete("/{reel_id}", response_model=schemas.MessageResponse)

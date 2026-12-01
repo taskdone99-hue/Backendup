@@ -884,18 +884,41 @@ class PostUpdate(BaseModel):
 
 
 class ReelUpdate(BaseModel):
-    """PUT /api/reels/{reel_id}: update editable Reel Info fields.
-
-    Omitted fields remain unchanged; nullable fields sent as null are cleared.
-    The uploaded video itself is not replaced by this endpoint.
-    """
+    """Update editable Reel information. Omitted fields remain unchanged."""
     caption: str | None = Field(default=None, max_length=2200)
+    title: str | None = Field(default=None, max_length=150)
     source: str | None = Field(default=None, pattern="^(gallery|camera)$")
     audio_id: int | None = Field(default=None, ge=1)
     tag_user_ids: list[int] | None = None
     location: LocationIn | None = None
+    language: str | None = Field(default=None, max_length=50)
+    hashtags: list[str] | None = Field(default=None, max_length=30)
     ai_generated: bool | None = None
     editor_state: dict[str, Any] | None = None
+
+    audience: ReelAudience | None = None
+    age_restriction: ReelAgeRestriction | None = None
+    visibility: ReelVisibility | None = None
+
+    comments_enabled: bool | None = None
+    hide_like_count: bool | None = None
+    hide_comments: bool | None = None
+    remixing_enabled: bool | None = None
+    downloads_enabled: bool | None = None
+
+    @field_validator("hashtags")
+    @classmethod
+    def normalize_hashtags(cls, values):
+        if values is None:
+            return None
+        result = []
+        for value in values:
+            tag = value.strip().lstrip("#").strip()
+            if tag and tag not in result:
+                result.append(tag)
+        if len(result) > 30:
+            raise ValueError("A maximum of 30 hashtags is allowed")
+        return result
 
     @field_validator("caption")
     @classmethod
@@ -1165,6 +1188,7 @@ class CollaboratorOut(BaseModel):
 
 class ReelDetailOut(ReelOut):
     title: str | None = None
+    hashtags: list[str] = Field(default_factory=list)
     remixed_from_id: int | None = None
     user: UserSummaryOut | None = None
     likes_count: int | None = Field(
