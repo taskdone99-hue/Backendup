@@ -99,6 +99,174 @@ def unsave_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_
             "saves_count": None if hidden else count, "save_count_hidden": hidden}
 
 
+# Get a single long video by UID
+@router.get("/api/videos/uid/{video_uid}")
+def get_video_by_uid(
+    video_uid: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    video = _video_by_uid(db, video_uid)
+
+    if video.visibility == "private" and video.user_id != user.id:
+        raise HTTPException(404, "Video not found")
+
+    return _out(video, db, user.id)
+
+
+# Get all videos saved by the logged-in user
+@router.get("/api/videos/saved")
+def get_saved_videos(
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    query = (
+        db.query(models.Video)
+        .join(
+            models.VideoSavedItem,
+            models.VideoSavedItem.video_id == models.Video.id,
+        )
+        .filter(
+            models.VideoSavedItem.user_id == user.id,
+            (
+                (models.Video.visibility == "public")
+                | (models.Video.user_id == user.id)
+            ),
+        )
+    )
+
+    total = query.count()
+
+    rows = (
+        query
+        .order_by(
+            models.VideoSavedItem.created_at.desc(),
+            models.Video.id.desc(),
+        )
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [_out(row, db, user.id) for row in rows],
+    }
+
+
+# Like a long video using UID
+@router.post("/api/videos/uid/{video_uid}/like")
+def like_video_by_uid(
+    video_uid: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    video = _video_by_uid(db, video_uid)
+
+    if video.visibility != "public" and video.user_id != user.id:
+        raise HTTPException(404, "Video not found")
+
+    row = db.query(models.VideoLike).filter_by(
+        video_id=video.id,
+        user_id=user.id,
+    ).first()
+
+    if row is None:
+        db.add(models.VideoLike(video_id=video.id, user_id=user.id))
+        db.commit()
+
+    count = db.query(models.VideoLike).filter_by(
+        video_id=video.id
+    ).count()
+
+    return {
+        "message": "Video liked",
+        "video_uid": video_uid,
+        "video_id": video.id,
+        "liked": True,
+        "likes_count": count,
+    }
+
+
+# Unlike a long video using UID
+@router.delete("/api/videos/uid/{video_uid}/like")
+def unlike_video_by_uid(
+    video_uid: str,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    video = _video_by_uid(db, video_uid)
+
+    if video.visibility != "public" and video.user_id != user.id:
+        raise HTTPException(404, "Video not found")
+
+    row = db.query(models.VideoLike).filter_by(
+        video_id=video.id,
+        user_id=user.id,
+    ).first()
+
+    if row is not None:
+        db.delete(row)
+        db.commit()
+
+    count = db.query(models.VideoLike).filter_by(
+        video_id=video.id
+    ).count()
+
+    return {
+        "message": "Video unliked",
+        "video_uid": video_uid,
+        "video_id": video.id,
+        "liked": False,
+        "likes_count": count,
+    }
+
+
+# Get likes of a long video using UID
+@router.get("/api/videos/uid/{video_uid}/likes")
+def list_video_likes_by_uid(
+    video_uid: str,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user),
+):
+    video = _video_by_uid(db, video_uid)
+
+    if video.visibility != "public" and video.user_id != user.id:
+        raise HTTPException(404, "Video not found")
+
+    query = db.query(models.VideoLike).filter_by(video_id=video.id)
+
+    total = query.count()
+
+    rows = (
+        query
+        .order_by(models.VideoLike.created_at.desc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+
+    return {
+        "video_uid": video_uid,
+        "video_id": video.id,
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [
+            {
+                "user_id": row.user_id,
+                "created_at": row.created_at,
+            }
+            for row in rows
+        ],
+    }
+
 # Public UID endpoints for long-form Video records (not Reel records).
 @router.post("/api/videos/uid/{video_uid}/save", status_code=201)
 def save_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
@@ -119,6 +287,9 @@ def save_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depend
 @router.delete("/api/videos/uid/{video_uid}/save")
 def unsave_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
+
+    if video.visibility != "public" and video.user_id != user.id:
+        raise HTTPException(404, "Video not found")
     saved = db.query(models.VideoSavedItem).filter_by(video_id=video.id, user_id=user.id).first()
     if saved is not None:
         db.delete(saved)

@@ -1764,3 +1764,28 @@ def remove_reel_tag(
 
 # Long-video feed/save/unsave/delete are implemented in video_parity_routes.py.
 # Keep video_uid_remix_router here only for Reel audio-remix aliases.
+
+
+# UID-based Reel save/unsave endpoints
+@reels_router.post("/uid/{reel_uid}/save", response_model=schemas.MessageResponse)
+def save_reel_by_uid(
+    reel_uid: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    require_reel_viewable(db, reel, current_user.id)
+    _save_target(db, current_user.id, models.SavedItemType.reel, reel.id)
+    return schemas.MessageResponse(message="Reel saved")
+
+
+@reels_router.delete("/uid/{reel_uid}/save", response_model=schemas.MessageResponse)
+def unsave_reel_by_uid(
+    reel_uid: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    require_reel_viewable(db, reel, current_user.id)
+    _unsave_target(db, current_user.id, models.SavedItemType.reel, reel.id)
+    return schemas.MessageResponse(message="Reel unsaved")

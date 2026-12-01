@@ -654,3 +654,212 @@ def get_reel_likes(
             ).first() is not None
         items.append(summary)
     return schemas.PaginatedLikesResponse(total=total, limit=limit, offset=offset, items=items)
+
+
+# ==========================================================================
+# UID-based Reel engagement endpoints
+# ==========================================================================
+
+def _get_reel_by_uid_or_404(db: Session, reel_uid: str) -> models.Reel:
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == reel_uid).first()
+    if reel is None:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    return reel
+
+
+@router.post("/api/reels/uid/{reel_uid}/like",
+             response_model=schemas.LikeActionResponse,
+             status_code=status.HTTP_201_CREATED)
+def like_reel_by_uid(
+    reel_uid: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    reel = _get_reel_by_uid_or_404(db, reel_uid)
+    require_reel_viewable(db, reel, current_user.id)
+
+    filters = (
+        models.Like.user_id == current_user.id,
+        models.Like.target_type == models.LikeTargetType.reel,
+        models.Like.target_id == reel.id,
+    )
+    existing = db.query(models.Like).filter(*filters).first()
+
+    if existing is None:
+        existing = models.Like(
+            user_id=current_user.id,
+            target_type=models.LikeTargetType.reel,
+            target_id=reel.id,
+        )
+        db.add(existing)
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()
+            existing = db.query(models.Like).filter(*filters).first()
+        else:
+            db.refresh(existing)
+
+    if existing is None:
+        raise HTTPException(status_code=409, detail="Could not create like")
+
+    count = engagement.likes_count(db, models.LikeTargetType.reel, reel.id)
+    if likes_hidden_from(reel, current_user.id):
+        count = None
+
+    like_out = schemas.LikeOut.model_validate(existing)
+    like_out.user = schemas.UserSummaryOut.model_validate(existing.user)
+    return schemas.LikeActionResponse(message="Liked", like=like_out, likes_count=count)
+
+
+@router.delete("/api/reels/uid/{reel_uid}/like",
+               response_model=schemas.MessageResponse)
+def unlike_reel_by_uid(
+    reel_uid: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    reel = _get_reel_by_uid_or_404(db, reel_uid)
+    require_reel_viewable(db, reel, current_user.id)
+
+    like = db.query(models.Like).filter(
+        models.Like.user_id == current_user.id,
+        models.Like.target_type == models.LikeTargetType.reel,
+        models.Like.target_id == reel.id,
+    ).first()
+
+    if like is not None:
+        db.delete(like)
+        db.commit()
+
+    return schemas.MessageResponse(message="Unliked")
+
+
+@router.get("/api/reels/uid/{reel_uid}/likes",
+            response_model=schemas.PaginatedLikesResponse)
+def get_reel_likes_by_uid(
+    reel_uid: str,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    reel = _get_reel_by_uid_or_404(db, reel_uid)
+    viewer_id = current_user.id if current_user else None
+    require_reel_viewable(db, reel, viewer_id)
+
+    if likes_hidden_from(reel, viewer_id):
+        raise HTTPException(status_code=403, detail="Likes are hidden on this reel")
+
+    query = (
+        db.query(models.User)
+        .join(models.Like, models.Like.user_id == models.User.id)
+        .filter(
+            models.Like.target_type == models.LikeTargetType.reel,
+            models.Like.target_id == reel.id,
+        )
+        .order_by(models.Like.created_at.desc())
+    )
+    total = query.count()
+    users = query.offset(offset).limit(limit).all()
+
+    items = []
+    for user in users:
+        summary = schemas.UserSummaryOut.model_validate(user)
+        if viewer_id is not None and viewer_id != user.id:
+            summary.is_following = db.query(models.Follow).filter(
+                models.Follow.follower_id == viewer_id,
+                models.Follow.following_id == user.id,
+            ).first() is not None
+        items.append(summary)
+
+    return schemas.PaginatedLikesResponse(
+        total=total, limit=limit, offset=offset, items=items
+    )
+
+
+@router.post("/api/reels/uid/{reel_uid}/comments",
+             response_model=schemas.CommentOut,
+             status_code=status.HTTP_201_CREATED)
+async def add_reel_comment_by_uid(
+    reel_uid: str,
+    payload: schemas.CommentCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    reel = _get_reel_by_uid_or_404(db, reel_uid)
+
+    if is_blocked(db, current_user.id, reel.user_id):
+        raise HTTPException(status_code=403, detail="Not found")
+
+    require_reel_viewable(db, reel, current_user.id)
+    require_comments_open(reel)
+    _enforce_owner_comment_settings(db, reel.user_id, current_user.id)
+
+    comment = models.Comment(
+        reel_id=reel.id,
+        user_id=current_user.id,
+        content=payload.content,
+    )
+    db.add(comment)
+    db.commit()
+    db.refresh(comment)
+    await _notify_comment_mentions(db, comment, current_user)
+    return _to_comment_out(db, comment, current_user.id)
+
+
+@router.get("/api/reels/uid/{reel_uid}/comments",
+            response_model=schemas.PaginatedCommentsResponse)
+def get_reel_comments_by_uid(
+    reel_uid: str,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    reel = _get_reel_by_uid_or_404(db, reel_uid)
+    viewer_id = current_user.id if current_user else None
+
+    require_reel_viewable(db, reel, viewer_id)
+    require_comments_visible(reel, viewer_id)
+
+    query = db.query(models.Comment).options(
+        joinedload(models.Comment.user)
+    ).filter(
+        models.Comment.reel_id == reel.id,
+        models.Comment.parent_id.is_(None),
+    )
+    query = _restrict_filtered(query, reel.user_id, viewer_id, db)
+
+    total = query.count()
+    comments = query.order_by(
+        models.Comment.created_at.asc()
+    ).offset(offset).limit(limit).all()
+
+    items = [_to_comment_out(db, comment, viewer_id) for comment in comments]
+    return schemas.PaginatedCommentsResponse(
+        total=total, limit=limit, offset=offset, items=items
+    )
+
+
+@router.post("/api/reels/uid/{reel_uid}/comments/media",
+             response_model=schemas.CommentOut,
+             status_code=status.HTTP_201_CREATED)
+async def add_reel_media_comment_by_uid(
+    reel_uid: str,
+    media: UploadFile = File(...),
+    caption: str = Form(""),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    reel = _get_reel_by_uid_or_404(db, reel_uid)
+
+    if is_blocked(db, current_user.id, reel.user_id):
+        raise HTTPException(status_code=403, detail="Not found")
+
+    require_reel_viewable(db, reel, current_user.id)
+    require_comments_open(reel)
+
+    return await _create_media_comment(
+        db, reel.user_id, None, reel.id, current_user, media, caption
+    )
