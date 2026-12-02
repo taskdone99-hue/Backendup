@@ -690,6 +690,31 @@ def get_follow_requests(
     return schemas.FollowRequestsResponse(items=items)
 
 
+@router.get("/api/follow-requests/sent", response_model=schemas.SentFollowRequestsResponse)
+def get_sent_follow_requests(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Pending requests the current user has sent to private accounts."""
+    requests = (
+        db.query(models.FollowRequest)
+        .filter(models.FollowRequest.requester_id == current_user.id)
+        .order_by(models.FollowRequest.created_at.desc())
+        .all()
+    )
+    items = []
+    for r in requests:
+        target_summary = schemas.UserSummaryOut.model_validate(r.target)
+        target_summary.is_following = _is_following(db, current_user.id, r.target_id)
+        target_summary.is_followed_by = _is_following(db, r.target_id, current_user.id)
+        items.append(
+            schemas.SentFollowRequestOut(
+                id=r.id, target=target_summary, created_at=r.created_at
+            )
+        )
+    return schemas.SentFollowRequestsResponse(items=items)
+
+
 def _get_follow_request_or_404(db: Session, request_id: int) -> models.FollowRequest:
     req = db.query(models.FollowRequest).filter(models.FollowRequest.id == request_id).first()
     if req is None:
@@ -739,6 +764,24 @@ async def accept_follow_request(
         )
 
     return schemas.FollowStatusResponse(message="Follow request accepted", following=True)
+
+
+@router.delete("/api/follow-requests/{request_id}", response_model=schemas.MessageResponse)
+def cancel_follow_request(
+    request_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Cancel a follow request the current user sent (the requester only)."""
+    req = _get_follow_request_or_404(db, request_id)
+    if req.requester_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only cancel your own follow requests",
+        )
+    db.delete(req)
+    db.commit()
+    return schemas.MessageResponse(message="Follow request cancelled")
 
 
 @router.post("/api/follow-requests/{request_id}/reject", response_model=schemas.MessageResponse)
