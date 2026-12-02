@@ -53,23 +53,6 @@ videos_router = APIRouter(
 
 
 
-def _get_owned_video_or_404(
-    db: Session, video_id: int, current_user: models.User
-) -> models.Reel:
-    video = db.query(models.Reel).filter(models.Reel.id == video_id).first()
-    if video is None:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Video not found",
-        )
-    if video.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You can only manage your own videos",
-        )
-    return video
-
-
 def _get_owned_video_by_uid_or_404(
     db: Session, video_uid: str, current_user: models.User
 ) -> models.Reel:
@@ -90,6 +73,24 @@ def _get_owned_video_by_uid_or_404(
         )
     return video
 
+
+
+def _get_owned_video_or_404(
+    db: Session, video_id: int, current_user: models.User
+) -> models.Reel:
+    """Numeric-id twin of _get_owned_video_by_uid_or_404 (404 / 403 rules identical)."""
+    video = db.query(models.Reel).filter(models.Reel.id == video_id).first()
+    if video is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Video not found",
+        )
+    if video.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only manage your own videos",
+        )
+    return video
 
 
 from app.routers.content_routes import _to_reel_detail
@@ -231,6 +232,11 @@ def update_video_metadata(
     return _to_reel_detail(db, video, current_user.id)
 
 
+@videos_router.post(
+    "/{video_id}/collaborators",
+    response_model=schemas.CollaboratorsResponse,
+    status_code=status.HTTP_201_CREATED,
+)
 @router.post(
     "/{video_id}/collaborators",
     response_model=schemas.CollaboratorsResponse,
@@ -727,6 +733,56 @@ def delete_video_schedule(
 
 
 # ==========================================================================
+# UID wrappers for published items (same behaviour as the numeric routes)
+# language / audience / schedule / engagement-settings by UID are served by
+# upload_uid_settings_routes (pre-publish), so they are not repeated here.
+# ==========================================================================
+
+@videos_router.put("/uid/{video_uid}/metadata", response_model=schemas.ReelDetailOut)
+def update_video_metadata_by_uid(
+    video_uid: str,
+    payload: schemas.VideoMetadataUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
+    return update_video_metadata(video.id, payload, db, current_user)
+
+
+@videos_router.put("/uid/{video_uid}/ai-content", response_model=schemas.VideoAIContentResponse)
+def update_video_ai_content_by_uid(
+    video_uid: str,
+    payload: schemas.VideoAIContentUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
+    return update_video_ai_content(video.id, payload, db, current_user)
+
+
+@videos_router.put("/uid/{video_uid}/age-restriction", response_model=schemas.VideoAgeRestrictionResponse)
+def update_video_age_restriction_by_uid(
+    video_uid: str,
+    payload: schemas.VideoAgeRestrictionUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
+    return update_video_age_restriction(video.id, payload, db, current_user)
+
+
+@videos_router.put("/uid/{video_uid}/visibility", response_model=schemas.VideoVisibilityResponse)
+def update_video_visibility_by_uid(
+    video_uid: str,
+    payload: schemas.VideoVisibilityUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
+    return update_video_visibility(video.id, payload, db, current_user)
+
+
+# ==========================================================================
 # Additional Krizil upload-page workflows: captions, drafts, comment-to-DM
 # ==========================================================================
 
@@ -819,135 +875,6 @@ def delete_reel_captions(
             (STATIC_ROOT / url.split("/static/", 1)[-1]).unlink(missing_ok=True)
     except OSError:
         pass
-    return None
-
-
-
-
-@videos_router.post(
-    "/uid/{video_uid}/captions",
-    response_model=schemas.ReelCaptionTrackOut,
-    status_code=status.HTTP_201_CREATED,
-)
-def upload_reel_captions_by_uid(
-    video_uid: str,
-    file: UploadFile,
-    language: str = Form(..., min_length=2, max_length=50),
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    """Upload or replace an SRT/VTT caption track using the video UID."""
-    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
-
-    filename = (file.filename or "").lower()
-    extension = Path(filename).suffix
-    if extension not in {".srt", ".vtt"}:
-        raise HTTPException(status_code=400, detail="Caption file must use .srt or .vtt format")
-
-    raw = file.file.read(5 * 1024 * 1024 + 1)
-    if not raw:
-        raise HTTPException(status_code=400, detail="Caption file is empty")
-    if len(raw) > 5 * 1024 * 1024:
-        raise HTTPException(status_code=400, detail="Caption file exceeds 5 MB")
-
-    try:
-        decoded = raw.decode("utf-8-sig")
-    except UnicodeDecodeError:
-        raise HTTPException(status_code=400, detail="Caption file must be UTF-8 text")
-
-    if extension == ".vtt" and not decoded.lstrip().startswith("WEBVTT"):
-        raise HTTPException(status_code=400, detail="VTT files must start with WEBVTT")
-
-    canonical_language = language.strip()
-    if not canonical_language:
-        raise HTTPException(status_code=400, detail="language is required")
-
-    folder = STATIC_ROOT / "captions"
-    folder.mkdir(parents=True, exist_ok=True)
-    filename_out = f"{uuid.uuid4().hex}{extension}"
-    (folder / filename_out).write_bytes(raw)
-    url = _public_url(f"captions/{filename_out}")
-
-    track = db.query(models.ReelCaptionTrack).filter(
-        models.ReelCaptionTrack.reel_id == video.id,
-        models.ReelCaptionTrack.language == canonical_language,
-    ).first()
-
-    if track is None:
-        track = models.ReelCaptionTrack(
-            reel_id=video.id,
-            language=canonical_language,
-            format=extension[1:],
-            file_url=url,
-        )
-        db.add(track)
-    else:
-        old_url = track.file_url
-        track.format = extension[1:]
-        track.file_url = url
-        try:
-            old_path = (
-                STATIC_ROOT / old_url.split("/static/", 1)[-1]
-                if "/static/" in old_url else None
-            )
-            if old_path:
-                old_path.unlink(missing_ok=True)
-        except OSError:
-            pass
-
-    db.commit()
-    db.refresh(track)
-    return track
-
-
-@videos_router.get(
-    "/uid/{video_uid}/captions",
-    response_model=schemas.ReelCaptionTracksResponse,
-)
-def list_reel_captions_by_uid(
-    video_uid: str,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
-    items = (
-        db.query(models.ReelCaptionTrack)
-        .filter(models.ReelCaptionTrack.reel_id == video.id)
-        .order_by(models.ReelCaptionTrack.language.asc())
-        .all()
-    )
-    return schemas.ReelCaptionTracksResponse(items=items)
-
-
-@videos_router.delete(
-    "/uid/{video_uid}/captions/{caption_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
-)
-def delete_reel_captions_by_uid(
-    video_uid: str,
-    caption_id: int,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
-    track = db.query(models.ReelCaptionTrack).filter(
-        models.ReelCaptionTrack.id == caption_id,
-        models.ReelCaptionTrack.reel_id == video.id,
-    ).first()
-
-    if track is None:
-        raise HTTPException(status_code=404, detail="Caption track not found")
-
-    url = track.file_url
-    db.delete(track)
-    db.commit()
-
-    try:
-        if "/static/" in url:
-            (STATIC_ROOT / url.split("/static/", 1)[-1]).unlink(missing_ok=True)
-    except OSError:
-        pass
-
     return None
 
 
@@ -1096,119 +1023,3 @@ def get_comment_dm_automation(
 ):
     _owned_automation_video(db, video_id, current_user)
     return db.query(models.ReelCommentDMAutomation).filter(models.ReelCommentDMAutomation.reel_id == video_id).first()
-
-
-# UID-based upload settings endpoints
-@videos_router.put(
-    "/uid/{video_uid}/metadata",
-    response_model=schemas.ReelDetailOut,
-)
-def update_video_metadata_by_uid(
-    video_uid: str,
-    payload: schemas.VideoMetadataUpdate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
-    updates = payload.model_dump(exclude_unset=True)
-
-    if "title" in updates:
-        video.title = updates["title"]
-    if "description" in updates:
-        video.caption = updates["description"]
-    if "editor_state" in updates:
-        video.editor_state = editor_state_service.check_object(updates["editor_state"])
-
-    if "location" in updates:
-        location = updates["location"]
-        if location is None:
-            video.location_name = None
-            video.location_latitude = None
-            video.location_longitude = None
-            video.location_id = None
-        else:
-            loc_row = find_or_create_location(
-                db,
-                name=location["name"],
-                latitude=location.get("latitude"),
-                longitude=location.get("longitude"),
-            )
-            video.location_name = loc_row.name
-            video.location_latitude = loc_row.latitude
-            video.location_longitude = loc_row.longitude
-            video.location_id = loc_row.id
-
-    db.commit()
-    db.refresh(video)
-    return _to_reel_detail(db, video, current_user.id)
-
-
-@videos_router.put(
-    "/uid/{video_uid}/ai-content",
-    response_model=schemas.VideoAIContentResponse,
-)
-def update_video_ai_content_by_uid(
-    video_uid: str,
-    payload: schemas.VideoAIContentUpdate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
-    video.ai_generated = payload.ai_generated
-    db.commit()
-
-    return schemas.VideoAIContentResponse(
-        message="AI-generated content setting updated",
-        video_id=video.id,
-        ai_generated=video.ai_generated,
-        video=_detail(db, video, current_user),
-    )
-
-
-@videos_router.put(
-    "/uid/{video_uid}/age-restriction",
-    response_model=schemas.VideoAgeRestrictionResponse,
-)
-def update_video_age_restriction_by_uid(
-    video_uid: str,
-    payload: schemas.VideoAgeRestrictionUpdate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
-    video.age_restriction = (
-        payload.age_restriction.value
-        if payload.age_restriction is not None
-        else None
-    )
-    db.commit()
-    db.refresh(video)
-
-    return schemas.VideoAgeRestrictionResponse(
-        message="Age restriction updated",
-        video_id=video.id,
-        age_restriction=video.age_restriction,
-        video=_detail(db, video, current_user),
-    )
-
-
-@videos_router.put(
-    "/uid/{video_uid}/visibility",
-    response_model=schemas.VideoVisibilityResponse,
-)
-def update_video_visibility_by_uid(
-    video_uid: str,
-    payload: schemas.VideoVisibilityUpdate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
-    video.visibility = payload.visibility.value
-    db.commit()
-
-    return schemas.VideoVisibilityResponse(
-        message="Visibility updated",
-        video_id=video.id,
-        visibility=video.visibility,
-        video=_detail(db, video, current_user),
-    )

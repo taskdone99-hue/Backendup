@@ -1023,6 +1023,13 @@ async def _create_and_dispatch_message(
     db.refresh(message)
 
     my_participant = _get_participant_or_403(db, conversation_id, current_user.id)
+    # Replying inside a message request accepts it: without this, a user whose
+    # row is still `pending` (e.g. the other side messaged first and this user
+    # answered through the existing thread) stays stuck in /requests and never
+    # reaches /conversations even after they have sent a message.
+    if my_participant.status == models.ParticipantStatus.pending:
+        my_participant.status = models.ParticipantStatus.accepted
+        db.commit()
     if mark_sender_read:
         my_participant.last_read_message_id = message.id
         db.commit()
