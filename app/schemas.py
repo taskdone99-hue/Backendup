@@ -474,6 +474,27 @@ class FollowRequestOut(BaseModel):
 class FollowRequestsResponse(BaseModel):
     items: list[FollowRequestOut]
 
+class SentFollowRequestOut(BaseModel):
+    id: int
+    target: UserSummaryOut
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class SentFollowRequestsResponse(BaseModel):
+    items: list[SentFollowRequestOut]
+class SentFollowRequestOut(BaseModel):
+    """A follow request the current user sent to a private account (still pending)."""
+    id: int
+    target: UserSummaryOut
+    created_at: datetime
+
+
+class SentFollowRequestsResponse(BaseModel):
+    items: list[SentFollowRequestOut]
+
 
 class PaginatedUsersResponse(BaseModel):
     total: int
