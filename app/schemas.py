@@ -3,13 +3,13 @@ from __future__ import annotations
 import os
 import re
 from datetime import date, datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
 import phonenumbers
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
 
 from app.services import admob_service, chat_option_service
-from app.services.video_settings_service import normalize_language
+from app.services.video_settings_service import normalize_age_restriction, normalize_language
 
 from app.models import (
     DevicePlatform,
@@ -111,6 +111,11 @@ def _validate_dob(dob: date) -> date:
 
 
 # ---- OTP request/verify ----
+
+# Accepts "18+", "18_plus", "All ages", "all_ages", "below_18" (stored as 18_plus / below_18).
+AgeRestrictionInput = Annotated[
+    ReelAgeRestriction | None, BeforeValidator(normalize_age_restriction)
+]
 
 class RequestOTPRequest(BaseModel):
     identifier: str = Field(description="Email address or E.164 phone number")
@@ -474,17 +479,7 @@ class FollowRequestOut(BaseModel):
 class FollowRequestsResponse(BaseModel):
     items: list[FollowRequestOut]
 
-class SentFollowRequestOut(BaseModel):
-    id: int
-    target: UserSummaryOut
-    created_at: datetime
 
-    class Config:
-        from_attributes = True
-
-
-class SentFollowRequestsResponse(BaseModel):
-    items: list[SentFollowRequestOut]
 class SentFollowRequestOut(BaseModel):
     """A follow request the current user sent to a private account (still pending)."""
     id: int
@@ -918,7 +913,7 @@ class ReelUpdate(BaseModel):
     editor_state: dict[str, Any] | None = None
 
     audience: ReelAudience | None = None
-    age_restriction: ReelAgeRestriction | None = None
+    age_restriction: AgeRestrictionInput = None
     visibility: ReelVisibility | None = None
 
     comments_enabled: bool | None = None
@@ -1441,7 +1436,7 @@ class VideoAudienceUpdate(BaseModel):
 
 class VideoAgeRestrictionUpdate(BaseModel):
     """PUT /api/videos/:id/age-restriction."""
-    age_restriction: ReelAgeRestriction | None = Field(..., description="18_plus or below_18; null clears the label")
+    age_restriction: AgeRestrictionInput = Field(..., description="18_plus (UI: 18+) or below_18 (UI: All ages); null clears the label")
 
 
 class VideoVisibilityUpdate(BaseModel):
@@ -3295,7 +3290,7 @@ class ReelDraftCreateMetadata(BaseModel):
     language: str | None = Field(default=None, max_length=50)
     ai_generated: bool = False
     audience: ReelAudience = ReelAudience.everyone
-    age_restriction: ReelAgeRestriction | None = None
+    age_restriction: AgeRestrictionInput = None
     visibility: ReelVisibility = ReelVisibility.private
     comments_enabled: bool = True
     hide_like_count: bool = False
@@ -3335,7 +3330,7 @@ class ReelDraftUpdate(BaseModel):
     language: str | None = Field(default=None, max_length=50)
     ai_generated: bool | None = None
     audience: ReelAudience | None = None
-    age_restriction: ReelAgeRestriction | None = None
+    age_restriction: AgeRestrictionInput = None
     visibility: ReelVisibility | None = None
     comments_enabled: bool | None = None
     hide_like_count: bool | None = None

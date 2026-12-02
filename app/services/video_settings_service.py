@@ -280,3 +280,29 @@ def require_comments_visible(content, viewer_id: int | None) -> None:
 def likes_hidden_from(content, viewer_id: int | None) -> bool:
     """True when `viewer_id` must not be shown this post/reel's like count / likers."""
     return like_count_hidden(content) and viewer_id != content.user_id
+
+
+_AGE_18_PLUS = {"18_plus", "18plus", "18", "adult", "adults", "18_and_above"}
+_AGE_ALL = {"below_18", "all_ages", "allages", "all", "all_age"}
+
+
+def normalize_age_restriction(raw):
+    """
+    Map client wording to the stored value. The UI shows "18+" and "All ages";
+    the API stores 18_plus and below_18 ("All ages"). Accepts e.g. "18+",
+    "18_plus", "All ages", "all_ages", "below_18". None / "" -> None.
+    Unknown values are returned unchanged so the normal validation rejects them.
+    """
+    if raw is None:
+        return None
+    if not isinstance(raw, str):
+        return getattr(raw, "value", raw)
+    key = raw.strip().lower().replace("+", "_plus").replace("-", "_").replace(" ", "_")
+    key = key.replace("18_plus", "18_plus")
+    if key == "":
+        return None
+    if key in _AGE_18_PLUS:
+        return "18_plus"
+    if key in _AGE_ALL:
+        return "below_18"
+    return raw

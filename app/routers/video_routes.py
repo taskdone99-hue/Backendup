@@ -38,6 +38,7 @@ import uuid
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy.orm import Session
 
+from app.services.video_settings_service import normalize_age_restriction
 from app import models, schemas
 from app.auth import get_current_user
 from app.database import get_db
@@ -922,8 +923,9 @@ def create_reel_draft(
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
     if audience not in {"everyone", "followers", "close_friends"}:
         raise HTTPException(status_code=400, detail="audience must be everyone, followers or close_friends")
+    age_restriction = normalize_age_restriction(age_restriction)
     if age_restriction not in {None, "18_plus", "below_18"}:
-        raise HTTPException(status_code=400, detail="age_restriction must be 18_plus or below_18")
+        raise HTTPException(status_code=400, detail="age_restriction must be 18_plus (18+) or below_18 (All ages)")
     if visibility not in {"public", "private", "members"}:
         raise HTTPException(status_code=400, detail="visibility must be public, private or members")
     video_url, kind = save_upload_file(file, "reels", allow_video=True)

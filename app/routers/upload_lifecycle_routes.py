@@ -6,6 +6,7 @@ import uuid
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
+from app.services.video_settings_service import normalize_age_restriction
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
@@ -80,8 +81,9 @@ def _init(
 
     if len(hashtag_names) > 30:
         raise HTTPException(422, "A maximum of 30 hashtags is allowed")
-    if age_restriction not in (None, "", "18_plus", "below_18"):
-        raise HTTPException(422, "age_restriction must be '18_plus' or 'below_18'")
+    age_restriction = normalize_age_restriction(age_restriction)
+    if age_restriction not in (None, "18_plus", "below_18"):
+        raise HTTPException(422, "age_restriction must be '18_plus' (18+) or 'below_18' (All ages)")
 
     if tagged_ids:
         found_ids = {
