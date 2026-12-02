@@ -172,6 +172,33 @@ def _register(kind: str, model, uid_name: str, base: str):
 
         return _settings_response(kind, uid, data)
 
+    if kind == "reel":
+        # Long-form video UIDs are served by PUT /api/videos/uid/{uid}/age-restriction
+        # in video_routes (registered earlier, so it takes precedence there).
+        @router.put(f"{base}/{{{uid_name}}}/age-restriction")
+        def set_age_restriction(
+            request: Request,
+            payload: dict,
+            db: Session = Depends(get_db),
+            user=Depends(get_current_user),
+        ):
+            uid = _uid_from_request(request, uid_name)
+            row = get_row(db, uid, user)
+
+            if "age_restriction" not in payload:
+                raise HTTPException(status_code=422, detail="age_restriction is required")
+            value = payload.get("age_restriction")
+            if value not in (None, "18_plus", "below_18"):
+                raise HTTPException(
+                    status_code=422,
+                    detail="age_restriction must be 18_plus, below_18, or null",
+                )
+
+            data = _save(db, kind, row, "age_restriction", value)
+            row.age_restriction = value
+            db.commit()
+            return _settings_response(kind, uid, data)
+
     @router.put(f"{base}/{{{uid_name}}}/schedule")
     def set_schedule(
         request: Request,

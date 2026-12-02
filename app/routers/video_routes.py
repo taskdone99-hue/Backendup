@@ -760,15 +760,37 @@ def update_video_ai_content_by_uid(
     return update_video_ai_content(video.id, payload, db, current_user)
 
 
-@videos_router.put("/uid/{video_uid}/age-restriction", response_model=schemas.VideoAgeRestrictionResponse)
+@videos_router.put("/uid/{video_uid}/age-restriction")
 def update_video_age_restriction_by_uid(
     video_uid: str,
     payload: schemas.VideoAgeRestrictionUpdate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
-    return update_video_age_restriction(video.id, payload, db, current_user)
+    """Reel UID -> reel row; otherwise a long-form Video UID (pre- or post-publish)."""
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == video_uid).first()
+    if reel is not None:
+        video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
+        return update_video_age_restriction(video.id, payload, db, current_user)
+
+    long_video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    if long_video is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    if long_video.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only manage your own videos",
+        )
+    long_video.age_restriction = (
+        payload.age_restriction.value if payload.age_restriction is not None else None
+    )
+    db.commit()
+    return {
+        "message": "Age restriction updated",
+        "video_id": long_video.id,
+        "video_uid": long_video.video_uid,
+        "age_restriction": long_video.age_restriction,
+    }
 
 
 @videos_router.put("/uid/{video_uid}/visibility", response_model=schemas.VideoVisibilityResponse)

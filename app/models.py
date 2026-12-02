@@ -825,6 +825,9 @@ class Reel(Base):
     revenue_splits = relationship(
         "ReelRevenueShare", back_populates="reel", cascade="all, delete-orphan"
     )
+    watch_time_splits = relationship(
+        "ReelWatchTimeShare", back_populates="reel", cascade="all, delete-orphan"
+    )
 
 
 class ReelCaptionTrack(Base):
@@ -987,6 +990,27 @@ class ReelRevenueShare(Base):
     percentage = Column(Integer, nullable=False)  # whole percent, 0-100
 
     reel = relationship("Reel", back_populates="revenue_splits")
+    user = relationship("User", foreign_keys=[user_id])
+
+
+class ReelWatchTimeShare(Base):
+    """
+    One row per (reel, user) watch-time share. Same rules as ReelRevenueShare:
+    the full set for a reel sums to 100 and is replaced atomically by
+    PUT /api/videos/:id/watch-time-split.
+    """
+
+    __tablename__ = "reel_watch_time_shares"
+    __table_args__ = (
+        UniqueConstraint("reel_id", "user_id", name="uq_reel_watch_time_share"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    reel_id = Column(Integer, ForeignKey("reels.id"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    percentage = Column(Integer, nullable=False)  # whole percent, 0-100
+
+    reel = relationship("Reel", back_populates="watch_time_splits")
     user = relationship("User", foreign_keys=[user_id])
 
 

@@ -1529,6 +1529,29 @@ class RevenueSplitResponse(BaseModel):
     splits: list[RevenueShareOut]
 
 
+class WatchTimeSplitUpdateRequest(BaseModel):
+    """
+    PUT /api/videos/:id/watch-time-split — replaces the entire watch-time split.
+    Entries must be the creator or a tagged collaborator; percentages add up to 100.
+    """
+    splits: list[RevenueShareEntry] = Field(..., min_length=1)
+
+    @model_validator(mode="after")
+    def validate_splits(self) -> "WatchTimeSplitUpdateRequest":
+        user_ids = [s.user_id for s in self.splits]
+        if len(user_ids) != len(set(user_ids)):
+            raise ValueError("Each user can only appear once in the watch-time split")
+        total = sum(s.percentage for s in self.splits)
+        if total != 100:
+            raise ValueError(f"Watch-time split percentages must add up to 100 (got {total})")
+        return self
+
+
+class WatchTimeSplitResponse(BaseModel):
+    message: str
+    splits: list[RevenueShareOut]
+
+
 # ---- Comments ----
 
 class CommentCreate(BaseModel):

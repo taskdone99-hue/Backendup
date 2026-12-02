@@ -20,6 +20,7 @@ from app.routers import (
     watch_routes,
     comment_routes,
     video_routes,
+    reel_split_routes,
     highlight_routes,
     saved_routes,
     share_routes,
@@ -136,6 +137,7 @@ app.include_router(long_video_routes.router)
 app.include_router(upload_lifecycle_routes.router)
 app.include_router(video_engagement_routes.router)
 app.include_router(video_routes.router)
+app.include_router(reel_split_routes.router)
 app.include_router(video_routes.videos_router)  # Legacy Reel-specific upload settings: /api/reel-tools
 app.include_router(sticker_routes.router)
 app.include_router(highlight_routes.router)
