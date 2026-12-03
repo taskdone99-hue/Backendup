@@ -65,7 +65,15 @@ def get_chat_mode(conversation_id: int, db: Session = Depends(get_db), user: mod
 def set_chat_mode(conversation_id: int, payload: ModeUpdate, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     """Switch between 'regular' and 'disappearing'. Leaves the timed-expiry
     setting (/expiry) untouched."""
+
+    if payload.mode not in {"regular", "disappearing"}:
+        raise HTTPException(
+            status_code=422,
+            detail="mode must be either 'regular' or 'disappearing'",
+        )
+
     _participant(db, conversation_id, user.id)
+
     row = db.query(models.ConversationDisappearingSetting).filter_by(conversation_id=conversation_id).first()
     if row is None:
         row = models.ConversationDisappearingSetting(

@@ -61,20 +61,29 @@ def normalize_hashtag_name(name: str | None) -> str | None:
 
 
 def register_hashtags(db: Session, names, caption: str | None = None) -> list[str]:
-    """Makes sure a Hashtag row exists for every name in `names` (e.g. a
-    reel's `hashtags` list) plus any #tags found in `caption`. Reels have no
-    PostHashtag join table, so without this their tags never reach the
-    `hashtags` table that GET /api/hashtags/search reads. Stages changes
-    only (flush) - the caller commits. Returns the normalized names."""
+    """Register hashtags from names and caption."""
+
     result: dict[str, None] = {}
-    for raw in list(names or []) + extract_hashtags(caption):
+
+    if isinstance(names, str):
+        names = [names]
+    elif names is None:
+        names = []
+    else:
+        names = list(names)
+
+    for raw in names + extract_hashtags(caption):
         tag = normalize_hashtag_name(raw)
+
         if tag:
             result.setdefault(tag, None)
+
         if len(result) >= MAX_HASHTAGS_PER_POST:
             break
+
     for tag in result:
         get_or_create_hashtag(db, tag)
+
     return list(result.keys())
 
 
