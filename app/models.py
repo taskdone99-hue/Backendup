@@ -2788,6 +2788,10 @@ class VideoComment(Base):
     video_id = Column(Integer, ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     content = Column(Text, nullable=False)
+    # Photo/GIF comments (POST /api/videos/uid/{video_uid}/comments/media).
+    # Both stay NULL for ordinary text comments.
+    media_url = Column(String(1000), nullable=True)
+    media_type = Column(String(20), nullable=True)  # photo or gif
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

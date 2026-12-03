@@ -1,12 +1,16 @@
 """Long-form video comments/likes and owner analytics interaction events."""
 from datetime import datetime, timezone
 from typing import Literal
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
-from app import models
-from app.auth import get_current_user
+from app import models, schemas
+from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
+from app.routers.comment_routes import _enforce_owner_comment_settings
+from app.services.media_service import save_upload_file
+from app.services.privacy_service import is_blocked, restricted_user_ids
 
 router = APIRouter(tags=["Video Engagement", "Content Interactions"])
 
@@ -23,6 +27,23 @@ def _video(db: Session, video_id: int):
         raise HTTPException(404, "Video not found")
     return row
 
+def _comment_dict(row: models.VideoComment, user: models.User | None = None, video_uid: str | None = None) -> dict:
+    """Single JSON shape for every video-comment response (id- and uid-based)."""
+    out = {
+        "id": row.id,
+        "video_id": row.video_id,
+        "user_id": row.user_id,
+        "content": row.content,
+        "media_url": row.media_url,
+        "media_type": row.media_type,
+        "created_at": row.created_at,
+    }
+    if video_uid is not None:
+        out["video_uid"] = video_uid
+    if user is not None:
+        out["user"] = schemas.UserSummaryOut.model_validate(user).model_dump()
+    return out
+
 @router.post("/api/videos/{video_id}/comments", status_code=201)
 def create_video_comment(video_id: int, payload: VideoCommentIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     video = _video(db, video_id)
@@ -32,7 +53,7 @@ def create_video_comment(video_id: int, payload: VideoCommentIn, db: Session = D
     if not row.content:
         raise HTTPException(400, "Comment cannot be empty")
     db.add(row); db.commit(); db.refresh(row)
-    return {"id": row.id, "video_id": row.video_id, "user_id": row.user_id, "content": row.content, "created_at": row.created_at}
+    return _comment_dict(row)
 
 @router.get("/api/videos/{video_id}/comments")
 def list_video_comments(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
@@ -40,7 +61,7 @@ def list_video_comments(video_id: int, limit: int = Query(20, ge=1, le=100), off
     q = db.query(models.VideoComment).filter_by(video_id=video_id)
     total = q.count()
     rows = q.order_by(models.VideoComment.created_at.desc(), models.VideoComment.id.desc()).offset(offset).limit(limit).all()
-    return {"total": total, "limit": limit, "offset": offset, "items": [{"id": r.id, "video_id": r.video_id, "user_id": r.user_id, "content": r.content, "created_at": r.created_at} for r in rows]}
+    return {"total": total, "limit": limit, "offset": offset, "items": [_comment_dict(r) for r in rows]}
 
 @router.delete("/api/videos/{video_id}/comments/{comment_id}")
 def delete_video_comment(video_id: int, comment_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
@@ -50,6 +71,110 @@ def delete_video_comment(video_id: int, comment_id: int, db: Session = Depends(g
     if row.user_id != user.id and video.user_id != user.id: raise HTTPException(403, "Not allowed to delete this comment")
     db.delete(row); db.commit()
     return {"message": "Comment deleted"}
+
+# ==========================================================================
+# UID-based video comments — same behaviour as /api/reels/uid/{reel_uid}/comments
+# ==========================================================================
+
+def _video_for_comments(db: Session, video_uid: str, viewer_id: int | None) -> models.Video:
+    """Resolve a video by its UID for comment access. 404 (never 403) when the
+    viewer may not see it: unknown UID, an unpublished draft, a non-public video
+    that is not theirs, or the owner blocked them."""
+    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    if video is None or video.upload_status != "PUBLISHED":
+        raise HTTPException(404, "Video not found")
+    if viewer_id != video.user_id:
+        if video.visibility != "public":
+            raise HTTPException(404, "Video not found")
+        if viewer_id is not None and is_blocked(db, viewer_id, video.user_id):
+            raise HTTPException(404, "Video not found")
+    return video
+
+
+def _require_video_comments_open(video: models.Video) -> None:
+    if not video.allow_comments:
+        raise HTTPException(403, "Comments are disabled for this video")
+
+
+@router.post("/api/videos/uid/{video_uid}/comments", status_code=201)
+def create_video_comment_by_uid(
+    video_uid: str,
+    payload: schemas.CommentCreate,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    video = _video_for_comments(db, video_uid, user.id)
+    _require_video_comments_open(video)
+    _enforce_owner_comment_settings(db, video.user_id, user.id)
+    row = models.VideoComment(video_id=video.id, user_id=user.id, content=payload.content)
+    db.add(row); db.commit(); db.refresh(row)
+    return _comment_dict(row, user, video_uid)
+
+
+@router.get("/api/videos/uid/{video_uid}/comments")
+def list_video_comments_by_uid(
+    video_uid: str,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user: models.User | None = Depends(get_current_user_optional),
+):
+    viewer_id = user.id if user else None
+    video = _video_for_comments(db, video_uid, viewer_id)
+    owner = db.query(models.User).filter(models.User.id == video.user_id).first()
+    if owner is not None and owner.hide_comments and viewer_id != video.user_id:
+        raise HTTPException(403, "Comments are hidden on this video")
+
+    q = db.query(models.VideoComment).filter(models.VideoComment.video_id == video.id)
+    # Restricted commenters are only visible to the owner and to themselves.
+    if viewer_id != video.user_id:
+        restricted = restricted_user_ids(db, video.user_id)
+        if restricted:
+            q = q.filter(or_(models.VideoComment.user_id.notin_(restricted), models.VideoComment.user_id == viewer_id))
+    total = q.count()
+    rows = (
+        q.order_by(models.VideoComment.created_at.desc(), models.VideoComment.id.desc())
+        .offset(offset).limit(limit).all()
+    )
+    users = {
+        u.id: u for u in db.query(models.User).filter(models.User.id.in_({r.user_id for r in rows})).all()
+    } if rows else {}
+    return {
+        "total": total, "limit": limit, "offset": offset,
+        "items": [_comment_dict(r, users.get(r.user_id), video_uid) for r in rows],
+    }
+
+
+@router.post("/api/videos/uid/{video_uid}/comments/media", status_code=201)
+def create_video_media_comment_by_uid(
+    video_uid: str,
+    media: UploadFile = File(...),
+    caption: str = Form(""),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    video = _video_for_comments(db, video_uid, user.id)
+    _require_video_comments_open(video)
+
+    content_type = (media.content_type or "").lower()
+    if content_type not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
+        raise HTTPException(400, "Only JPEG, PNG, WebP, and GIF comments are supported")
+    is_gif = content_type == "image/gif"
+    settings = db.query(models.UserCommentSettings).filter_by(user_id=video.user_id).first()
+    if is_gif and settings and not settings.allow_gif_comments:
+        raise HTTPException(403, "GIF comments are disabled")
+    if not is_gif and settings and not settings.allow_photo_comments:
+        raise HTTPException(403, "Photo comments are disabled")
+    _enforce_owner_comment_settings(db, video.user_id, user.id)
+
+    media_url, _kind = save_upload_file(media, "comments")
+    row = models.VideoComment(
+        video_id=video.id, user_id=user.id, content=caption.strip(),
+        media_url=media_url, media_type="gif" if is_gif else "photo",
+    )
+    db.add(row); db.commit(); db.refresh(row)
+    return _comment_dict(row, user, video_uid)
+
 
 @router.post("/api/videos/{video_id}/like")
 def like_video(video_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
