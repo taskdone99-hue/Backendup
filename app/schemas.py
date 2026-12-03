@@ -1205,6 +1205,13 @@ class CollaboratorOut(BaseModel):
 class ReelDetailOut(ReelOut):
     title: str | None = None
     hashtags: list[str] = Field(default_factory=list)
+
+    @field_validator("hashtags", mode="before")
+    @classmethod
+    def _null_hashtags_as_empty(cls, value):
+        # Reels created before the hashtags column (or by paths that never set
+        # it) hold NULL; that used to make every list endpoint return 500.
+        return [] if value is None else value
     remixed_from_id: int | None = None
     user: UserSummaryOut | None = None
     likes_count: int | None = Field(

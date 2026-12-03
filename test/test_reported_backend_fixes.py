@@ -215,6 +215,39 @@ def test_chat_mode_get_put(client, make_user):
     assert client.get(f"/api/chat/conversations/{cid}/mode").json()["mode"] == "disappearing"
     assert client.put(f"/api/chat/conversations/{cid}/mode", json={"mode": "regular"}).status_code == 200
     assert client.get(f"/api/chat/conversations/{cid}/mode").json()["mode"] == "regular"
-    assert client.put(f"/api/chat/conversations/{cid}/mode", json={"mode": "bogus"}).status_code == 400
+    assert client.put(f"/api/chat/conversations/{cid}/mode", json={"mode": "bogus"}).status_code == 422
     client.login(make_user())
     assert client.get(f"/api/chat/conversations/{cid}/mode").status_code == 403
+
+
+def test_register_hashtags_tolerates_odd_input(db):
+    assert register_hashtags(db, "#Solo", None) == ["solo"]
+    assert register_hashtags(db, None, None) == []
+    assert register_hashtags(db, [None, 5, {"a": 1}, "ok"], "") == ["5", "ok"]
+
+
+# --------------------------------------------------------------------------
+# Reel list endpoints must not 500 on legacy / unpublished rows
+# --------------------------------------------------------------------------
+
+def test_reel_with_null_hashtags_does_not_break_feed_or_profile(client, db, make_user, make_reel):
+    owner = make_user()
+    reel = make_reel(owner)
+    reel.hashtags = None
+    db.commit()
+    assert client.get("/api/reels/feed").status_code == 200
+    r = client.get(f"/api/users/{owner.id}/reels")
+    assert r.status_code == 200, r.text
+    assert r.json()["items"][0]["hashtags"] == []
+
+
+def test_profile_reels_skip_unpublished_uploads_without_video(client, db, make_user, make_reel):
+    owner = make_user()
+    good = make_reel(owner)
+    pending = make_reel(owner, upload_status="PENDING")
+    pending.video_url = None
+    db.commit()
+    r = client.get(f"/api/users/{owner.id}/reels")
+    assert r.status_code == 200, r.text
+    ids = [i["id"] for i in r.json()["items"]]
+    assert good.id in ids and pending.id not in ids

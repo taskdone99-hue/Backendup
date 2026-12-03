@@ -451,6 +451,10 @@ def get_user_reels(
     query = db.query(models.Reel).filter(
         or_(models.Reel.user_id == user_id, models.Reel.id.in_(collab_reel_ids)),
         visible_reels_clause(db, viewer_id),
+        # Same rule as /api/reels/feed: an upload that isn't published yet has
+        # no video_url and can't be serialized (it used to 500 the profile).
+        models.Reel.upload_status == "PUBLISHED",
+        models.Reel.video_url.isnot(None),
     )
     total = query.count()
     reels = (
