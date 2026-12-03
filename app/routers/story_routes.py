@@ -234,11 +234,28 @@ def _get_or_create_direct_conversation(
     db.add(conversation)
     db.flush()
 
+    # Same message-request gating as chat_routes.get_or_create_direct_conversation:
+    # user_a starts the thread (accepted); user_b gets it as a pending request
+    # unless user_b already follows user_a.
+    b_follows_a = (
+        db.query(models.Follow)
+        .filter(
+            models.Follow.follower_id == user_b_id,
+            models.Follow.following_id == user_a_id,
+        )
+        .first()
+        is not None
+    )
     for uid in {user_a_id, user_b_id}:
         db.add(
             models.ConversationParticipant(
                 conversation_id=conversation.id,
                 user_id=uid,
+                status=(
+                    models.ParticipantStatus.pending
+                    if uid == user_b_id and not b_follows_a
+                    else models.ParticipantStatus.accepted
+                ),
             )
         )
 

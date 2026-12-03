@@ -10,7 +10,7 @@ router is read-only.
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func
+from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -148,10 +148,18 @@ def search_hashtags(
     published; this endpoint does not create empty hashtags.
     """
     term = _normalize(q)
+    if not term:
+        return []
+    # contains(autoescape=True) so a literal '%' or '_' in `q` isn't a
+    # wildcard; names are stored lowercase and `term` is lowercased above,
+    # so the match is case-insensitive. Prefix matches rank first.
     rows = (
         db.query(models.Hashtag)
-        .filter(models.Hashtag.name.ilike(f"%{term}%"))
-        .order_by(models.Hashtag.name.asc())
+        .filter(models.Hashtag.name.contains(term, autoescape=True))
+        .order_by(
+            case((models.Hashtag.name.startswith(term, autoescape=True), 0), else_=1),
+            models.Hashtag.name.asc(),
+        )
         .limit(limit)
         .all()
     )

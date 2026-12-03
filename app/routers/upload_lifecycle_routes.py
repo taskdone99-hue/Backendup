@@ -6,6 +6,9 @@ import uuid
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
+from sqlalchemy import func
+
+from app.services.hashtag_service import register_hashtags
 from app.services.video_settings_service import normalize_age_restriction
 from app import models
 from app.auth import get_current_user
@@ -386,6 +389,9 @@ def _publish(db, model, uid, user):
         )
 
     row.upload_status = "PUBLISHED"
+    if model is models.Reel:
+        # Make the reel's tags discoverable via /api/hashtags/search.
+        register_hashtags(db, row.hashtags, row.caption)
     db.commit()
 
     return {
@@ -412,13 +418,33 @@ def publish_video(
     return _publish(db, models.Video, video_uid, user)
 
 
-def _retry(db, model, uid, user):
+def _retry(db, model, uid, user, *, failed_only=False):
     row = _get(db, model, uid, user)
 
-    row.upload_status = "PENDING"
-    row.upload_progress = 0
-
-    db.commit()
+    if failed_only:
+        # Only a FAILED upload may be retried. The status check is part of
+        # the UPDATE itself, so two concurrent retries can't both succeed:
+        # the loser matches 0 rows and gets a 409.
+        claimed = (
+            db.query(model)
+            .filter(model.id == row.id, func.upper(model.upload_status) == "FAILED")
+            .update(
+                {"upload_status": "PENDING", "upload_progress": 0},
+                synchronize_session=False,
+            )
+        )
+        db.commit()
+        if claimed == 0:
+            db.refresh(row)
+            raise HTTPException(
+                409,
+                f"Only failed uploads can be retried (current status: {row.upload_status})",
+            )
+        db.refresh(row)
+    else:
+        row.upload_status = "PENDING"
+        row.upload_progress = 0
+        db.commit()
 
     return {
         "message": "Retry initialized",
@@ -432,7 +458,7 @@ def retry_reel(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    return _retry(db, models.Reel, reel_uid, user)
+    return _retry(db, models.Reel, reel_uid, user, failed_only=True)
 
 
 @router.post("/api/videos/{video_uid}/retry")

@@ -5,6 +5,7 @@ import json
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
+from app.services.video_settings_service import normalize_age_restriction
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
@@ -187,11 +188,11 @@ def _register(kind: str, model, uid_name: str, base: str):
 
             if "age_restriction" not in payload:
                 raise HTTPException(status_code=422, detail="age_restriction is required")
-            value = payload.get("age_restriction")
+            value = normalize_age_restriction(payload.get("age_restriction"))
             if value not in (None, "18_plus", "below_18"):
                 raise HTTPException(
                     status_code=422,
-                    detail="age_restriction must be 18_plus, below_18, or null",
+                    detail="age_restriction must be 18_plus (18+), below_18 (All ages), or null",
                 )
 
             data = _save(db, kind, row, "age_restriction", value)

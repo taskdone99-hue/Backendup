@@ -49,6 +49,35 @@ def get_or_create_hashtag(db: Session, name: str) -> models.Hashtag:
     return hashtag
 
 
+_NAME_PATTERN = re.compile(r"^\w{1,140}$")
+
+
+def normalize_hashtag_name(name: str | None) -> str | None:
+    """'  #Music ' -> 'music'. None if it isn't a valid single-word tag."""
+    if not name:
+        return None
+    cleaned = str(name).strip().lstrip("#").strip().lower()
+    return cleaned if _NAME_PATTERN.match(cleaned) else None
+
+
+def register_hashtags(db: Session, names, caption: str | None = None) -> list[str]:
+    """Makes sure a Hashtag row exists for every name in `names` (e.g. a
+    reel's `hashtags` list) plus any #tags found in `caption`. Reels have no
+    PostHashtag join table, so without this their tags never reach the
+    `hashtags` table that GET /api/hashtags/search reads. Stages changes
+    only (flush) - the caller commits. Returns the normalized names."""
+    result: dict[str, None] = {}
+    for raw in list(names or []) + extract_hashtags(caption):
+        tag = normalize_hashtag_name(raw)
+        if tag:
+            result.setdefault(tag, None)
+        if len(result) >= MAX_HASHTAGS_PER_POST:
+            break
+    for tag in result:
+        get_or_create_hashtag(db, tag)
+    return list(result.keys())
+
+
 def sync_post_hashtags(db: Session, post: models.Post, caption: str | None) -> list[str]:
     """Full replace: (re)parses `caption` and makes the post's PostHashtag
     rows match exactly what's in it now — same "replace" shape as

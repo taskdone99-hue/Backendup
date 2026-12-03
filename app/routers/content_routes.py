@@ -35,7 +35,7 @@ from app.services.video_settings_service import (
     visible_reels_clause,
 )
 from app.services.location_service import resolve_location_from_form, find_or_create_location
-from app.services.hashtag_service import extract_hashtags, sync_post_hashtags
+from app.services.hashtag_service import extract_hashtags, register_hashtags, sync_post_hashtags
 from app.services.mention_service import sync_mentions
 from app.services.notification_service import notify_user
 from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_blocked
@@ -1089,6 +1089,7 @@ async def create_reel(
         audio_id=audio.id if audio else None,
     )
     db.add(reel)
+    register_hashtags(db, None, caption)
     db.commit()
     db.refresh(reel)
 
@@ -1329,6 +1330,10 @@ async def update_reel(
 
     if "hashtags" in updates:
         reel.hashtags = updates["hashtags"]
+    if ("hashtags" in updates or "caption" in updates) and (
+        (reel.upload_status or "PUBLISHED").upper() == "PUBLISHED"
+    ):
+        register_hashtags(db, reel.hashtags, reel.caption)
 
     if "ai_generated" in updates and updates["ai_generated"] is not None:
         reel.ai_generated = updates["ai_generated"]

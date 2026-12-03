@@ -987,6 +987,7 @@ async def _maybe_send_default_menu(
             greeting.content[:80],
             options=[schemas.ChatOptionIn(title=o["title"], action=o["action"]) for o in menu.options],
             mark_sender_read=False,  # the customer's message is still unread for the business
+            accept_pending=False,  # an automatic greeting is not the business accepting the request
         )
         # The business's own open chat screen should show it too.
         await _push_message_event(db, [business.id], greeting, "message", business_view)
@@ -1005,6 +1006,7 @@ async def _create_and_dispatch_message(
     preview: str,
     options: list[schemas.ChatOptionIn] | None = None,
     mark_sender_read: bool = True,
+    accept_pending: bool = True,
 ) -> schemas.MessageOut:
     """Shared by send_message (text) and send_media_message (image/video/
     voice): persist the message, mark it read for the sender, create
@@ -1027,7 +1029,10 @@ async def _create_and_dispatch_message(
     # row is still `pending` (e.g. the other side messaged first and this user
     # answered through the existing thread) stays stuck in /requests and never
     # reaches /conversations even after they have sent a message.
-    if my_participant.status == models.ParticipantStatus.pending:
+    # accept_pending=False is for system-generated messages sent *as* the
+    # recipient (the default-menu auto-greeting): the recipient never chose to
+    # reply, so it must not move their request into /conversations.
+    if accept_pending and my_participant.status == models.ParticipantStatus.pending:
         my_participant.status = models.ParticipantStatus.accepted
         db.commit()
     if mark_sender_read:
