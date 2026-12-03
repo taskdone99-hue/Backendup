@@ -96,7 +96,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     first = exc.errors()[0]
 
     return JSONResponse(
-    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+    status_code=status.HTTP_400_BAD_REQUEST,
     content={"message": clean_msg(first["msg"])},
 )
 

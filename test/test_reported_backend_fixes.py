@@ -215,6 +215,6 @@ def test_chat_mode_get_put(client, make_user):
     assert client.get(f"/api/chat/conversations/{cid}/mode").json()["mode"] == "disappearing"
     assert client.put(f"/api/chat/conversations/{cid}/mode", json={"mode": "regular"}).status_code == 200
     assert client.get(f"/api/chat/conversations/{cid}/mode").json()["mode"] == "regular"
-    assert client.put(f"/api/chat/conversations/{cid}/mode", json={"mode": "bogus"}).status_code == 422
+    assert client.put(f"/api/chat/conversations/{cid}/mode", json={"mode": "bogus"}).status_code == 400
     client.login(make_user())
     assert client.get(f"/api/chat/conversations/{cid}/mode").status_code == 403
