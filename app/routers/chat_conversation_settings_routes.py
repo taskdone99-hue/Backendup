@@ -26,6 +26,11 @@ class ExpiryUpdate(BaseModel):
 class ThemeUpdate(BaseModel):
     theme: str
 
+class ModeUpdate(BaseModel):
+    mode: Literal["regular", "disappearing"]
+
+DEFAULT_CHAT_MODE = "disappearing"
+
 @router.get("/{conversation_id}/expiry")
 def get_expiry(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     _participant(db, conversation_id, user.id)
@@ -47,6 +52,32 @@ def set_expiry(conversation_id: int, payload: ExpiryUpdate, db: Session = Depend
         row.updated_at = datetime.now(timezone.utc)
     db.commit()
     return {"message": "Disappearing-message setting updated", "conversation_id": conversation_id, "expiry": payload.expiry, "duration_seconds": DURATIONS[payload.expiry]}
+
+@router.get("/{conversation_id}/mode")
+def get_chat_mode(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """Current chat mode. Conversations with no saved setting are 'disappearing'
+    (messages are cleared for everyone via POST .../leave); 'regular' keeps history."""
+    _participant(db, conversation_id, user.id)
+    row = db.query(models.ConversationDisappearingSetting).filter_by(conversation_id=conversation_id).first()
+    return {"conversation_id": conversation_id, "mode": row.chat_mode if row else DEFAULT_CHAT_MODE}
+
+@router.put("/{conversation_id}/mode")
+def set_chat_mode(conversation_id: int, payload: ModeUpdate, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """Switch between 'regular' and 'disappearing'. Leaves the timed-expiry
+    setting (/expiry) untouched."""
+    _participant(db, conversation_id, user.id)
+    row = db.query(models.ConversationDisappearingSetting).filter_by(conversation_id=conversation_id).first()
+    if row is None:
+        row = models.ConversationDisappearingSetting(
+            conversation_id=conversation_id, duration_seconds=0, chat_mode=payload.mode, updated_by=user.id
+        )
+        db.add(row)
+    else:
+        row.chat_mode = payload.mode
+        row.updated_by = user.id
+        row.updated_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"message": "Chat mode updated", "conversation_id": conversation_id, "mode": payload.mode}
 
 @router.get("/{conversation_id}/theme")
 def get_theme(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):

@@ -189,3 +189,32 @@ def test_retry_by_non_owner_is_forbidden_and_changes_nothing(client, db, make_us
 def test_retry_unknown_reel_is_404(client, make_user):
     client.login(make_user())
     assert client.post("/api/reels/nope/retry").status_code == 404
+
+
+# --------------------------------------------------------------------------
+# Blocked accounts list + chat mode
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("path", ["/api/privacy/blocked", "/api/users/blocked"])
+def test_blocked_users_list_returns_user_details(client, make_user, path):
+    me, target = make_user("me_blocker"), make_user("blocked_one")
+    client.login(me)
+    assert client.post(f"/api/privacy/block/{target.id}").status_code == 200
+    r = client.get(path)
+    assert r.status_code == 200, r.text
+    item = r.json()["items"][0]
+    assert r.json()["total"] == 1
+    assert {"id", "username", "full_name", "avatar_url"} <= set(item)
+    assert item["id"] == target.id and item["username"] == "blocked_one"
+
+
+def test_chat_mode_get_put(client, make_user):
+    a, b = make_user(), make_user()
+    client.login(a)
+    cid = client.post("/api/chat/conversations", json={"participant_ids": [b.id]}).json()["id"]
+    assert client.get(f"/api/chat/conversations/{cid}/mode").json()["mode"] == "disappearing"
+    assert client.put(f"/api/chat/conversations/{cid}/mode", json={"mode": "regular"}).status_code == 200
+    assert client.get(f"/api/chat/conversations/{cid}/mode").json()["mode"] == "regular"
+    assert client.put(f"/api/chat/conversations/{cid}/mode", json={"mode": "bogus"}).status_code == 422
+    client.login(make_user())
+    assert client.get(f"/api/chat/conversations/{cid}/mode").status_code == 403
