@@ -86,8 +86,8 @@ app.add_middleware(
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     """
-    Replaces FastAPI's default validation error body with:
-        {"message": "..."}
+    Keeps HTTP 400 for existing API validation errors.
+    Chat mode validation uses HTTP 422.
     """
     def clean_msg(msg: str) -> str:
         prefix = "Value error, "
@@ -95,11 +95,22 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
     first = exc.errors()[0]
 
-    return JSONResponse(
-    status_code=status.HTTP_400_BAD_REQUEST,
-    content={"message": clean_msg(first["msg"])},
-)
+    is_chat_mode = (
+        request.method == "PUT"
+        and request.url.path.startswith("/api/chat/conversations/")
+        and request.url.path.endswith("/mode")
+    )
 
+    validation_status = (
+        status.HTTP_422_UNPROCESSABLE_ENTITY
+        if is_chat_mode
+        else status.HTTP_400_BAD_REQUEST
+    )
+
+    return JSONResponse(
+        status_code=validation_status,
+        content={"message": clean_msg(first["msg"])},
+    )
 
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
