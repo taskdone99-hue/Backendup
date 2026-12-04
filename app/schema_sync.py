@@ -1,0 +1,112 @@
+"""Idempotent, additive schema sync run at startup (after create_all).
+
+`Base.metadata.create_all()` creates missing *tables* but never alters an
+existing one. Every time a column was added to an existing model, the
+project shipped a one-off `python -m app.add_*` script that had to be run
+by hand on each environment. When that step is skipped, the ORM selects /
+inserts a column the database does not have and the endpoint fails with
+HTTP 500 — which is exactly what happened to
+POST /api/videos/uid/{video_uid}/comments/media: `VideoComment.media_url`
+and `.media_type` were added in the model plus a manual script
+(app/add_video_comment_media_columns.py), but the existing staging
+`video_comments` table never got the columns.
+
+This module closes that gap for the columns this code depends on. It only
+ever ADDs nullable columns / widens an ENUM, never drops or rewrites data,
+and is safe to run on every boot (each step checks the live schema first).
+It can also be run by hand:
+
+    python -m app.schema_sync
+"""
+from __future__ import annotations
+
+import logging
+
+from sqlalchemy import inspect, text
+from sqlalchemy.engine import Engine
+
+logger = logging.getLogger("schema_sync")
+
+# table -> [(column, DDL type)]
+_REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    "video_comments": [
+        ("media_url", "VARCHAR(1000) NULL"),
+        ("media_type", "VARCHAR(20) NULL"),
+    ],
+    "messages": [
+        ("shared_video_id", "INTEGER NULL"),
+    ],
+}
+
+_REQUIRED_INDEXES: list[tuple[str, str, str]] = [
+    ("messages", "ix_messages_shared_video_id", "shared_video_id"),
+]
+
+# MySQL native ENUM columns whose value set grew in models.py.
+_REQUIRED_ENUMS: dict[tuple[str, str], tuple[list[str], bool]] = {
+    ("shares", "content_type"): (["post", "reel", "video"], False),
+}
+
+
+def sync_schema(engine: Engine) -> list[str]:
+    """Apply any missing additive changes. Returns the DDL statements run."""
+    applied: list[str] = []
+    try:
+        inspector = inspect(engine)
+        tables = set(inspector.get_table_names())
+    except Exception as exc:  # DB unreachable at import time — don't block boot
+        logger.warning("schema_sync skipped: %s", exc)
+        return applied
+
+    def run(ddl: str) -> None:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(ddl))
+            applied.append(ddl)
+            logger.info("schema_sync applied: %s", ddl)
+        except Exception as exc:  # concurrent worker already applied it, etc.
+            msg = str(exc).lower()
+            if "duplicate" in msg or "already exists" in msg:
+                return
+            logger.error("schema_sync failed for %r: %s", ddl, exc)
+            raise
+
+    for table, columns in _REQUIRED_COLUMNS.items():
+        if table not in tables:
+            continue  # create_all() will have created it with every column
+        existing = {c["name"] for c in inspector.get_columns(table)}
+        for name, ddl_type in columns:
+            if name not in existing:
+                run(f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}")
+
+    inspector = inspect(engine)  # refresh after ALTERs
+    for table, index_name, column in _REQUIRED_INDEXES:
+        if table not in tables:
+            continue
+        names = {ix["name"] for ix in inspector.get_indexes(table)}
+        if index_name not in names:
+            run(f"CREATE INDEX {index_name} ON {table} ({column})")
+
+    if engine.dialect.name == "mysql":
+        for (table, column), (values, nullable) in _REQUIRED_ENUMS.items():
+            if table not in tables:
+                continue
+            col = next((c for c in inspector.get_columns(table) if c["name"] == column), None)
+            if col is None:
+                continue
+            current = set(getattr(col["type"], "enums", []) or [])
+            if current and not set(values) <= current:
+                merged = list(dict.fromkeys([*sorted(current), *values]))
+                enum_sql = ",".join(f"'{v}'" for v in merged)
+                null_sql = "NULL" if nullable else "NOT NULL"
+                run(f"ALTER TABLE {table} MODIFY COLUMN {column} ENUM({enum_sql}) {null_sql}")
+
+    return applied
+
+
+if __name__ == "__main__":
+    from app.database import engine as _engine
+
+    logging.basicConfig(level=logging.INFO)
+    done = sync_schema(_engine)
+    print("schema_sync: " + ("; ".join(done) if done else "schema already up to date"))

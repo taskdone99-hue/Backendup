@@ -131,7 +131,7 @@ def get_saved_videos(
         .filter(
             models.VideoSavedItem.user_id == user.id,
             (
-                (models.Video.visibility == "public")
+                ((models.Video.visibility == "public") & (models.Video.upload_status == "PUBLISHED"))
                 | (models.Video.user_id == user.id)
             ),
         )
@@ -154,8 +154,19 @@ def get_saved_videos(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "items": [_out(row, db, user.id) for row in rows],
+        "items": [_saved_video_out(row, db, user.id) for row in rows],
     }
+
+
+def _saved_video_out(row: models.Video, db: Session, viewer_id: int) -> dict:
+    out = _out(row, db, viewer_id)
+    owner = row.user
+    out["user"] = (
+        {"id": owner.id, "username": owner.username, "full_name": owner.full_name,
+         "avatar_url": owner.avatar_url}
+        if owner is not None else None
+    )
+    return out
 
 
 # Like a long video using UID

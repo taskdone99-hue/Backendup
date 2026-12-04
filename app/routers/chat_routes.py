@@ -202,6 +202,45 @@ def _get_shareable_post_or_404(db: Session, post_id: int, sender_id: int) -> mod
     return post
 
 
+def _video_visible_to(db: Session, video: models.Video, viewer_id: int | None) -> bool:
+    """Same rule as GET /api/videos/uid/{uid} and the video comment APIs:
+    only PUBLISHED videos; a non-public video only for its owner; plus the
+    account-level block / private-account rule used for posts and reels."""
+    if viewer_id is not None and viewer_id == video.user_id:
+        return True
+    if (video.upload_status or "PUBLISHED") != "PUBLISHED" or video.visibility != "public":
+        return False
+    try:
+        _require_author_visible(db, video.user, viewer_id)
+    except HTTPException:
+        return False
+    return True
+
+
+def _build_shared_video_out(
+    db: Session, video_id: int, viewer_id: int | None
+) -> schemas.SharedVideoOut:
+    """Preview for a long video shared in chat, resolved for one viewer —
+    same is_available fallback as _build_shared_reel_out."""
+    video = db.query(models.Video).filter(models.Video.id == video_id).first()
+    if video is None or not _video_visible_to(db, video, viewer_id):
+        return schemas.SharedVideoOut(video_id=video_id, is_available=False)
+    return schemas.SharedVideoOut(
+        video_id=video.id,
+        video_uid=video.video_uid,
+        is_available=True,
+        title=video.title,
+        description=video.description,
+        video_url=video.video_url,
+        thumbnail_url=video.thumbnail_url,
+        duration_seconds=video.duration_seconds,
+        width=video.width,
+        height=video.height,
+        orientation=video.orientation,
+        user=schemas.UserSummaryOut.model_validate(video.user),
+    )
+
+
 def _to_message_out(
     db: Session, message: models.Message, viewer_id: int | None = None
 ) -> schemas.MessageOut:
@@ -238,11 +277,15 @@ def _to_message_out(
         out.shared_reel_id = None
         out.shared_post = None
         out.shared_post_id = None
+        out.shared_video = None
+        out.shared_video_id = None
         out.options = []
     elif message.shared_reel_id is not None:
         out.shared_reel = _build_shared_reel_out(db, message.shared_reel_id, viewer_id)
     elif message.shared_post_id is not None:
         out.shared_post = _build_shared_post_out(db, message.shared_post_id, viewer_id)
+    elif getattr(message, "shared_video_id", None) is not None:
+        out.shared_video = _build_shared_video_out(db, message.shared_video_id, viewer_id)
     if message.shared_story_id is not None:
         story = db.query(models.Story).filter(models.Story.id == message.shared_story_id).first()
         if story is not None:
@@ -270,6 +313,7 @@ def _to_message_out(
                     is_deleted=False,
                     is_reel_share=original.shared_reel_id is not None,
                     is_post_share=original.shared_post_id is not None,
+                    is_video_share=original.shared_video_id is not None,
                 )
 
     out.reactions = [
@@ -896,6 +940,7 @@ async def _push_message_event(
     if (
         message.shared_reel_id is None
         and message.shared_post_id is None
+        and message.shared_video_id is None
         and message.sticker_id is None
     ):
         await manager.send_to_users(
@@ -1707,6 +1752,7 @@ async def forward_message(
             sticker_id=original.sticker_id,
             shared_reel_id=original.shared_reel_id,
             shared_post_id=original.shared_post_id,
+            shared_video_id=original.shared_video_id,
             shared_story_id=original.shared_story_id,
             forwarded_from_message_id=original.id,
             expires_at=_message_expiry(db, target_id),

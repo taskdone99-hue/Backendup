@@ -11,6 +11,7 @@ everything stays in sync regardless of which endpoint was used to save.
 """
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
+from sqlalchemy import func, literal, or_, select, union_all
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -55,8 +56,117 @@ def _target_exists(db: Session, target_type: models.SavedItemType, target_id: in
         models.SavedItemType.reel: models.Reel,
         models.SavedItemType.audio: models.Audio,
         models.SavedItemType.series: models.Series,
+        models.SavedItemType.video: models.Video,
     }[target_type]
     return db.query(model.id).filter(model.id == target_id).first() is not None
+
+
+# ---- Long videos: stored in the existing video_saved_items table ----
+
+def _saved_video_visibility_clause(viewer_id: int):
+    """A saved long video stays listed while the viewer may still open it:
+    their own video, or a PUBLISHED public one (same rule as GET
+    /api/videos/saved and the video detail APIs)."""
+    return or_(
+        models.Video.user_id == viewer_id,
+        (models.Video.visibility == "public") & (models.Video.upload_status == "PUBLISHED"),
+    )
+
+
+def _save_video(db: Session, video_id: int, viewer: models.User) -> None:
+    video = db.query(models.Video).filter(models.Video.id == video_id).first()
+    if video is None or (
+        video.user_id != viewer.id
+        and (video.visibility != "public" or video.upload_status != "PUBLISHED")
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    exists = db.query(models.VideoSavedItem.id).filter_by(video_id=video_id, user_id=viewer.id).first()
+    if exists is None:
+        db.add(models.VideoSavedItem(video_id=video_id, user_id=viewer.id))
+        db.commit()
+
+
+def _unsave_video(db: Session, video_id: int, viewer: models.User) -> None:
+    row = db.query(models.VideoSavedItem).filter_by(video_id=video_id, user_id=viewer.id).first()
+    if row is not None:
+        db.delete(row)
+        db.commit()
+
+
+# ---- Uniform preview cards (thumbnail / media URL / creator) ----
+
+def _creator_out(db: Session, user: models.User | None, viewer_id: int) -> schemas.SavedCreatorOut | None:
+    if user is None:
+        return None
+    following = False
+    if user.id != viewer_id:
+        following = db.query(models.Follow.id).filter_by(
+            follower_id=viewer_id, following_id=user.id
+        ).first() is not None
+    return schemas.SavedCreatorOut(
+        id=user.id, username=user.username, full_name=user.full_name,
+        avatar_url=user.avatar_url, is_following=following,
+    )
+
+
+def _media_type_str(value) -> str | None:
+    if value is None:
+        return None
+    return getattr(value, "value", value)
+
+
+def _post_preview(db: Session, post: models.Post, viewer_id: int) -> schemas.SavedPreviewOut:
+    items = list(post.media_items or [])
+    first = items[0] if items else None
+    media_url = first.media_url if first else post.media_url
+    media_type = _media_type_str(first.media_type if first else post.media_type)
+    if media_type == "video":
+        # Never hand a video file to an <img>: use the stored still, if any.
+        thumbnail = first.thumbnail_url if first else None
+    else:
+        thumbnail = media_url
+    return schemas.SavedPreviewOut(
+        content_type="post", id=post.id, caption=post.caption,
+        media_url=media_url, media_type=media_type, thumbnail_url=thumbnail,
+        media_count=max(len(items), 1), created_at=post.created_at,
+        creator=_creator_out(db, post.user, viewer_id),
+    )
+
+
+def _reel_preview(db: Session, reel: models.Reel, viewer_id: int) -> schemas.SavedPreviewOut:
+    return schemas.SavedPreviewOut(
+        content_type="reel", id=reel.id, uid=reel.video_uid, title=reel.title,
+        caption=reel.caption, media_url=reel.video_url, media_type="video",
+        thumbnail_url=reel.thumbnail_url, duration_seconds=reel.duration_seconds,
+        created_at=reel.created_at, creator=_creator_out(db, reel.user, viewer_id),
+    )
+
+
+def _video_preview(db: Session, video: models.Video, viewer_id: int) -> schemas.SavedPreviewOut:
+    return schemas.SavedPreviewOut(
+        content_type="video", id=video.id, uid=video.video_uid, title=video.title,
+        caption=video.description, media_url=video.video_url, media_type="video",
+        thumbnail_url=video.thumbnail_url, duration_seconds=video.duration_seconds,
+        width=video.width, height=video.height, created_at=video.created_at,
+        creator=_creator_out(db, video.user, viewer_id),
+    )
+
+
+def _to_saved_video_out(
+    db: Session, saved: models.VideoSavedItem, viewer_id: int
+) -> schemas.SavedItemOut | None:
+    from app.routers.chat_routes import _video_visible_to
+    from app.routers.long_video_routes import _out as _video_out
+
+    video = db.query(models.Video).filter(models.Video.id == saved.video_id).first()
+    if video is None or not _video_visible_to(db, video, viewer_id):
+        return None
+    detail = _video_out(video, db, viewer_id)
+    detail["user"] = schemas.UserSummaryOut.model_validate(video.user).model_dump()
+    return schemas.SavedItemOut(
+        type=models.SavedItemType.video, saved_at=saved.created_at,
+        video=detail, preview=_video_preview(db, video, viewer_id),
+    )
 
 
 def _to_series_out(db: Session, series: models.Series) -> schemas.SeriesOut:
@@ -83,6 +193,7 @@ def _to_saved_item_out(
         if post is None:
             return None
         out.post = _to_post_detail(db, post, viewer_id)
+        out.preview = _post_preview(db, post, viewer_id)
     elif item.target_type == models.SavedItemType.reel:
         reel = db.query(models.Reel).filter(models.Reel.id == item.target_id).first()
         # A saved reel the owner has since made private / members-only (or
@@ -90,6 +201,7 @@ def _to_saved_item_out(
         if reel is None or not viewer_can_view(db, reel, viewer_id):
             return None
         out.reel = _to_reel_detail(db, reel, viewer_id)
+        out.preview = _reel_preview(db, reel, viewer_id)
     elif item.target_type == models.SavedItemType.audio:
         audio = db.query(models.Audio).filter(models.Audio.id == item.target_id).first()
         if audio is None:
@@ -112,6 +224,9 @@ def save_item(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    if payload.target_type == models.SavedItemType.video:
+        _save_video(db, payload.target_id, current_user)
+        return schemas.MessageResponse(message="Video saved")
     if not _target_exists(db, payload.target_type, payload.target_id):
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -149,6 +264,9 @@ def remove_saved_item(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    if target_type == models.SavedItemType.video:
+        _unsave_video(db, target_id, current_user)
+        return schemas.MessageResponse(message="Video unsaved")
     existing = (
         db.query(models.SavedItem)
         .filter(
@@ -169,42 +287,104 @@ def remove_saved_item(
 # this router has no other "/{...}" catch-all — but keep collections routes
 # grouped below for clarity regardless.
 
+_CATEGORY_ALIASES = {
+    "all": "all",
+    "posts": "posts", "post": "posts",
+    "reels": "reels", "reel": "reels",
+    "videos": "videos", "video": "videos",
+    "audio": "audio",
+    "series": "series",
+}
+_SAVED_ITEM_CATEGORY = {
+    "posts": models.SavedItemType.post,
+    "reels": models.SavedItemType.reel,
+    "audio": models.SavedItemType.audio,
+    "series": models.SavedItemType.series,
+}
+
+
 @router.get("", response_model=schemas.PaginatedSavedResponse)
 def get_saved_items(
     category: str = Query(
         "all",
-        pattern="^(all|posts|reels|audio|series)$",
-        description="all | posts | reels | audio | series",
+        pattern="^(all|posts?|reels?|videos?|audio|series)$",
+        description="all | posts | reels | videos | audio | series (singular also accepted)",
     ),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """The Saved tab. `category=all` (default) mixes every saved type
-    together, newest-saved first; pass posts/reels/audio/series to filter
-    to just one. Collections are a separate view — see GET /collections."""
-    query = db.query(models.SavedItem).filter(models.SavedItem.user_id == current_user.id)
+    """The Saved tab. `category=all` (default) mixes every saved type —
+    posts, reels, long videos, audio, series — newest-saved first; pass a
+    category to filter to just one. Long videos come from the existing
+    video_saved_items table (POST /api/videos/{id}/save), merged into the
+    same ordering in SQL so limit/offset paginate correctly across both.
+    Post/reel/video rows carry a uniform `preview` (thumbnail, media URL,
+    creator). Collections are a separate view — see GET /collections."""
+    category = _CATEGORY_ALIASES[category]
 
-    category_map = {
-        "posts": models.SavedItemType.post,
-        "reels": models.SavedItemType.reel,
-        "audio": models.SavedItemType.audio,
-        "series": models.SavedItemType.series,
-    }
-    if category != "all":
-        query = query.filter(models.SavedItem.target_type == category_map[category])
+    saved_q = select(
+        literal("item").label("src"),
+        models.SavedItem.id.label("row_id"),
+        models.SavedItem.created_at.label("saved_at"),
+    ).where(models.SavedItem.user_id == current_user.id)
+    if category in _SAVED_ITEM_CATEGORY:
+        saved_q = saved_q.where(models.SavedItem.target_type == _SAVED_ITEM_CATEGORY[category])
 
-    total = query.count()
-    rows = query.order_by(models.SavedItem.created_at.desc()).offset(offset).limit(limit).all()
+    video_q = (
+        select(
+            literal("video").label("src"),
+            models.VideoSavedItem.id.label("row_id"),
+            models.VideoSavedItem.created_at.label("saved_at"),
+        )
+        .join(models.Video, models.Video.id == models.VideoSavedItem.video_id)
+        .where(
+            models.VideoSavedItem.user_id == current_user.id,
+            _saved_video_visibility_clause(current_user.id),
+        )
+    )
+
+    if category == "all":
+        combined = union_all(saved_q, video_q).subquery()
+    elif category == "videos":
+        combined = video_q.subquery()
+    else:
+        combined = saved_q.subquery()
+
+    total = db.execute(select(func.count()).select_from(combined)).scalar_one()
+    page = db.execute(
+        select(combined.c.src, combined.c.row_id)
+        .order_by(combined.c.saved_at.desc(), combined.c.row_id.desc())
+        .offset(offset)
+        .limit(limit)
+    ).all()
+
+    item_ids = [r.row_id for r in page if r.src == "item"]
+    video_ids = [r.row_id for r in page if r.src == "video"]
+    saved_items = {
+        r.id: r for r in db.query(models.SavedItem).filter(models.SavedItem.id.in_(item_ids)).all()
+    } if item_ids else {}
+    saved_videos = {
+        r.id: r
+        for r in db.query(models.VideoSavedItem).filter(models.VideoSavedItem.id.in_(video_ids)).all()
+    } if video_ids else {}
 
     items = []
-    for row in rows:
-        out = _to_saved_item_out(db, row, current_user.id)
+    for r in page:
+        if r.src == "item":
+            row = saved_items.get(r.row_id)
+            out = _to_saved_item_out(db, row, current_user.id) if row else None
+        else:
+            row = saved_videos.get(r.row_id)
+            out = _to_saved_video_out(db, row, current_user.id) if row else None
         if out is not None:
             items.append(out)
 
-    return schemas.PaginatedSavedResponse(total=total, limit=limit, offset=offset, items=items)
+    return schemas.PaginatedSavedResponse(
+        total=total, limit=limit, offset=offset, items=items,
+        category=category, has_more=offset + len(page) < total,
+    )
 
 
 # ---- Collections ----
@@ -336,6 +516,11 @@ def add_to_collection(
     if collection.user_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="You can only edit your own collections"
+        )
+    if payload.target_type == models.SavedItemType.video:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Long videos can't be added to collections yet",
         )
     if not _target_exists(db, payload.target_type, payload.target_id):
         raise HTTPException(

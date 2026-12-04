@@ -1760,15 +1760,46 @@ class SeriesCreate(BaseModel):
     reel_ids: list[int] = Field(default_factory=list)
 
 
+class SavedCreatorOut(BaseModel):
+    id: int
+    username: str
+    full_name: str | None = None
+    avatar_url: str | None = None
+    is_following: bool = False
+
+
+class SavedPreviewOut(BaseModel):
+    """Uniform card for a saved post / reel / long video so a grid can be
+    rendered without branching on the full detail object. `media_url` is
+    the playable/viewable file, `thumbnail_url` the still to show in the
+    grid (for an image post it is the image itself)."""
+    content_type: str  # post | reel | video
+    id: int
+    uid: str | None = None
+    title: str | None = None
+    caption: str | None = None
+    media_url: str | None = None
+    media_type: str | None = None  # image | video
+    thumbnail_url: str | None = None
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    media_count: int = 1
+    created_at: datetime | None = None
+    creator: SavedCreatorOut | None = None
+
+
 class SavedItemOut(BaseModel):
-    """One row in the Saved tab — exactly one of post/reel/audio/series is
-    set, matching `type`."""
+    """One row in the Saved tab — exactly one of post/reel/video/audio/series
+    is set, matching `type`. Post, reel and video rows also carry `preview`."""
     type: SavedItemType
     saved_at: datetime
     post: PostDetailOut | None = None
     reel: ReelDetailOut | None = None
+    video: dict | None = None
     audio: AudioOut | None = None
     series: SeriesOut | None = None
+    preview: SavedPreviewOut | None = None
 
 
 class PaginatedSavedResponse(BaseModel):
@@ -1776,6 +1807,8 @@ class PaginatedSavedResponse(BaseModel):
     limit: int
     offset: int
     items: list[SavedItemOut]
+    category: str = "all"
+    has_more: bool = False
 
 
 class SaveItemRequest(BaseModel):
@@ -1831,7 +1864,11 @@ class InternalShareRequest(BaseModel):
     At least one of the two is required; a single request can target both
     at once (Instagram lets you multi-select people and groups together)."""
     content_type: ShareContentType
-    content_id: int = Field(..., gt=0)
+    # Numeric id of the post/reel/video. For reels and long videos the
+    # public `video_uid` may be sent as `content_uid` instead (exactly one
+    # of the two is required).
+    content_id: int | None = Field(default=None, gt=0)
+    content_uid: str | None = Field(default=None, min_length=1, max_length=36)
     recipient_ids: list[int] = Field(
         default_factory=list, description="User ids to send a 1:1 share to"
     )
@@ -1860,6 +1897,12 @@ class InternalShareRequest(BaseModel):
     def require_a_target(self):
         if not self.recipient_ids and not self.conversation_ids:
             raise ValueError("At least one recipient or conversation is required")
+        if self.content_id is None and self.content_uid is None:
+            raise ValueError("content_id or content_uid is required")
+        if self.content_id is not None and self.content_uid is not None:
+            raise ValueError("Send either content_id or content_uid, not both")
+        if self.content_uid is not None and self.content_type == ShareContentType.post:
+            raise ValueError("content_uid is only supported for reels and videos")
         return self
 
 
@@ -2264,6 +2307,26 @@ class SharedPostOut(BaseModel):
     user: UserSummaryOut | None = None
 
 
+class SharedVideoOut(BaseModel):
+    """Preview card for a long-form Video shared in chat, resolved per
+    viewer — same is_available semantics as SharedReelOut (deleted video,
+    unpublished/private video, or a private/blocked author all come back
+    unavailable with only `video_id`). Full detail is
+    GET /api/videos/uid/{video_uid}."""
+    video_id: int
+    video_uid: str | None = None
+    is_available: bool = True
+    title: str | None = None
+    description: str | None = None
+    video_url: str | None = None
+    thumbnail_url: str | None = None
+    duration_seconds: float | None = None
+    width: int | None = None
+    height: int | None = None
+    orientation: str | None = None
+    user: UserSummaryOut | None = None
+
+
 class MessageOut(BaseModel):
     id: int
     conversation_id: int
@@ -2287,6 +2350,8 @@ class MessageOut(BaseModel):
     shared_reel: SharedReelOut | None = None
     shared_post_id: int | None = None
     shared_post: SharedPostOut | None = None
+    shared_video_id: int | None = None
+    shared_video: SharedVideoOut | None = None
     is_auto_message: bool = False
     edited_at: datetime | None = None
     expires_at: datetime | None = None
@@ -2936,6 +3001,7 @@ class MessageRepliedToOut(BaseModel):
     is_deleted: bool
     is_reel_share: bool = False
     is_post_share: bool = False
+    is_video_share: bool = False
 
     class Config:
         from_attributes = True

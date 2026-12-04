@@ -24,18 +24,52 @@ PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
 CONTENT_MODELS = {
     models.ShareContentType.post: models.Post,
     models.ShareContentType.reel: models.Reel,
+    models.ShareContentType.video: models.Video,
+}
+
+# Chat-list preview line when the sender adds no note.
+DEFAULT_PREVIEWS = {
+    models.ShareContentType.post: "Sent a post",
+    models.ShareContentType.reel: "Sent a reel",
+    models.ShareContentType.video: "Sent a video",
 }
 
 
-def _get_content_or_404(db: Session, content_type: models.ShareContentType, content_id: int):
+def _get_content_or_404(
+    db: Session,
+    content_type: models.ShareContentType,
+    content_id: int | None,
+    content_uid: str | None = None,
+):
     model = CONTENT_MODELS[content_type]
-    obj = db.query(model).filter(model.id == content_id).first()
+    query = db.query(model)
+    if content_uid is not None:
+        obj = query.filter(model.video_uid == content_uid).first()
+    else:
+        obj = query.filter(model.id == content_id).first()
     if obj is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"{content_type.value.capitalize()} not found",
         )
     return obj
+
+
+def _require_video_shareable(db: Session, video: models.Video, viewer_id: int) -> None:
+    """Long videos follow their own lifecycle/visibility (not the reel
+    audience rules): an unpublished draft or a non-public video is only
+    shareable by its owner, and reported as 404 to everyone else — same
+    stance as GET /api/videos/uid/{uid}. The owner's "allow sharing"
+    switch turns sharing off for everybody but the owner."""
+    is_owner = video.user_id == viewer_id
+    if not is_owner and (
+        (video.upload_status or "PUBLISHED") != "PUBLISHED" or video.visibility != "public"
+    ):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    if not is_owner and not video.allow_sharing:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail="Sharing is disabled for this video"
+        )
 
 
 @router.post(
@@ -46,7 +80,7 @@ async def share_internal(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Instagram-style Share sheet: Post/Reel -> Share -> pick person(s)
+    """Instagram-style Share sheet: Post/Reel/Video -> Share -> pick person(s)
     and/or group(s) -> Send. This is the single place that turns a share
     into an actual chat message — the same delivery path as sharing a reel
     from inside a thread (POST /api/chat/conversations/{id}/messages with
@@ -68,7 +102,10 @@ async def share_internal(
     a targeted conversation) is raised before anything is sent, so a
     request either shares to every target or shares to none of them.
     """
-    content = _get_content_or_404(db, payload.content_type, payload.content_id)
+    content = _get_content_or_404(
+        db, payload.content_type, payload.content_id, payload.content_uid
+    )
+    content_id = content.id
     # You can only share what you could open yourself — 404 if the author
     # blocked you (either direction), 403 if it's a private account you
     # don't follow. Also doubles as the "deleted content" check: a
@@ -76,6 +113,8 @@ async def share_internal(
     _require_author_visible(db, content.user, current_user.id)
     if payload.content_type == models.ShareContentType.reel:
         require_reel_viewable(db, content, current_user.id)
+    elif payload.content_type == models.ShareContentType.video:
+        _require_video_shareable(db, content, current_user.id)
 
     # ---- resolve + validate every target before sending anything ----
 
@@ -123,9 +162,8 @@ async def share_internal(
         target_conversations.append(conversation)
     target_conversations.extend(existing_conversations)
 
-    is_post = payload.content_type == models.ShareContentType.post
-    default_preview = "Sent a post" if is_post else "Sent a reel"
-    text = payload.message or default_preview
+    ctype = payload.content_type
+    text = payload.message or DEFAULT_PREVIEWS[ctype]
     preview = text if len(text) <= 80 else text[:77] + "..."
 
     shares: list[models.Share] = []
@@ -136,8 +174,9 @@ async def share_internal(
             conversation_id=conversation.id,
             sender_id=current_user.id,
             content=payload.message,
-            shared_post_id=payload.content_id if is_post else None,
-            shared_reel_id=payload.content_id if not is_post else None,
+            shared_post_id=content_id if ctype == models.ShareContentType.post else None,
+            shared_reel_id=content_id if ctype == models.ShareContentType.reel else None,
+            shared_video_id=content_id if ctype == models.ShareContentType.video else None,
         )
         message_out = await _create_and_dispatch_message(
             db, conversation.id, message, current_user, preview
@@ -154,8 +193,8 @@ async def share_internal(
             share = models.Share(
                 sender_id=current_user.id,
                 recipient_id=uid,
-                content_type=payload.content_type,
-                content_id=payload.content_id,
+                content_type=ctype,
+                content_id=content_id,
                 message=payload.message,
             )
             db.add(share)

@@ -63,6 +63,10 @@ class LikeTargetType(str, enum.Enum):
 class ShareContentType(str, enum.Enum):
     post = "post"
     reel = "reel"
+    # Long-form Video (models.Video). Added for POST /api/share/internal;
+    # existing MySQL `shares.content_type` ENUMs are widened at startup by
+    # app/schema_sync.py.
+    video = "video"
 
 
 class SavedItemType(str, enum.Enum):
@@ -72,6 +76,11 @@ class SavedItemType(str, enum.Enum):
     reel = "reel"
     audio = "audio"
     series = "series"
+    # Long-form videos keep their bookmarks in the existing
+    # `video_saved_items` table (POST /api/videos/{id}/save). This value is
+    # only used by the API layer to route `/api/saved` reads/writes there;
+    # it is never written into `saved_items.target_type`.
+    video = "video"
 
 
 class NotificationType(str, enum.Enum):
@@ -1799,6 +1808,10 @@ class Message(Base):
     # ForeignKey, same reasoning. Only one of shared_reel_id / shared_post_id
     # is ever set on a given message — enforced in schemas.MessageCreate.
     shared_post_id = Column(Integer, nullable=True, index=True)
+    # Shared long-form Video card (POST /api/share/internal with
+    # content_type="video"). Not a ForeignKey — same reasoning as
+    # shared_reel_id. Mutually exclusive with shared_reel_id/shared_post_id.
+    shared_video_id = Column(Integer, nullable=True, index=True)
     # Story mention / story-share card in chat; intentionally not a FK so the
     # conversation history survives story expiry/deletion.
     shared_story_id = Column(Integer, nullable=True, index=True)
@@ -2875,3 +2888,37 @@ class UploadUIDSettings(Base):
     settings = Column(JSON, nullable=False, default=dict)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     __table_args__ = (UniqueConstraint("content_type", "content_id", name="uq_upload_uid_settings_content"),)
+
+
+class MediaVariant(Base):
+    """A real, FFmpeg-transcoded rendition (144p..720p) of a Reel or a
+    long-form Video. One table for both content types (content_type +
+    content_id, same discriminator pattern as UploadUIDSettings) so the two
+    entities share one transcoding pipeline — see
+    app/services/video_quality_service.py.
+
+    A row only exposes a URL once status == "ready"; "processing" rows are
+    in-flight jobs and "failed" rows are never returned as playable.
+    `source_url` records which upload the rendition was made from, so
+    replacing a video's media invalidates its old renditions."""
+
+    __tablename__ = "media_variants"
+    __table_args__ = (
+        UniqueConstraint("content_type", "content_id", "quality", name="uq_media_variant_quality"),
+        Index("ix_media_variant_content", "content_type", "content_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    content_type = Column(String(10), nullable=False)  # "reel" | "video"
+    content_id = Column(Integer, nullable=False)
+    quality = Column(String(10), nullable=False)  # "144p" .. "720p"
+    status = Column(String(20), nullable=False, default="processing", server_default="processing")
+    source_url = Column(String(500), nullable=False)
+    url = Column(String(500), nullable=True)
+    width = Column(Integer, nullable=True)
+    height = Column(Integer, nullable=True)
+    bitrate_kbps = Column(Integer, nullable=True)
+    file_size = Column(Integer, nullable=True)
+    error = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())

@@ -9,6 +9,7 @@ from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.database import Base, engine
+from app.schema_sync import sync_schema
 from app.routers import (
     auth_routes,
     user_routes,
@@ -62,12 +63,16 @@ from app.routers import (
     video_parity_routes,
     upload_lifecycle_routes,
     upload_uid_settings_routes,
+    video_quality_routes,
 )
 
 # Creates tables if they don't exist yet (fine for dev; use Alembic migrations in production).
 # For an existing DB that already has a `users` table, also run
 # `python -m app.add_profile_columns` once to add the new profile columns.
 Base.metadata.create_all(bind=engine)
+# create_all() never adds columns to existing tables; apply the additive
+# column/ENUM changes newer code depends on (see app/schema_sync.py).
+sync_schema(engine)
 
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 os.makedirs(STATIC_DIR, exist_ok=True)
@@ -136,6 +141,7 @@ app.include_router(profile_actions_routes.router)
 app.include_router(call_feature_routes.router)
 app.include_router(reel_insights_routes.router)
 app.include_router(story_routes.router)
+app.include_router(video_quality_routes.router)  # /qualities before generic reel/video routes
 app.include_router(content_routes.router)
 app.include_router(content_search_routes.router)
 app.include_router(content_routes.reels_router)
