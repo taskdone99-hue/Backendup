@@ -104,7 +104,26 @@ def sync_schema(engine: Engine) -> list[str]:
                 null_sql = "NULL" if nullable else "NOT NULL"
                 run(f"ALTER TABLE {table} MODIFY COLUMN {column} ENUM({enum_sql}) {null_sql}")
 
+    if "reels" in tables:
+        applied.extend(_backfill_reel_uids(engine))
     return applied
+
+
+def _backfill_reel_uids(engine: Engine) -> list[str]:
+    """Reels created by POST /api/reels before it assigned a video_uid have
+    NULL there, so the /api/reels/uid/... endpoints can't reach them. Give
+    each one a fresh UUID (idempotent: only touches NULL rows)."""
+    import uuid
+
+    with engine.begin() as conn:
+        ids = [r[0] for r in conn.execute(text("SELECT id FROM reels WHERE video_uid IS NULL"))]
+        for reel_id in ids:
+            conn.execute(text("UPDATE reels SET video_uid = :u WHERE id = :i AND video_uid IS NULL"),
+                         {"u": str(uuid.uuid4()), "i": reel_id})
+    if ids:
+        logger.info("schema_sync: assigned video_uid to %s reel(s)", len(ids))
+        return [f"backfilled video_uid for {len(ids)} reel(s)"]
+    return []
 
 
 if __name__ == "__main__":

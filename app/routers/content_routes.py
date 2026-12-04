@@ -6,6 +6,7 @@ thumbnail / metadata / collaborators / revenue-split" flow lives in
 video_routes.py (it operates on the same Reel rows created here, since this
 app has a rom asingle video-content type).
 """
+import uuid
 
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -1101,6 +1102,7 @@ async def create_reel(
             thumbnail_url = await run_in_threadpool(generate_video_thumbnail, url)
 
     reel = models.Reel(
+        video_uid=str(uuid.uuid4()),
         upload_status="PROCESSING" if process_async else "PUBLISHED",
         user_id=current_user.id,
         editor_state=parsed_editor_state,

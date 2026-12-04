@@ -73,8 +73,15 @@ def delete_video_comment(video_id: int, comment_id: int, db: Session = Depends(g
     if row is None: raise HTTPException(404, "Comment not found")
     video = _video(db, video_id)
     if row.user_id != user.id and video.user_id != user.id: raise HTTPException(403, "Not allowed to delete this comment")
-    db.delete(row); db.commit()
+    _delete_video_comment_row(db, row)
     return {"message": "Comment deleted"}
+
+
+def _delete_video_comment_row(db: Session, row: models.VideoComment) -> None:
+    media_url = row.media_url
+    db.delete(row); db.commit()
+    if media_url:
+        delete_media_file(media_url)  # photo/GIF comment: remove the file too
 
 # ==========================================================================
 # UID-based video comments — same behaviour as /api/reels/uid/{reel_uid}/comments
@@ -115,6 +122,27 @@ async def create_video_comment_by_uid(
     await comment_automation_service.on_video_comment_created(db, row)
     db.refresh(row)
     return _comment_dict(row, user, video_uid)
+
+
+@router.delete("/api/videos/uid/{video_uid}/comments/{comment_id}")
+def delete_video_comment_by_uid(
+    video_uid: str,
+    comment_id: int,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Delete a video comment. Allowed for the comment's author and for the
+    video's owner (moderation). Photo/GIF comments also lose their file."""
+    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    if video is None:
+        raise HTTPException(404, "Video not found")
+    row = db.query(models.VideoComment).filter_by(id=comment_id, video_id=video.id).first()
+    if row is None:
+        raise HTTPException(404, "Comment not found")
+    if row.user_id != user.id and video.user_id != user.id:
+        raise HTTPException(403, "Not allowed to delete this comment")
+    _delete_video_comment_row(db, row)
+    return {"message": "Comment deleted", "comment_id": comment_id, "video_uid": video_uid}
 
 
 @router.get("/api/videos/uid/{video_uid}/comments")

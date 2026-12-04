@@ -814,6 +814,22 @@ async def add_reel_comment_by_uid(
     return _to_comment_out(db, comment, current_user.id)
 
 
+@router.delete("/api/reels/uid/{reel_uid}/comments/{comment_id}", response_model=schemas.MessageResponse)
+def delete_reel_comment_by_uid(
+    reel_uid: str,
+    comment_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """UID twin of DELETE /api/comments/{comment_id}: same rules (own
+    comments only) and same cleanup (replies and likes)."""
+    reel = _get_reel_by_uid_or_404(db, reel_uid)
+    comment = db.query(models.Comment).filter(models.Comment.id == comment_id).first()
+    if comment is None or comment.reel_id != reel.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+    return delete_comment(comment_id, db, current_user)
+
+
 @router.get("/api/reels/uid/{reel_uid}/comments",
             response_model=schemas.PaginatedCommentsResponse)
 def get_reel_comments_by_uid(
