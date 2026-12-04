@@ -20,13 +20,13 @@ Gender is optional by design — existing frontend calls to `/register` that
 don't send it will keep working exactly as before, with `gender` simply
 staying `null` until you're ready to require it.
 
-## Deploy to your server (32.199.119.31)
+## Deploy to your server (168.144.222.21)
 
 Same process as last time:
 
 ```bash
-scp -r otp-auth-api-gender user@32.199.119.31:/home/user/
-ssh user@32.199.119.31
+scp -r otp-auth-api-gender user@168.144.222.21:/home/user/
+ssh user@168.144.222.21
 cd /home/user/otp-auth-api-gender
 
 python -m venv venv
@@ -71,10 +71,11 @@ Run those two statements once, then start the API as normal.
 ## Verify
 
 ```bash
-curl -X POST http://32.199.119.31:8000/api/auth/register \
+curl -X POST http://168.144.222.21:8001/api/auth/register \
   -H "Content-Type: application/json" \
   -d '{"username":"testuser1","identifier":"test1@example.com","password":"testpass123","date_of_birth":"2000-01-01","gender":"female"}'
 ```
 
 Then check `/docs` — the `RegisterRequest` schema in Swagger should now show
 `gender` as an available (optional) field.
+
