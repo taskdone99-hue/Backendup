@@ -2047,6 +2047,11 @@ class ChatOptionIn(BaseModel):
         return _clean_option_action(v)
 
 
+class ChatLinkOptionIn(ChatOptionIn):
+    """A button that opens `url` (internal use: automation CTA buttons)."""
+    url: str = Field(..., max_length=1000)
+
+
 def _reject_duplicate_options(options: list["ChatOptionIn"]) -> None:
     titles = [o.title.casefold() for o in options]
     actions = [o.action.casefold() for o in options]
@@ -2102,6 +2107,8 @@ class ChatOptionOut(BaseModel):
     id: int
     title: str
     action: str
+    # Set for a link button: the client opens this URL when tapped.
+    url: str | None = None
     is_enabled: bool = True
 
     class Config:
@@ -3555,3 +3562,194 @@ class ContentCategoryOption(BaseModel):
     id: str
     label: str
     allowsCustom: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Comment-to-DM automation  (/api/comment-dm-automations)
+# ---------------------------------------------------------------------------
+
+CDM_MAX_KEYWORDS = 20
+CDM_MAX_BUTTONS = 3
+_CDM_URL_RE = re.compile(r"^https?://[^\s/$.?#][^\s]*$", re.IGNORECASE)
+
+
+def _cdm_clean_keyword(v: str) -> str:
+    v = " ".join((v or "").split()).upper()
+    if not v:
+        raise ValueError("Keyword can't be empty")
+    if len(v) > 50:
+        raise ValueError("Keyword can be at most 50 characters")
+    return v
+
+
+def _cdm_clean_label(v: str) -> str:
+    v = (v or "").strip()
+    if not v:
+        raise ValueError("Button label can't be empty")
+    if len(v) > 24:
+        raise ValueError("Button label can be at most 24 characters")
+    if not v.isprintable():
+        raise ValueError("Button label can't contain line breaks")
+    return v
+
+
+class CommentDMFlowButtonIn(BaseModel):
+    label: str = Field(..., examples=["Open Resource →"])
+    url: str = Field(..., max_length=1000, examples=["https://krizil.app/guide"])
+
+    @field_validator("label")
+    @classmethod
+    def _label(cls, v: str) -> str:
+        return _cdm_clean_label(v)
+
+    @field_validator("url")
+    @classmethod
+    def _url(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not _CDM_URL_RE.match(v):
+            raise ValueError("Destination URL must be a valid http(s) URL")
+        return v
+
+
+class CommentDMFlowButtonOut(BaseModel):
+    id: int
+    label: str
+    url: str
+    position: int
+
+    class Config:
+        from_attributes = True
+
+
+class _CommentDMFlowFields(BaseModel):
+    name: str | None = Field(default=None, max_length=100)
+    content_type: Literal["post", "reel", "video"] | None = Field(
+        default=None, description="Scope to one post/reel/video; omit both for all your content")
+    content_id: int | None = Field(default=None, gt=0)
+    reply_enabled: bool | None = Field(default=None, description="Step 1: post a public reply under the comment")
+    reply_message: str | None = Field(default=None, max_length=140, examples=["Check your DMs!"])
+    keywords: list[str] | None = Field(default=None, examples=[["LINK", "GUIDE"]])
+    dm_message: str | None = Field(default=None, max_length=1000,
+                                   examples=["Hey! Thanks for commenting. Tap below to get the link 👇"])
+    reaction_label: str | None = Field(default=None, examples=["Send link"])
+    hook_message: str | None = Field(default=None, max_length=1000,
+                                     examples=["Here is your exclusive resource! Tap the button below to open it:"])
+    buttons: list[CommentDMFlowButtonIn] | None = None
+    once_per_user: bool | None = None
+
+    @field_validator("reply_message", "dm_message", "hook_message", "name")
+    @classmethod
+    def _strip(cls, v: str | None) -> str | None:
+        if v is None:
+            return None
+        v = v.strip()
+        return v or None
+
+    @field_validator("reaction_label")
+    @classmethod
+    def _reaction(cls, v: str | None) -> str | None:
+        return None if v is None else _cdm_clean_label(v)
+
+    @field_validator("keywords")
+    @classmethod
+    def _keywords(cls, v: list[str] | None) -> list[str] | None:
+        if v is None:
+            return None
+        cleaned = list(dict.fromkeys(_cdm_clean_keyword(k) for k in v))
+        if len(cleaned) > CDM_MAX_KEYWORDS:
+            raise ValueError(f"At most {CDM_MAX_KEYWORDS} keywords")
+        return cleaned
+
+    @field_validator("buttons")
+    @classmethod
+    def _buttons(cls, v: list[CommentDMFlowButtonIn] | None):
+        if v is None:
+            return None
+        if len(v) > CDM_MAX_BUTTONS:
+            raise ValueError(f"At most {CDM_MAX_BUTTONS} CTA buttons")
+        labels = [b.label.casefold() for b in v]
+        if len(set(labels)) != len(labels):
+            raise ValueError("CTA button labels must be unique")
+        return v
+
+    @model_validator(mode="after")
+    def _scope(self):
+        sent = {"content_type", "content_id"} & self.model_fields_set
+        if sent and (len(sent) == 1 or (self.content_type is None) != (self.content_id is None)):
+            raise ValueError("content_type and content_id must be sent together")
+        return self
+
+
+class CommentDMFlowAutomationCreate(_CommentDMFlowFields):
+    activate: bool = Field(default=False, description="Save and go live in one call (Save button)")
+
+
+class CommentDMFlowAutomationUpdate(_CommentDMFlowFields):
+    """Partial update: only the fields you send change. Send content_type
+    and content_id as null together to widen the scope to all content."""
+
+
+class CommentDMFlowAutomationOut(BaseModel):
+    id: int
+    user_id: int
+    name: str | None
+    status: str
+    is_live: bool
+    content_type: str | None
+    content_id: int | None
+    reply_enabled: bool
+    reply_message: str | None
+    keywords: list[str]
+    dm_message: str | None
+    reaction_label: str | None
+    hook_message: str | None
+    buttons: list[CommentDMFlowButtonOut]
+    once_per_user: bool
+    missing_fields: list[str] = Field(description="What still blocks activation; [] when ready")
+    stats: dict
+    activated_at: datetime | None
+    created_at: datetime
+    updated_at: datetime | None
+
+
+class CommentDMFlowAutomationList(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[CommentDMFlowAutomationOut]
+
+
+class CommentDMFlowTestRequest(BaseModel):
+    comment_text: str = Field(..., min_length=1, max_length=2200, examples=["Can you send me the LINK please? 🔥"])
+
+
+class CommentDMFlowExecutionOut(BaseModel):
+    id: int
+    automation_id: int
+    is_test: bool
+    status: str
+    skip_reason: str | None
+    error: str | None
+    commenter_id: int | None
+    content_type: str | None
+    content_id: int | None
+    comment_id: int | None
+    comment_text: str | None
+    matched_keyword: str | None
+    reply_comment_id: int | None
+    conversation_id: int | None
+    dm_message_id: int | None
+    hook_message_id: int | None
+    reaction_tapped_at: datetime | None
+    hook_sent_at: datetime | None
+    created_at: datetime
+
+    class Config:
+        from_attributes = True
+
+
+class CommentDMFlowExecutionList(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[CommentDMFlowExecutionOut]

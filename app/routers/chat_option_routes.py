@@ -35,6 +35,7 @@ from app.routers.chat_routes import (
     _to_message_out,
 )
 from app.services import chat_option_service as svc
+from app.services import comment_automation_service
 from app.ws_manager import manager
 
 router = APIRouter(prefix="/api/chat", tags=["chat-options"])
@@ -418,7 +419,7 @@ async def delete_option(
         404: {"description": "Message not found, or the option isn't on this message"},
     },
 )
-def select_option(
+async def select_option(
     message_id: int,
     payload: schemas.ChatOptionSelectRequest,
     db: Session = Depends(get_db),
@@ -476,6 +477,11 @@ def select_option(
             db.commit()
         except IntegrityError:  # concurrent double-tap: the other request recorded it
             db.rollback()
+
+    # Comment-to-DM automation reaction button ("Send link"): deliver the
+    # hook DM with its CTA link buttons (once per execution).
+    if option.action.startswith(comment_automation_service.ACTION_PREFIX):
+        await comment_automation_service.on_option_selected(db, message, option, current_user)
 
     return schemas.ChatOptionSelectionOut(
         message_id=message_id,

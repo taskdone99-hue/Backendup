@@ -1064,7 +1064,8 @@ async def _create_and_dispatch_message(
         db.add(models.StickerUsage(user_id=current_user.id, sticker_id=message.sticker_id))
     for position, option in enumerate(options or []):
         message.options.append(models.ChatMessageOption(
-            title=option.title, action=option.action, display_order=position
+            title=option.title, action=option.action, display_order=position,
+            url=getattr(option, "url", None),
         ))
     db.commit()
     db.refresh(message)

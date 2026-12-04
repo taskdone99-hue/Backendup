@@ -36,6 +36,9 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     "messages": [
         ("shared_video_id", "INTEGER NULL"),
     ],
+    "chat_message_options": [
+        ("url", "VARCHAR(1000) NULL"),
+    ],
 }
 
 _REQUIRED_INDEXES: list[tuple[str, str, str]] = [

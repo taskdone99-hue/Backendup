@@ -64,6 +64,7 @@ from app.routers import (
     upload_lifecycle_routes,
     upload_uid_settings_routes,
     video_quality_routes,
+    comment_automation_routes,
 )
 
 # Creates tables if they don't exist yet (fine for dev; use Alembic migrations in production).
@@ -164,6 +165,7 @@ app.include_router(snap_routes.router)
 app.include_router(chat_routes.router)
 app.include_router(chat_conversation_settings_routes.router)
 app.include_router(chat_option_routes.router)
+app.include_router(comment_automation_routes.router)  # Comment-to-DM automation
 app.include_router(notification_routes.router)
 app.include_router(post_details_routes.router)
 app.include_router(membership_routes.router)

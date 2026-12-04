@@ -131,6 +131,11 @@ async def _notify_comment_mentions(db: Session, comment: models.Comment, author:
         )
     if newly_mentioned:
         db.commit()
+    # Every new post/reel comment flows through here (add, media, reply,
+    # uid variants), so this is the single trigger point for Comment-to-DM
+    # automation. It never raises.
+    from app.services import comment_automation_service
+    await comment_automation_service.on_comment_created(db, comment)
 
 
 # ==========================================================================

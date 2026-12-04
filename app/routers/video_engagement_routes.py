@@ -10,6 +10,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.routers.comment_routes import _enforce_owner_comment_settings
 from app.services.media_service import delete_media_file, save_upload_file
+from app.services import comment_automation_service
 from app.services.privacy_service import is_blocked, restricted_user_ids
 
 router = APIRouter(tags=["Video Engagement", "Content Interactions"])
@@ -45,7 +46,7 @@ def _comment_dict(row: models.VideoComment, user: models.User | None = None, vid
     return out
 
 @router.post("/api/videos/{video_id}/comments", status_code=201)
-def create_video_comment(video_id: int, payload: VideoCommentIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+async def create_video_comment(video_id: int, payload: VideoCommentIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     video = _video(db, video_id)
     if not video.allow_comments:
         raise HTTPException(403, "Comments are disabled for this video")
@@ -53,6 +54,8 @@ def create_video_comment(video_id: int, payload: VideoCommentIn, db: Session = D
     if not row.content:
         raise HTTPException(400, "Comment cannot be empty")
     db.add(row); db.commit(); db.refresh(row)
+    await comment_automation_service.on_video_comment_created(db, row)
+    db.refresh(row)
     return _comment_dict(row)
 
 @router.get("/api/videos/{video_id}/comments")
@@ -97,7 +100,7 @@ def _require_video_comments_open(video: models.Video) -> None:
 
 
 @router.post("/api/videos/uid/{video_uid}/comments", status_code=201)
-def create_video_comment_by_uid(
+async def create_video_comment_by_uid(
     video_uid: str,
     payload: schemas.CommentCreate,
     db: Session = Depends(get_db),
@@ -108,6 +111,8 @@ def create_video_comment_by_uid(
     _enforce_owner_comment_settings(db, video.user_id, user.id)
     row = models.VideoComment(video_id=video.id, user_id=user.id, content=payload.content)
     db.add(row); db.commit(); db.refresh(row)
+    await comment_automation_service.on_video_comment_created(db, row)
+    db.refresh(row)
     return _comment_dict(row, user, video_uid)
 
 
@@ -146,7 +151,7 @@ def list_video_comments_by_uid(
 
 
 @router.post("/api/videos/uid/{video_uid}/comments/media", status_code=201)
-def create_video_media_comment_by_uid(
+async def create_video_media_comment_by_uid(
     video_uid: str,
     media: UploadFile = File(...),
     caption: str = Form(""),
@@ -179,6 +184,8 @@ def create_video_media_comment_by_uid(
         db.rollback()
         delete_media_file(media_url)
         raise
+    await comment_automation_service.on_video_comment_created(db, row)
+    db.refresh(row)
     return _comment_dict(row, user, video_uid)
 
 

@@ -1867,6 +1867,9 @@ class ChatMessageOption(Base):
     message_id = Column(Integer, ForeignKey("messages.id", ondelete="CASCADE"), nullable=False, index=True)
     title = Column(String(24), nullable=False)
     action = Column(String(50), nullable=False)
+    # Optional link: a URL button opens this instead of posting a choice
+    # (used by Comment-to-DM automation CTA buttons). NULL = quick reply.
+    url = Column(String(1000), nullable=True)
     display_order = Column(Integer, default=0, nullable=False)
     is_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
     created_at = Column(DateTime(timezone=True), server_default=func.now())
@@ -2920,5 +2923,105 @@ class MediaVariant(Base):
     bitrate_kbps = Column(Integer, nullable=True)
     file_size = Column(Integer, nullable=True)
     error = Column(String(500), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+# ---------------------------------------------------------------------------
+# Comment-to-DM automation (Reply -> Keyword -> Hook -> Preview flow).
+# Runs inside this app: a matching comment on the owner's post/reel/video
+# gets a public reply and an in-app DM with a reaction button; tapping that
+# button sends the "hook" DM with CTA link buttons. See
+# app/services/comment_automation_service.py.
+# ---------------------------------------------------------------------------
+class CommentDMAutomation(Base):
+    __tablename__ = "comment_dm_automations"
+    __table_args__ = (Index("ix_cdm_owner_status", "user_id", "status"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    name = Column(String(100), nullable=True)
+    status = Column(String(20), nullable=False, default="draft", server_default="draft")  # draft|active|paused
+    # Scope: one post / reel / video of the owner, or NULL+NULL = all of the
+    # owner's posts, reels and videos.
+    content_type = Column(String(10), nullable=True)
+    content_id = Column(Integer, nullable=True, index=True)
+    # Step 1 — Reply
+    reply_enabled = Column(Boolean, nullable=False, default=True, server_default=expression.true())
+    reply_message = Column(String(140), nullable=True)
+    # Step 2 — Keyword (keywords in their own table), opening DM + reaction button
+    dm_message = Column(Text, nullable=True)
+    reaction_label = Column(String(24), nullable=True)
+    # Step 3 — Hook (CTA buttons in their own table)
+    hook_message = Column(Text, nullable=True)
+    # Only DM each commenter once per automation.
+    once_per_user = Column(Boolean, nullable=False, default=True, server_default=expression.true())
+    activated_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    user = relationship("User", foreign_keys=[user_id])
+    keywords = relationship(
+        "CommentDMAutomationKeyword", cascade="all, delete-orphan",
+        order_by="CommentDMAutomationKeyword.id", back_populates="automation",
+    )
+    buttons = relationship(
+        "CommentDMAutomationButton", cascade="all, delete-orphan",
+        order_by="CommentDMAutomationButton.position", back_populates="automation",
+    )
+
+
+class CommentDMAutomationKeyword(Base):
+    __tablename__ = "comment_dm_automation_keywords"
+    __table_args__ = (UniqueConstraint("automation_id", "keyword", name="uq_cdm_keyword"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    automation_id = Column(Integer, ForeignKey("comment_dm_automations.id", ondelete="CASCADE"), nullable=False, index=True)
+    keyword = Column(String(50), nullable=False)  # stored upper-case
+    automation = relationship("CommentDMAutomation", back_populates="keywords")
+
+
+class CommentDMAutomationButton(Base):
+    __tablename__ = "comment_dm_automation_buttons"
+
+    id = Column(Integer, primary_key=True, index=True)
+    automation_id = Column(Integer, ForeignKey("comment_dm_automations.id", ondelete="CASCADE"), nullable=False, index=True)
+    label = Column(String(24), nullable=False)
+    url = Column(String(1000), nullable=False)
+    position = Column(Integer, nullable=False, default=0)
+    automation = relationship("CommentDMAutomation", back_populates="buttons")
+
+
+class CommentDMAutomationExecution(Base):
+    """Execution log, one row per (automation, comment). `event_key` is
+    unique, so the same comment can never be processed twice (retries,
+    double submits, concurrent workers)."""
+    __tablename__ = "comment_dm_automation_executions"
+    __table_args__ = (
+        UniqueConstraint("event_key", name="uq_cdm_execution_event"),
+        Index("ix_cdm_exec_automation_created", "automation_id", "created_at"),
+        Index("ix_cdm_exec_automation_commenter", "automation_id", "commenter_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    automation_id = Column(Integer, ForeignKey("comment_dm_automations.id", ondelete="CASCADE"), nullable=False, index=True)
+    event_key = Column(String(100), nullable=False)
+    is_test = Column(Boolean, nullable=False, default=False, server_default=expression.false())
+    commenter_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    content_type = Column(String(10), nullable=True)
+    content_id = Column(Integer, nullable=True)
+    comment_id = Column(Integer, nullable=True)
+    comment_text = Column(String(2200), nullable=True)
+    matched_keyword = Column(String(50), nullable=True)
+    # processing | completed | skipped | failed | dry_run
+    status = Column(String(20), nullable=False, default="processing", server_default="processing")
+    skip_reason = Column(String(100), nullable=True)
+    error = Column(String(500), nullable=True)
+    reply_comment_id = Column(Integer, nullable=True)
+    conversation_id = Column(Integer, nullable=True)
+    dm_message_id = Column(Integer, nullable=True)
+    hook_message_id = Column(Integer, nullable=True)
+    reaction_tapped_at = Column(DateTime(timezone=True), nullable=True)
+    hook_sent_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
