@@ -3025,3 +3025,43 @@ class CommentDMAutomationExecution(Base):
     hook_sent_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class MediaProcessingJob(Base):
+    """Durable media-processing queue (FFmpeg probe, thumbnail, quality
+    renditions) so upload requests can return as soon as the original file
+    is stored. Workers claim rows with an atomic UPDATE, so any number of
+    API processes / `python -m app.media_worker` instances can share it.
+
+    `upload_id` is the public id returned with HTTP 202 and polled at
+    GET /api/media/jobs/{upload_id}."""
+
+    __tablename__ = "media_processing_jobs"
+    __table_args__ = (
+        Index("ix_media_jobs_status_next", "status", "next_attempt_at"),
+        Index("ix_media_jobs_target", "target_type", "target_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    upload_id = Column(String(36), nullable=False, unique=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    target_type = Column(String(10), nullable=False)  # reel | video
+    target_id = Column(Integer, nullable=False)
+    # reel_create | video_create | lifecycle_upload
+    kind = Column(String(30), nullable=False)
+    # queued | processing | completed | failed
+    status = Column(String(20), nullable=False, default="queued", server_default="queued")
+    progress = Column(Integer, nullable=False, default=0, server_default="0")
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    max_attempts = Column(Integer, nullable=False, default=3, server_default="3")
+    next_attempt_at = Column(DateTime(timezone=True), nullable=True)
+    locked_at = Column(DateTime(timezone=True), nullable=True)
+    locked_by = Column(String(64), nullable=True)
+    source_url = Column(String(500), nullable=False)
+    # Thumbnail the client uploaded (never regenerated / deleted by cleanup).
+    custom_thumbnail_url = Column(String(500), nullable=True)
+    error = Column(String(500), nullable=True)
+    result = Column(JSON, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    completed_at = Column(DateTime(timezone=True), nullable=True)

@@ -35,16 +35,17 @@ in production — nothing in the routes below needs to change either way).
 from pathlib import Path
 import uuid
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, UploadFile, status
 from sqlalchemy.orm import Session
 
 from app.services.video_settings_service import normalize_age_restriction
 from app import models, schemas
 from app.auth import get_current_user
 from app.database import get_db
-from app.services.media_service import generate_video_thumbnail, save_upload_file, STATIC_ROOT, _public_url
+from app.services.media_service import delete_media_file, generate_video_thumbnail, save_upload_file, STATIC_ROOT, _public_url
 from app.services.location_service import find_or_create_location
-from app.services import editor_state_service, video_settings_service as vss
+from app.services import editor_state_service, media_jobs, video_settings_service as vss
+from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/reel-tools", tags=["legacy reel upload settings"])
 videos_router = APIRouter(
@@ -155,24 +156,34 @@ def upload_video(
     editor_state: str | None = Form(
         default=None, description=editor_state_service.EDITOR_STATE_FORM_DESCRIPTION
     ),
+    request: Request = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Header `Prefer: respond-async` answers 202 with an `upload_id`
+    while the thumbnail is generated in the background (see POST /api/reels)."""
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)  # before the file is written
+    process_async = request is not None and media_jobs.wants_async(request)
     url, kind = save_upload_file(file, "reels", allow_video=True)
     if kind != "video":
+        delete_media_file(url)
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="File must be a video")
 
-    thumbnail_url = generate_video_thumbnail(url)
+    thumbnail_url = None if process_async else generate_video_thumbnail(url)
 
     video = models.Reel(
-        user_id=current_user.id, video_uid=str(uuid.uuid4()), upload_status="PUBLISHED", upload_progress=100,
+        user_id=current_user.id, video_uid=str(uuid.uuid4()),
+        upload_status="PROCESSING" if process_async else "PUBLISHED", upload_progress=100,
         title=title, caption=caption, video_url=url,
         thumbnail_url=thumbnail_url, editor_state=parsed_editor_state,
     )
     db.add(video)
     db.commit()
     db.refresh(video)
+    if process_async:
+        job = media_jobs.enqueue(db, user_id=current_user.id, target_type="reel", target_id=video.id,
+                                 kind="reel_create", source_url=url)
+        return accepted_upload_response(db, job, reel=_to_reel_detail(db, video, current_user.id))
     return _to_reel_detail(db, video, current_user.id)
 
 

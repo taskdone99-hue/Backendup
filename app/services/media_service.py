@@ -26,6 +26,7 @@ STATIC_ROOT = Path(__file__).resolve().parent.parent / "static"
 # Keep uploads modest — these are avatars/posts/reels/stories, not raw video masters.
 MAX_IMAGE_BYTES = 50 * 1024 * 1024   # 50 MB
 MAX_VIDEO_BYTES = 100 * 1024 * 1024  # 100 MB
+COPY_CHUNK_BYTES = 4 * 1024 * 1024  # bounded memory, few syscalls
 MAX_AUDIO_BYTES = 25 * 1024 * 1024   # 25 MB — voice notes, not music tracks
 
 ALLOWED_IMAGE_TYPES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
@@ -86,10 +87,23 @@ def save_upload_file(
     target_dir.mkdir(parents=True, exist_ok=True)
     target_path = target_dir / filename
 
+    # Starlette knows the size of a fully received upload: reject an
+    # oversized file before copying a single byte of it.
+    declared = getattr(file, "size", None)
+    if declared is not None and declared > max_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"File too large — max {max_bytes // (1024 * 1024)}MB",
+        )
+
     size = 0
     write_started = time.perf_counter()
-    with open(target_path, "wb") as out:
-        while chunk := file.file.read(1024 * 1024):
+    try:
+        file.file.seek(0)
+    except (AttributeError, OSError, ValueError):
+        pass
+    with open(target_path, "wb", buffering=0) as out:
+        while chunk := file.file.read(COPY_CHUNK_BYTES):
             size += len(chunk)
             if size > max_bytes:
                 out.close()

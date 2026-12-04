@@ -1,6 +1,7 @@
 """Long-form video comments/likes and owner analytics interaction events."""
 from datetime import datetime, timezone
 from typing import Literal
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import or_
@@ -172,7 +173,7 @@ async def create_video_media_comment_by_uid(
         raise HTTPException(403, "Photo comments are disabled")
     _enforce_owner_comment_settings(db, video.user_id, user.id)
 
-    media_url, _kind = save_upload_file(media, "comments")
+    media_url, _kind = await run_in_threadpool(save_upload_file, media, "comments")
     row = models.VideoComment(
         video_id=video.id, user_id=user.id, content=(caption or "").strip(),
         media_url=media_url, media_type="gif" if is_gif else "photo",

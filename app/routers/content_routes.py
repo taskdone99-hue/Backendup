@@ -10,7 +10,8 @@ app has a rom asingle video-content type).
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -19,6 +20,8 @@ from app.database import get_db
 from app import models, schemas
 from app.auth import get_current_user, get_current_user_optional
 from app.form_fields import OptionalFloatForm, OptionalIntForm
+from app.services import media_jobs
+from app.routers.media_job_routes import accepted_upload_response
 from app.services.media_service import (
     delete_media_file,
     generate_video_thumbnail,
@@ -967,10 +970,20 @@ async def create_reel(
     tag_user_ids: str | None = Form(
         default=None, description="Comma-separated user ids to tag, e.g. '12,15,20'"
     ),
+    request: Request = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """
+    **Fast path (recommended):** send header `Prefer: respond-async` (or
+    `?processing=async`). The original file is stored and the request
+    answers **202** right away with an `upload_id`; duration, thumbnail and
+    quality renditions are produced in the background. Poll
+    GET /api/media/jobs/{upload_id}. The reel stays out of feeds
+    (upload_status PROCESSING) until processing finishes, then becomes
+    PUBLISHED. Without the header the old inline behavior (201) is kept,
+    unless the server sets MEDIA_ASYNC_PROCESSING=1.
+
     `tag_user_ids` tags people as the reel is created (same rules as POST
     /api/reels/{id}/tags: no blocked users, respects each person's "who can
     tag me" / approve-manually settings, they get notified). The whole
@@ -1053,28 +1066,42 @@ async def create_reel(
         # Reuse the editor-state size/JSON validation for the merged object.
         parsed_editor_state = editor_state_service.check_object(parsed_editor_state)
 
-    url, kind = save_upload_file(file, "reels", allow_video=True)
+    process_async = request is not None and media_jobs.wants_async(request)
+
+    # Disk writes and FFmpeg are blocking: run them in the threadpool so this
+    # async handler never stalls the event loop for other requests.
+    url, kind = await run_in_threadpool(save_upload_file, file, "reels", allow_video=True)
     if kind != "video":
+        await run_in_threadpool(delete_media_file, url)
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Reels must be a video file"
         )
 
-    # Extract and store the real video duration. This is used by WatchSession
-    # validation so a viewer cannot accumulate more watch time than the reel
-    # actually contains.
-    duration_seconds = get_video_duration(url)
-
     thumbnail_url = None
+    custom_thumbnail = False
     if thumbnail is not None and thumbnail.filename:
-        thumbnail_url, thumb_kind = save_upload_file(thumbnail, "thumbnails", allow_video=False)
+        thumbnail_url, thumb_kind = await run_in_threadpool(
+            save_upload_file, thumbnail, "thumbnails", allow_video=False
+        )
         if thumb_kind != "image":
+            await run_in_threadpool(delete_media_file, url)
+            await run_in_threadpool(delete_media_file, thumbnail_url)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Thumbnail must be an image file"
             )
-    else:
-        thumbnail_url = generate_video_thumbnail(url)
+        custom_thumbnail = True
+
+    duration_seconds = None
+    if not process_async:
+        # Extract and store the real video duration. This is used by
+        # WatchSession validation so a viewer cannot accumulate more watch
+        # time than the reel actually contains.
+        duration_seconds = await run_in_threadpool(get_video_duration, url)
+        if not custom_thumbnail:
+            thumbnail_url = await run_in_threadpool(generate_video_thumbnail, url)
 
     reel = models.Reel(
+        upload_status="PROCESSING" if process_async else "PUBLISHED",
         user_id=current_user.id,
         editor_state=parsed_editor_state,
         caption=caption,
@@ -1115,6 +1142,13 @@ async def create_reel(
     db.commit()
     await tag_service.notify_new_tags(db, "reel", reel.id, current_user, new_tags)
 
+    if process_async:
+        job = media_jobs.enqueue(
+            db, user_id=current_user.id, target_type="reel", target_id=reel.id,
+            kind="reel_create", source_url=url,
+            custom_thumbnail_url=thumbnail_url if custom_thumbnail else None,
+        )
+        return accepted_upload_response(db, job, reel=_to_reel_detail(db, reel, current_user.id))
     return _to_reel_detail(db, reel, current_user.id)
 
 

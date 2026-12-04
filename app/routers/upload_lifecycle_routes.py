@@ -3,7 +3,7 @@
 import json
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from sqlalchemy import func
@@ -13,7 +13,10 @@ from app.services.video_settings_service import normalize_age_restriction
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
+from app.services import media_jobs
+from app.routers.media_job_routes import accepted_upload_response
 from app.services.media_service import (
+    delete_media_file,
     save_upload_file,
     get_video_metadata,
     generate_video_thumbnail,
@@ -195,8 +198,10 @@ def initiate_video(
     )
 
 
-def _upload(db, model, uid, file, user, folder):
+def _upload(db, model, uid, file, user, folder, request=None):
     row = _get(db, model, uid, user)
+    if request is not None and media_jobs.wants_async(request):
+        return _upload_async(db, model, uid, row, file, user, folder)
 
     row.upload_status = "UPLOADING"
     row.upload_progress = 0
@@ -257,30 +262,71 @@ def _upload(db, model, uid, file, user, folder):
     }
 
 
-@router.put("/api/reels/{reel_uid}/upload")
+def _upload_async(db, model, uid, row, file, user, folder):
+    """Store the file and queue metadata/thumbnail work: answers 202."""
+    row.upload_status = "UPLOADING"
+    row.upload_progress = 0
+    db.commit()
+    url, kind = save_upload_file(file, folder, allow_video=True)
+    if kind != "video":
+        delete_media_file(url)
+        raise HTTPException(400, "File must be a video")
+    old_url = row.video_url
+    row.video_url = url
+    row.upload_status = "PROCESSING"
+    row.upload_progress = 100
+    if model is models.Video:
+        path = _local_path_from_url(url)
+        row.mime_type = file.content_type or "video/mp4"
+        row.file_size = path.stat().st_size if path else 0
+        if not row.title:
+            row.title = (file.filename or "Untitled video")[:150]
+    db.commit()
+    if old_url and old_url != url:
+        delete_media_file(old_url)
+    job = media_jobs.enqueue(
+        db, user_id=user.id, target_type="reel" if model is models.Reel else "video",
+        target_id=row.id, kind="lifecycle_upload", source_url=url,
+    )
+    return accepted_upload_response(
+        db, job, **{**_uid_response(model, uid), "video_url": url, "thumbnail_url": None},
+    )
+
+
+_ASYNC_DOC = (
+    "Header `Prefer: respond-async` (or `?processing=async`) answers 202 with an `upload_id` "
+    "as soon as the file is stored; metadata and thumbnail are produced in the background "
+    "(poll GET /api/media/jobs/{upload_id} or the status endpoint). For large files see the "
+    "resumable PUT .../upload/chunk endpoints."
+)
+
+
+@router.put("/api/reels/{reel_uid}/upload", description=_ASYNC_DOC)
 def upload_reel(
     reel_uid: str,
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    return _upload(db, models.Reel, reel_uid, file, user, "reels")
+    return _upload(db, models.Reel, reel_uid, file, user, "reels", request)
 
 
-@router.put("/api/videos/{video_uid}/upload")
+@router.put("/api/videos/{video_uid}/upload", description=_ASYNC_DOC)
 def upload_video(
     video_uid: str,
+    request: Request,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    return _upload(db, models.Video, video_uid, file, user, "videos")
+    return _upload(db, models.Video, video_uid, file, user, "videos", request)
 
 
 def _status(db, model, uid, user):
     row = _get(db, model, uid, user)
 
-    return {
+    body = {
         **_uid_response(model, row.video_uid),
         "record_id": row.id,
         "upload_status": row.upload_status,
@@ -288,6 +334,24 @@ def _status(db, model, uid, user):
         "video_url": row.video_url,
         "thumbnail_url": row.thumbnail_url,
     }
+    job = media_jobs.latest_job_for(db, "reel" if model is models.Reel else "video", row.id)
+    if job is not None:
+        body["processing"] = {
+            "upload_id": job.upload_id, "status": job.status, "progress": job.progress,
+            "attempts": job.attempts, "error": job.error if job.status == "failed" else None,
+            "status_url": f"/api/media/jobs/{job.upload_id}",
+        }
+    return body
+
+
+def _require_processed(db, model, row):
+    job = media_jobs.latest_job_for(db, "reel" if model is models.Reel else "video", row.id)
+    if job is None or job.source_url != row.video_url:
+        return
+    if job.status in ("queued", "processing"):
+        raise HTTPException(409, "Media is still processing; try again shortly")
+    if job.status == "failed":
+        raise HTTPException(409, f"Media processing failed: {job.error}")
 
 
 @router.get("/api/reels/{reel_uid}/status")
@@ -352,6 +416,7 @@ def _complete(db, model, uid, user):
             409,
             "Upload a video file before completing",
         )
+    _require_processed(db, model, row)
 
     row.upload_status = "READY"
     row.upload_progress = 100

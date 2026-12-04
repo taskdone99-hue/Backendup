@@ -65,6 +65,7 @@ from app.routers import (
     upload_uid_settings_routes,
     video_quality_routes,
     comment_automation_routes,
+    media_job_routes,
 )
 
 # Creates tables if they don't exist yet (fine for dev; use Alembic migrations in production).
@@ -79,6 +80,20 @@ STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 os.makedirs(STATIC_DIR, exist_ok=True)
 
 app = FastAPI(title="Phone OTP Auth API")
+
+
+@app.on_event("startup")
+def _start_media_worker() -> None:
+    # Background FFmpeg/thumbnail/quality processing (app/services/media_jobs.py).
+    from app import database
+    from app.services import media_jobs
+    media_jobs.start_worker(database.SessionLocal)
+
+
+@app.on_event("shutdown")
+def _stop_media_worker() -> None:
+    from app.services import media_jobs
+    media_jobs.stop_worker()
 
 app.add_middleware(
     CORSMiddleware,
@@ -142,6 +157,7 @@ app.include_router(profile_actions_routes.router)
 app.include_router(call_feature_routes.router)
 app.include_router(reel_insights_routes.router)
 app.include_router(story_routes.router)
+app.include_router(media_job_routes.router)  # upload processing status + chunked uploads
 app.include_router(video_quality_routes.router)  # /qualities before generic reel/video routes
 app.include_router(content_routes.router)
 app.include_router(content_search_routes.router)

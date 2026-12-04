@@ -166,6 +166,10 @@ def viewer_can_view(db: Session, reel: models.Reel, viewer_id: int | None) -> bo
             return True
     if is_schedule_pending(reel):
         return False
+    # Uploads still being processed (or drafts) are owner-only, matching
+    # the feeds, which list PUBLISHED reels only.
+    if (getattr(reel, "upload_status", None) or "PUBLISHED").upper() != "PUBLISHED":
+        return False
     visibility = reel.visibility or models.ReelVisibility.public.value
     if visibility == models.ReelVisibility.members.value:
         if not viewer_is_member(db, reel, viewer_id):

@@ -7,7 +7,7 @@ import mimetypes
 import json
 import uuid
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
@@ -18,7 +18,8 @@ from app.services.media_service import (
     STATIC_ROOT, _local_path_from_url, delete_media_file,
     generate_video_thumbnail, get_video_metadata, save_upload_file,
 )
-from app.services import editor_state_service
+from app.services import editor_state_service, media_jobs
+from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/videos", tags=["long-form videos"])
 VIDEO_MAX_SECONDS = 420
@@ -209,6 +210,7 @@ def create_video(
     location_id: int | None = Form(default=None, gt=0),
     location_name: str | None = Form(default=None, max_length=150),
     location_coordinates: str | None = Form(default=None, description="JSON object: latitude, longitude"),
+    request: Request = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -217,7 +219,15 @@ def create_video(
     The client uploads `file`; it does not send a video_url. The server stores
     the file, reads its metadata, generates a thumbnail when needed, and then
     creates the videos-table record.
+
+    **Fast path (recommended):** header `Prefer: respond-async` (or
+    `?processing=async`) answers **202** as soon as the file is stored, with
+    an `upload_id` to poll at GET /api/media/jobs/{upload_id}. Metadata
+    checks (7-minute limit, horizontal) then run in the background; a video
+    that fails them ends as status `failed` with the reason and its file is
+    removed. The video is PUBLISHED when processing succeeds.
     """
+    process_async = request is not None and media_jobs.wants_async(request)
     clean_title = title.strip()
     if not clean_title:
         raise HTTPException(status_code=422, detail="title is required")
@@ -271,19 +281,25 @@ def create_video(
         if kind != "video":
             raise HTTPException(status_code=400, detail="File must be a video")
 
-        path, metadata = _validate_video_asset(video_url)
-        if thumbnail is not None and thumbnail.filename:
+        custom_thumbnail = bool(thumbnail is not None and thumbnail.filename)
+        if process_async:
+            path = _local_path_from_url(video_url)
+            metadata = {"duration_seconds": None, "width": None, "height": None}
+        else:
+            path, metadata = _validate_video_asset(video_url)
+        if custom_thumbnail:
             thumbnail_url, thumb_kind = save_upload_file(
                 thumbnail, "video_thumbnails", allow_video=False
             )
             if thumb_kind != "image":
                 raise HTTPException(status_code=400, detail="Thumbnail must be an image")
-        else:
+        elif not process_async:
             thumbnail_url = generate_video_thumbnail(video_url, subfolder="video_thumbnails")
 
         row = models.Video(
             user_id=current_user.id,
-            video_uid=str(uuid.uuid4()), upload_status="PUBLISHED", upload_progress=100,
+            video_uid=str(uuid.uuid4()),
+            upload_status="PROCESSING" if process_async else "PUBLISHED", upload_progress=100,
             title=clean_title,
             description=description.strip() if description else None,
             video_url=video_url,
@@ -293,7 +309,7 @@ def create_video(
             duration_seconds=metadata["duration_seconds"],
             width=metadata["width"],
             height=metadata["height"],
-            aspect_ratio=f"{metadata['width']}:{metadata['height']}",
+            aspect_ratio=f"{metadata['width']}:{metadata['height']}" if metadata["width"] else None,
             orientation="horizontal",
             visibility=visibility,
             allow_comments=allow_comments,
@@ -318,6 +334,13 @@ def create_video(
         db.add(row)
         db.commit()
         db.refresh(row)
+        if process_async:
+            job = media_jobs.enqueue(
+                db, user_id=current_user.id, target_type="video", target_id=row.id,
+                kind="video_create", source_url=video_url,
+                custom_thumbnail_url=thumbnail_url if custom_thumbnail else None,
+            )
+            return accepted_upload_response(db, job, video=_out(row, db, current_user.id))
         return _out(row, db, current_user.id)
     except Exception:
         db.rollback()

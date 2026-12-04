@@ -3,6 +3,7 @@ Comments (on posts) and the generic like system (posts, reels, and comments
 can all be liked through the same /api/likes endpoints — see models.Like).
 """
 
+from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
@@ -210,7 +211,7 @@ async def _create_media_comment(db: Session, owner_id: int, post_id: int | None,
     if not is_gif and settings and not settings.allow_photo_comments:
         raise HTTPException(status_code=403, detail="Photo comments are disabled")
     _enforce_owner_comment_settings(db, owner_id, current_user.id)
-    media_url, kind = save_upload_file(media, "comments")
+    media_url, kind = await run_in_threadpool(save_upload_file, media, "comments")
     comment = models.Comment(post_id=post_id, reel_id=reel_id, user_id=current_user.id,
                              content=caption.strip(), media_url=media_url,
                              media_type="gif" if is_gif else "photo")
