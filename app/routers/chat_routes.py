@@ -5,8 +5,10 @@ from fastapi import (
     APIRouter, Depends, Form, HTTPException, Query, UploadFile,
     WebSocket, WebSocketDisconnect, status
 )
-from sqlalchemy import select
-from sqlalchemy.orm import Session, joinedload
+from typing import Literal
+
+from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from pydantic import BaseModel, Field
 
 from app.database import get_db, SessionLocal
@@ -19,6 +21,7 @@ from app.services.media_service import save_upload_file
 from app.routers.content_routes import _require_author_visible
 from app.services.video_settings_service import require_reel_viewable, viewer_can_view
 from app.services import chat_option_service
+from app.services import chat_read_service, chat_streak_service
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -241,11 +244,23 @@ def _build_shared_video_out(
     )
 
 
+_NOT_PREFETCHED = object()
+
+
 def _to_message_out(
-    db: Session, message: models.Message, viewer_id: int | None = None
+    db: Session,
+    message: models.Message,
+    viewer_id: int | None = None,
+    *,
+    prefetched_statuses: list | None = None,
+    prefetched_reply_original=_NOT_PREFETCHED,
 ) -> schemas.MessageOut:
     """`viewer_id` only matters for shared-reel messages, whose preview depends
-    on who's looking (see _build_shared_reel_out)."""
+    on who's looking (see _build_shared_reel_out).
+
+    `prefetched_statuses` / `prefetched_reply_original` let list endpoints pass
+    rows they already loaded in bulk (see _to_message_outs) instead of this
+    function querying per message. Output is identical either way."""
     out = schemas.MessageOut.model_validate(message)
     if message.sticker_id is not None and not message.is_deleted:
         sticker = db.query(models.Sticker).filter(models.Sticker.id == message.sticker_id).first()
@@ -296,11 +311,14 @@ def _to_message_out(
             )
 
     if message.reply_to_message_id is not None:
-        original = (
-            db.query(models.Message)
-            .filter(models.Message.id == message.reply_to_message_id)
-            .first()
-        )
+        if prefetched_reply_original is not _NOT_PREFETCHED:
+            original = prefetched_reply_original
+        else:
+            original = (
+                db.query(models.Message)
+                .filter(models.Message.id == message.reply_to_message_id)
+                .first()
+            )
         if original is not None:
             # A deleted original should not leave a "message deleted" stub
             # in the reply preview. Keep the reply itself, but omit its preview.
@@ -325,9 +343,12 @@ def _to_message_out(
     ]
 
     # status: "sent" (default) until every recipient's row clears each bar.
-    recipient_statuses = (
-        db.query(models.MessageStatus).filter(models.MessageStatus.message_id == message.id).all()
-    )
+    if prefetched_statuses is not None:
+        recipient_statuses = prefetched_statuses
+    else:
+        recipient_statuses = (
+            db.query(models.MessageStatus).filter(models.MessageStatus.message_id == message.id).all()
+        )
     if recipient_statuses:
         if all(s.read_at is not None for s in recipient_statuses):
             out.status = "read"
@@ -336,50 +357,200 @@ def _to_message_out(
     return out
 
 
+def _to_message_outs(
+    db: Session, messages: list[models.Message], viewer_id: int | None
+) -> dict[int, schemas.MessageOut]:
+    """Bulk version of _to_message_out: delivery statuses and reply previews
+    for every message come from two queries total instead of two per
+    message. (Shared reel/post/video/sticker cards still resolve their own
+    visibility per message — those depend on the viewer and are rare in a
+    list preview.) Load `messages` with selectinload(reactions, options)."""
+    if not messages:
+        return {}
+    ids = [m.id for m in messages]
+    statuses: dict[int, list] = {mid: [] for mid in ids}
+    for row in db.query(models.MessageStatus).filter(models.MessageStatus.message_id.in_(ids)).all():
+        statuses[row.message_id].append(row)
+    reply_ids = {m.reply_to_message_id for m in messages if m.reply_to_message_id is not None}
+    originals = (
+        {o.id: o for o in db.query(models.Message).filter(models.Message.id.in_(reply_ids)).all()}
+        if reply_ids else {}
+    )
+    return {
+        m.id: _to_message_out(
+            db, m, viewer_id,
+            prefetched_statuses=statuses[m.id],
+            prefetched_reply_original=originals.get(m.reply_to_message_id),
+        )
+        for m in messages
+    }
+
+
+def _build_conversation_outs(
+    db: Session,
+    conversations: list[models.Conversation],
+    viewer_id: int | None,
+    *,
+    last_messages: dict[int, models.Message] | None = None,
+    unread_counts: dict[int, int] | None = None,
+) -> list[schemas.ConversationOut]:
+    """Turn already-loaded conversations (participants + users eager-loaded)
+    into ConversationOut rows with a fixed number of queries for the whole
+    batch: last messages, unread counts, mutes, privacy settings, stories and
+    streaks are each fetched once for all conversations.
+
+    `last_messages` / `unread_counts` may be supplied by a caller that already
+    computed them in SQL (GET /conversations); otherwise they're fetched here
+    with one grouped query each."""
+    if not conversations:
+        return []
+    conv_ids = [c.id for c in conversations]
+    my_rows = {
+        c.id: next((p for p in c.participants if p.user_id == viewer_id), None)
+        for c in conversations
+    }
+
+    if last_messages is None:
+        last_ids = [
+            r[0] for r in db.query(func.max(models.Message.id))
+            .filter(models.Message.conversation_id.in_(conv_ids))
+            .group_by(models.Message.conversation_id).all()
+        ]
+        last_messages = _load_messages_by_conversation(db, last_ids)
+
+    if unread_counts is None:
+        unread_counts = {}
+        if viewer_id is not None:
+            me = aliased(models.ConversationParticipant)
+            rows = (
+                db.query(models.Message.conversation_id, func.count(models.Message.id))
+                .join(me, and_(
+                    me.conversation_id == models.Message.conversation_id, me.user_id == viewer_id
+                ))
+                .filter(
+                    models.Message.conversation_id.in_(conv_ids),
+                    models.Message.sender_id != viewer_id,
+                    models.Message.id > func.coalesce(me.last_read_message_id, 0),
+                )
+                .group_by(models.Message.conversation_id)
+                .all()
+            )
+            unread_counts = {cid: n for cid, n in rows}
+
+    muted_ids: set[int] = set()
+    streak_rows: dict[int, models.ChatStreak] = {}
+    visible: dict[int, bool] = {}
+    story_ids: set[int] = set()
+    user_ids = {p.user_id for c in conversations for p in c.participants}
+    if viewer_id is not None:
+        muted_ids = {
+            r[0] for r in db.query(models.ConversationMute.conversation_id).filter(
+                models.ConversationMute.user_id == viewer_id,
+                models.ConversationMute.conversation_id.in_(conv_ids),
+                models.ConversationMute.mute_messages.is_(True),
+            ).all()
+        }
+        visible = chat_read_service.activity_status_visible_map(db, user_ids)
+        story_ids = chat_read_service.users_with_visible_active_story(db, viewer_id, user_ids)
+        direct_ids = [c.id for c in conversations if not c.is_group]
+        streak_rows = chat_streak_service.streaks_by_conversation(db, direct_ids)
+
+    message_outs = _to_message_outs(db, list(last_messages.values()), viewer_id)
+    today = chat_streak_service.streak_day()
+
+    items: list[schemas.ConversationOut] = []
+    for conversation in conversations:
+        admin_ids = (
+            chat_read_service.effective_admin_ids(conversation.participants)
+            if conversation.is_group else set()
+        )
+        participants = [
+            schemas.ChatParticipantOut(
+                id=p.user.id,
+                username=p.user.username,
+                full_name=p.user.full_name,
+                avatar_url=p.user.avatar_url,
+                is_online=(
+                    chat_read_service.online_for(p.user.id, viewer_id, visible)
+                    if viewer_id is not None else manager.is_online(p.user.id)
+                ),
+                has_active_story=p.user.id in story_ids,
+                role=chat_read_service.role_of(p.user.id, admin_ids) if conversation.is_group else None,
+            )
+            for p in conversation.participants
+        ]
+        my_participant = my_rows.get(conversation.id)
+        my_status = my_participant.status.value if my_participant is not None else "accepted"
+        last_message = last_messages.get(conversation.id)
+        last_out = message_outs.get(last_message.id) if last_message is not None else None
+
+        other = None
+        if not conversation.is_group:
+            other = next((p for p in participants if p.id != viewer_id), None)
+        if conversation.is_group:
+            display_name = conversation.title or ", ".join(
+                p.username for p in participants if p.id != viewer_id
+            )[:100] or None
+            avatar = conversation.avatar_url
+        else:
+            display_name = (other.full_name or other.username) if other else None
+            avatar = other.avatar_url if other else None
+
+        streak_out = None
+        streak_row = streak_rows.get(conversation.id)
+        if streak_row is not None and viewer_id is not None:
+            st = chat_streak_service.state_for(streak_row, viewer_id, today)
+            if st.is_active or st.longest_days:
+                streak_out = schemas.ConversationStreakOut(
+                    days=st.days, is_active=st.is_active, completed_today=st.completed_today,
+                    sent_today_by_me=st.sent_today_by_me, sent_today_by_them=st.sent_today_by_them,
+                    expires_at=st.expires_at, longest_days=st.longest_days,
+                )
+
+        items.append(schemas.ConversationOut(
+            id=conversation.id,
+            is_group=conversation.is_group,
+            title=conversation.title,
+            created_at=conversation.created_at,
+            participants=participants,
+            last_message=last_out,
+            unread_count=int(unread_counts.get(conversation.id, 0)) if my_participant is not None else 0,
+            status=my_status,
+            is_muted=conversation.id in muted_ids,
+            conversation_type="group" if conversation.is_group else "direct",
+            display_name=display_name,
+            avatar_url=avatar,
+            description=conversation.description if conversation.is_group else None,
+            member_count=len(participants),
+            my_role=(
+                chat_read_service.role_of(viewer_id, admin_ids)
+                if conversation.is_group and my_participant is not None else None
+            ),
+            other_participant=other,
+            is_request=my_status == models.ParticipantStatus.pending.value,
+            last_message_at=last_message.created_at if last_message is not None else None,
+            streak=streak_out,
+        ))
+    return items
+
+
+def _load_messages_by_conversation(db: Session, message_ids) -> dict[int, models.Message]:
+    ids = [i for i in message_ids if i is not None]
+    if not ids:
+        return {}
+    rows = (
+        db.query(models.Message)
+        .filter(models.Message.id.in_(ids))
+        .options(selectinload(models.Message.reactions), selectinload(models.Message.options))
+        .all()
+    )
+    return {m.conversation_id: m for m in rows}
+
+
 def _to_conversation_out(
     db: Session, conversation: models.Conversation, viewer_id: int | None = None
 ) -> schemas.ConversationOut:
-    participants = [
-        schemas.ChatParticipantOut(
-            id=p.user.id,
-            username=p.user.username,
-            full_name=p.user.full_name,
-            avatar_url=p.user.avatar_url,
-            is_online=manager.is_online(p.user.id),
-        )
-        for p in conversation.participants
-    ]
-    last_message = (
-        db.query(models.Message)
-        .filter(models.Message.conversation_id == conversation.id)
-        .order_by(models.Message.created_at.desc())
-        .first()
-    )
-
-    unread_count = 0
-    my_status = "accepted"
-    is_muted = False
-    if viewer_id is not None:
-        my_participant = next((p for p in conversation.participants if p.user_id == viewer_id), None)
-        if my_participant is not None:
-            q = db.query(models.Message).filter(models.Message.conversation_id == conversation.id)
-            if my_participant.last_read_message_id is not None:
-                q = q.filter(models.Message.id > my_participant.last_read_message_id)
-            unread_count = q.filter(models.Message.sender_id != viewer_id).count()
-            my_status = my_participant.status.value
-        is_muted = is_conversation_muted(db, viewer_id, conversation.id)
-
-    return schemas.ConversationOut(
-        id=conversation.id,
-        is_group=conversation.is_group,
-        title=conversation.title,
-        created_at=conversation.created_at,
-        participants=participants,
-        last_message=_to_message_out(db, last_message, viewer_id) if last_message else None,
-        unread_count=unread_count,
-        status=my_status,
-        is_muted=is_muted,
-    )
+    return _build_conversation_outs(db, [conversation], viewer_id)[0]
 
 
 def _build_intro_message(other_user: models.User) -> str:
@@ -549,14 +720,21 @@ def create_conversation(
                 status_code=status.HTTP_403_FORBIDDEN, detail="Can't message this user"
             )
 
-    conversation = models.Conversation(is_group=True, title=payload.title)
+    conversation = models.Conversation(
+        is_group=True, title=payload.title, description=payload.description,
+        created_by_id=current_user.id,
+    )
     db.add(conversation)
     db.flush()
 
-    all_participant_ids = {current_user.id, *other_ids}
-    for uid in all_participant_ids:
+    # Creator first, so the earliest participant row is the creator too.
+    for uid in [current_user.id, *other_ids]:
         db.add(models.ConversationParticipant(
-            conversation_id=conversation.id, user_id=uid, status=models.ParticipantStatus.accepted
+            conversation_id=conversation.id, user_id=uid, status=models.ParticipantStatus.accepted,
+            role=(
+                chat_read_service.ROLE_ADMIN if uid == current_user.id
+                else chat_read_service.ROLE_MEMBER
+            ),
         ))
 
     db.commit()
@@ -568,33 +746,170 @@ def create_conversation(
     return out
 
 
+ConversationFilter = Literal["all", "unread", "requests", "direct", "groups"]
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 @router.get("/conversations", response_model=schemas.ConversationsResponse)
 def get_conversations(
+    filter: ConversationFilter = Query(
+        "all",
+        description=(
+            "all = inbox (accepted direct + group chats); unread = inbox chats with unread "
+            "messages; requests = pending message requests; direct = 1:1 only; groups = groups only"
+        ),
+    ),
+    q: str | None = Query(
+        None, max_length=100,
+        description="Search group title or other participants' username / full name",
+    ),
+    page: int | None = Query(None, ge=1, description="1-based page. Omit page AND limit for the full list."),
+    limit: int | None = Query(None, ge=1, le=100, description="Page size (default 20 when page is given)"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Only conversations this user has accepted — pending message
-    requests live in GET /api/chat/requests until acted on."""
-    conversations = (
-        db.query(models.Conversation)
-        .join(models.ConversationParticipant)
-        .filter(
-            models.ConversationParticipant.user_id == current_user.id,
-            models.ConversationParticipant.status == models.ParticipantStatus.accepted,
+    """Unified Chats / Groups screen list, most recently active first.
+
+    Filtering, search, ordering, unread counts and pagination all run in
+    SQL; rows for the page are then built in a fixed number of batched
+    queries (see _build_conversation_outs). Called with no query
+    parameters it behaves exactly as before: every accepted conversation,
+    no pagination."""
+    viewer_id = current_user.id
+    Msg = models.Message
+    me = aliased(models.ConversationParticipant)
+
+    my_conv_ids = select(models.ConversationParticipant.conversation_id).where(
+        models.ConversationParticipant.user_id == viewer_id
+    )
+    last_sq = (
+        select(Msg.conversation_id.label("cid"), func.max(Msg.id).label("last_id"))
+        .where(Msg.conversation_id.in_(my_conv_ids))
+        .group_by(Msg.conversation_id)
+        .subquery("last_msg")
+    )
+    me2 = aliased(models.ConversationParticipant)
+    unread_sq = (
+        select(Msg.conversation_id.label("cid"), func.count(Msg.id).label("n"))
+        .join(me2, and_(me2.conversation_id == Msg.conversation_id, me2.user_id == viewer_id))
+        .where(
+            Msg.sender_id != viewer_id,
+            Msg.id > func.coalesce(me2.last_read_message_id, 0),
         )
-        .options(joinedload(models.Conversation.participants).joinedload(
-            models.ConversationParticipant.user
+        .group_by(Msg.conversation_id)
+        .subquery("unread")
+    )
+    last_row = aliased(Msg)
+    unread_n = func.coalesce(unread_sq.c.n, 0)
+    activity_at = func.coalesce(last_row.created_at, models.Conversation.created_at)
+
+    base = (
+        select(models.Conversation.id.label("cid"), unread_n.label("unread"),
+               last_sq.c.last_id.label("last_id"), activity_at.label("activity_at"))
+        .join(me, and_(me.conversation_id == models.Conversation.id, me.user_id == viewer_id))
+        .outerjoin(last_sq, last_sq.c.cid == models.Conversation.id)
+        .outerjoin(last_row, last_row.id == last_sq.c.last_id)
+        .outerjoin(unread_sq, unread_sq.c.cid == models.Conversation.id)
+    )
+    accepted = me.status == models.ParticipantStatus.accepted
+    pending = me.status == models.ParticipantStatus.pending
+    if filter == "requests":
+        base = base.where(pending)
+    else:
+        base = base.where(accepted)
+        if filter == "unread":
+            base = base.where(unread_n > 0)
+        elif filter == "direct":
+            base = base.where(models.Conversation.is_group.is_(False))
+        elif filter == "groups":
+            base = base.where(models.Conversation.is_group.is_(True))
+
+    term = (q or "").strip()
+    if term:
+        like = f"%{_escape_like(term.lower())}%"
+        other_cp = aliased(models.ConversationParticipant)
+        other_user = aliased(models.User)
+        participant_match = exists(
+            select(other_cp.id)
+            .join(other_user, other_user.id == other_cp.user_id)
+            .where(
+                other_cp.conversation_id == models.Conversation.id,
+                other_cp.user_id != viewer_id,
+                or_(
+                    func.lower(other_user.username).like(like, escape="\\"),
+                    func.lower(func.coalesce(other_user.full_name, "")).like(like, escape="\\"),
+                ),
+            )
+        )
+        base = base.where(or_(
+            func.lower(func.coalesce(models.Conversation.title, "")).like(like, escape="\\"),
+            participant_match,
         ))
-        .order_by(models.Conversation.created_at.desc())
-        .all()
+
+    paginate = page is not None or limit is not None
+    page_no = page or 1
+    page_size = limit or 20
+    ordered = base.order_by(
+        activity_at.desc(), func.coalesce(last_sq.c.last_id, 0).desc(), models.Conversation.id.desc()
     )
-    items = [_to_conversation_out(db, c, viewer_id=current_user.id) for c in conversations]
-    # Most recently active conversation first.
-    items.sort(
-        key=lambda c: c.last_message.created_at if c.last_message else c.created_at,
-        reverse=True,
+    total = None
+    if paginate:
+        total = db.execute(select(func.count()).select_from(base.subquery())).scalar_one()
+        ordered = ordered.offset((page_no - 1) * page_size).limit(page_size)
+    rows = db.execute(ordered).all()
+    if total is None:
+        total = len(rows)
+
+    conv_ids = [r.cid for r in rows]
+    conversations = {
+        c.id: c for c in (
+            db.query(models.Conversation)
+            .filter(models.Conversation.id.in_(conv_ids))
+            .options(selectinload(models.Conversation.participants).joinedload(
+                models.ConversationParticipant.user
+            ))
+            .all()
+        )
+    } if conv_ids else {}
+    last_messages = _load_messages_by_conversation(db, [r.last_id for r in rows])
+    items = _build_conversation_outs(
+        db,
+        [conversations[cid] for cid in conv_ids if cid in conversations],
+        viewer_id,
+        last_messages=last_messages,
+        unread_counts={r.cid: r.unread for r in rows},
     )
-    return schemas.ConversationsResponse(items=items)
+
+    # Tab badges: two aggregate queries, no rows loaded.
+    unread_total = db.execute(
+        select(func.count())
+        .select_from(models.ConversationParticipant)
+        .join(unread_sq, unread_sq.c.cid == models.ConversationParticipant.conversation_id)
+        .where(
+            models.ConversationParticipant.user_id == viewer_id,
+            models.ConversationParticipant.status == models.ParticipantStatus.accepted,
+            unread_sq.c.n > 0,
+        )
+    ).scalar_one()
+    requests_total = db.execute(
+        select(func.count(models.ConversationParticipant.id)).where(
+            models.ConversationParticipant.user_id == viewer_id,
+            models.ConversationParticipant.status == models.ParticipantStatus.pending,
+        )
+    ).scalar_one()
+
+    return schemas.ConversationsResponse(
+        items=items,
+        total=total,
+        page=page_no if paginate else None,
+        limit=page_size if paginate else None,
+        has_more=paginate and page_no * page_size < total,
+        unread_conversations_count=unread_total,
+        requests_count=requests_total,
+    )
 
 
 @router.get("/requests", response_model=schemas.ConversationsResponse)
@@ -603,7 +918,8 @@ def get_message_requests(
     current_user: models.User = Depends(get_current_user),
 ):
     """1:1 threads started by someone this user doesn't yet follow —
-    sitting here, unnotified-as-a-normal-DM, until accepted or declined."""
+    sitting here, unnotified-as-a-normal-DM, until accepted or declined.
+    (Also available as GET /api/chat/conversations?filter=requests.)"""
     conversations = (
         db.query(models.Conversation)
         .join(models.ConversationParticipant)
@@ -611,13 +927,13 @@ def get_message_requests(
             models.ConversationParticipant.user_id == current_user.id,
             models.ConversationParticipant.status == models.ParticipantStatus.pending,
         )
-        .options(joinedload(models.Conversation.participants).joinedload(
+        .options(selectinload(models.Conversation.participants).joinedload(
             models.ConversationParticipant.user
         ))
         .order_by(models.Conversation.created_at.desc())
         .all()
     )
-    items = [_to_conversation_out(db, c, viewer_id=current_user.id) for c in conversations]
+    items = _build_conversation_outs(db, conversations, current_user.id)
     return schemas.ConversationsResponse(items=items)
 
 
@@ -809,8 +1125,17 @@ def delete_conversation(
     removing just the caller's ConversationParticipant row; once nobody
     is left in a conversation, it (and its messages) are deleted outright.
     """
-    _get_conversation_or_404(db, conversation_id)
+    conversation = _get_conversation_or_404(db, conversation_id)
     my_participant = _get_participant_or_403(db, conversation_id, current_user.id)
+
+    if conversation.is_group:
+        # Leaving a group: if the caller is the last admin, hand admin to the
+        # earliest-joined remaining member so the group stays manageable.
+        admin_ids = chat_read_service.effective_admin_ids(conversation.participants)
+        remaining = [p for p in conversation.participants if p.user_id != current_user.id]
+        if remaining and admin_ids == {current_user.id}:
+            successor = min(remaining, key=lambda p: p.id)
+            successor.role = chat_read_service.ROLE_ADMIN
 
     db.delete(my_participant)
     db.commit()
@@ -852,6 +1177,9 @@ def get_messages(
     conversation_id: int,
     limit: int = Query(30, ge=1, le=100),
     offset: int = Query(0, ge=0),
+    filter: Literal["links"] | None = Query(
+        None, description="links = only (non-deleted) messages whose text contains a web link"
+    ),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -861,6 +1189,10 @@ def get_messages(
     query = db.query(models.Message).filter(
     models.Message.conversation_id == conversation_id,
 )
+    if filter == "links":
+        query = query.filter(
+            models.Message.is_deleted.is_(False), chat_read_service.link_filter()
+        )
     total = query.count()
     # Most recent first, same convention as every other paginated feed here.
     messages = (
@@ -1248,6 +1580,9 @@ async def send_media_message(
     )
     preview = caption or {"image": "Sent a photo", "video": "Sent a video", "audio": "Sent a voice message"}[kind]
     message_out = await _create_and_dispatch_message(db, conversation_id, message, current_user, preview)
+    # The message row is committed at this point, so this is a successfully
+    # sent shot. Photo/video only; never fails the send.
+    chat_streak_service.record_shot_safely(db, message)
     auto_reply = await _maybe_send_default_menu(db, conversation_id, current_user, message)
     return schemas.MediaMessageResponse(
         auto_reply=auto_reply,
@@ -1651,6 +1986,7 @@ async def chat_websocket(websocket: WebSocket, token: str = Query(...)):
         user_id = user.id
         partner_ids = _user_conversation_partner_ids(db, user_id)
         just_came_online = await manager.connect(user_id, websocket)
+        chat_read_service.touch_last_seen(db, user_id)
 
         if just_came_online and partner_ids:
             await manager.send_to_users(
@@ -1697,6 +2033,8 @@ async def chat_websocket(websocket: WebSocket, token: str = Query(...)):
             pass
         finally:
             just_went_offline = await manager.disconnect(user_id, websocket)
+            if just_went_offline:
+                chat_read_service.touch_last_seen(db, user_id)
             if just_went_offline and partner_ids:
                 await manager.send_to_users(
                     partner_ids, {"type": "presence", "user_id": user_id, "status": "offline"}

@@ -829,7 +829,7 @@ def _get_owned_draft_or_404(db: Session, draft_id: int, current_user: models.Use
     return draft
 
 
-@router.post("/{video_id}/captions", response_model=schemas.ReelCaptionTrackOut, status_code=status.HTTP_201_CREATED)
+@videos_router.post("/{video_id}/captions", response_model=schemas.ReelCaptionTrackOut, status_code=status.HTTP_201_CREATED)
 def upload_reel_captions(
     video_id: int,
     file: UploadFile,
@@ -884,7 +884,7 @@ def upload_reel_captions(
     return track
 
 
-@router.get("/{video_id}/captions", response_model=schemas.ReelCaptionTracksResponse)
+@videos_router.get("/{video_id}/captions", response_model=schemas.ReelCaptionTracksResponse)
 def list_reel_captions(
     video_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
@@ -893,7 +893,7 @@ def list_reel_captions(
     return schemas.ReelCaptionTracksResponse(items=items)
 
 
-@router.delete("/{video_id}/captions/{caption_id}", status_code=status.HTTP_204_NO_CONTENT)
+@videos_router.delete("/{video_id}/captions/{caption_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_reel_captions(
     video_id: int, caption_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
@@ -912,7 +912,7 @@ def delete_reel_captions(
     return None
 
 
-@router.post("/drafts/upload", response_model=schemas.ReelDraftOut, status_code=status.HTTP_201_CREATED)
+@videos_router.post("/drafts/upload", response_model=schemas.ReelDraftOut, status_code=status.HTTP_201_CREATED)
 def create_reel_draft(
     file: UploadFile,
     title: str | None = Form(default=None, max_length=150),
@@ -956,7 +956,7 @@ def create_reel_draft(
     return draft
 
 
-@router.post("/drafts/{draft_id}/thumbnail", response_model=schemas.ReelDraftOut)
+@videos_router.post("/drafts/{draft_id}/thumbnail", response_model=schemas.ReelDraftOut)
 def upload_reel_draft_thumbnail(
     draft_id: int,
     file: UploadFile,
@@ -974,12 +974,12 @@ def upload_reel_draft_thumbnail(
     return draft
 
 
-@router.get("/drafts", response_model=list[schemas.ReelDraftOut])
+@videos_router.get("/drafts", response_model=list[schemas.ReelDraftOut])
 def list_reel_drafts(db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
     return db.query(models.ReelDraft).filter(models.ReelDraft.user_id == current_user.id).order_by(models.ReelDraft.updated_at.desc(), models.ReelDraft.id.desc()).all()
 
 
-@router.put("/drafts/{draft_id}", response_model=schemas.ReelDraftOut)
+@videos_router.put("/drafts/{draft_id}", response_model=schemas.ReelDraftOut)
 def update_reel_draft(
     draft_id: int, payload: schemas.ReelDraftUpdate, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
@@ -999,7 +999,7 @@ def update_reel_draft(
     return draft
 
 
-@router.delete("/drafts/{draft_id}", status_code=status.HTTP_204_NO_CONTENT)
+@videos_router.delete("/drafts/{draft_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_reel_draft(draft_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
     draft = _get_owned_draft_or_404(db, draft_id, current_user)
     db.delete(draft)
@@ -1007,7 +1007,7 @@ def delete_reel_draft(draft_id: int, db: Session = Depends(get_db), current_user
     return None
 
 
-@router.post("/drafts/{draft_id}/publish", response_model=schemas.ReelDraftPublishResponse, status_code=status.HTTP_201_CREATED)
+@videos_router.post("/drafts/{draft_id}/publish", response_model=schemas.ReelDraftPublishResponse, status_code=status.HTTP_201_CREATED)
 def publish_reel_draft(draft_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user)):
     draft = _get_owned_draft_or_404(db, draft_id, current_user)
     if not draft.video_url:
@@ -1035,7 +1035,6 @@ def _owned_automation_video(db: Session, video_id: int, current_user: models.Use
 
 
 @videos_router.put("/{video_id}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut)
-@router.put("/{video_id}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut)
 def upsert_comment_dm_automation(
     video_id: int, payload: schemas.CommentDMAutomationUpdate, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
@@ -1052,7 +1051,6 @@ def upsert_comment_dm_automation(
 
 
 @videos_router.get("/{video_id}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut | None)
-@router.get("/{video_id}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut | None)
 def get_comment_dm_automation(
     video_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):

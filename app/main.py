@@ -29,6 +29,7 @@ from app.routers import (
     chat_routes,
     chat_conversation_settings_routes,
     chat_option_routes,
+    chat_group_routes,
     notification_routes,
     post_details_routes,
     membership_routes,
@@ -167,12 +168,12 @@ app.include_router(content_routes.videos_feed_router)
 app.include_router(watch_routes.router)
 app.include_router(comment_routes.router)
 app.include_router(video_parity_routes.router)  # Static Video routes before /{video_id}
+app.include_router(video_routes.videos_router)  # Drafts, captions and video upload settings
 app.include_router(long_video_routes.router)
 app.include_router(upload_lifecycle_routes.router)
 app.include_router(video_engagement_routes.router)
 app.include_router(video_routes.router)
 app.include_router(reel_split_routes.router)
-app.include_router(video_routes.videos_router)  # Legacy Reel-specific upload settings: /api/reel-tools
 app.include_router(sticker_routes.router)
 app.include_router(highlight_routes.router)
 app.include_router(saved_routes.router)
@@ -181,6 +182,7 @@ app.include_router(snap_routes.router)
 app.include_router(chat_routes.router)
 app.include_router(chat_conversation_settings_routes.router)
 app.include_router(chat_option_routes.router)
+app.include_router(chat_group_routes.router)  # group/participant details, group admin, streaks
 app.include_router(comment_automation_routes.router)  # Comment-to-DM automation
 app.include_router(notification_routes.router)
 app.include_router(post_details_routes.router)

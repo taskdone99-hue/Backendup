@@ -1975,6 +1975,9 @@ class ConversationCreate(BaseModel):
         ..., min_length=1, description="Other user ids in the conversation (caller is added automatically)"
     )
     title: str | None = Field(default=None, max_length=100, description="Group conversation name")
+    description: str | None = Field(
+        default=None, max_length=500, description="Group description (groups only, optional)"
+    )
 
     @field_validator("participant_ids")
     @classmethod
@@ -2386,7 +2389,12 @@ class ChatParticipantOut(BaseModel):
     username: str
     full_name: str | None
     avatar_url: str | None
+    # False whenever this user has "Show activity status" turned off.
     is_online: bool = False
+    # Additive (chat screens): an unexpired story this viewer is allowed to see.
+    has_active_story: bool = False
+    # Additive: "admin" | "member" for group conversations, null for 1:1.
+    role: str | None = None
 
 
 class PaginatedMessagesResponse(BaseModel):
@@ -2431,6 +2439,33 @@ class ConversationOut(BaseModel):
     # etc), since they're only relevant at the moment of creation.
     is_new_conversation: bool | None = None
     profile_message: "ProfileMessageOut | None" = None
+    # ---- Additive fields for the unified Chats / Groups screens. Every one
+    # has a default, so existing clients that ignore them are unaffected. ----
+    conversation_type: str = "direct"  # "direct" | "group"
+    # Ready-to-render row title/avatar: the group's title/avatar, or the other
+    # person's full_name-or-username/avatar for a 1:1 chat.
+    display_name: str | None = None
+    avatar_url: str | None = None
+    description: str | None = None
+    member_count: int = 0
+    my_role: str | None = None  # "admin" | "member" in groups, null for 1:1
+    other_participant: ChatParticipantOut | None = None  # 1:1 only
+    is_request: bool = False  # same as status == "pending"
+    last_message_at: datetime | None = None
+    streak: "ConversationStreakOut | None" = None  # 1:1 only, null if never started
+
+
+class ConversationStreakOut(BaseModel):
+    days: int
+    is_active: bool
+    # Both people already sent a shot today (streak day secured).
+    completed_today: bool = False
+    sent_today_by_me: bool = False
+    sent_today_by_them: bool = False
+    # When the streak breaks if today isn't completed (end of the streak day
+    # in STREAK_TIMEZONE). Null when inactive or already completed today.
+    expires_at: datetime | None = None
+    longest_days: int = 0
 
 
 class ProfileMessageOut(BaseModel):
@@ -2441,6 +2476,165 @@ class ProfileMessageOut(BaseModel):
 
 class ConversationsResponse(BaseModel):
     items: list[ConversationOut]
+    # Additive pagination / badge info (GET /api/chat/conversations only;
+    # null elsewhere). total/has_more describe the current filter.
+    total: int | None = None
+    page: int | None = None
+    limit: int | None = None
+    has_more: bool = False
+    unread_conversations_count: int | None = None
+    requests_count: int | None = None
+
+
+# ---- Group details / management ----
+
+class ChatMemberOut(ChatParticipantOut):
+    joined_at: datetime | None = None
+    is_me: bool = False
+
+
+class SharedMediaItemOut(BaseModel):
+    message_id: int
+    sender_id: int
+    media_url: str
+    media_type: MediaType | None = None
+    created_at: datetime
+
+
+class ConversationDetailOut(BaseModel):
+    id: int
+    is_group: bool
+    conversation_type: str
+    title: str | None = None
+    display_name: str | None = None
+    description: str | None = None
+    avatar_url: str | None = None
+    created_at: datetime
+    created_by: UserSummaryOut | None = None
+    member_count: int
+    my_role: str | None = None
+    my_status: str = "accepted"
+    is_muted: bool = False
+    can_manage: bool = False  # caller may edit info / members / roles
+    admin_ids: list[int] = []
+    admins: list[ChatMemberOut] = []
+    # Paginated (members_page / members_limit); null when include_members=false.
+    members: list[ChatMemberOut] | None = None
+    members_total: int = 0
+    members_page: int = 1
+    members_limit: int = 0
+    members_has_more: bool = False
+    shared_media_count: int = 0
+    shared_links_count: int = 0
+    # Latest media thumbnails; null unless include_shared_media=true. The full
+    # gallery is GET /api/chat/conversations/{id}/media.
+    shared_media: list[SharedMediaItemOut] | None = None
+    streak: ConversationStreakOut | None = None
+
+
+class GroupUpdateRequest(BaseModel):
+    title: str | None = Field(default=None, max_length=100)
+    description: str | None = Field(default=None, max_length=500)
+    remove_avatar: bool = False
+
+    @field_validator("title")
+    @classmethod
+    def _title_not_blank(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        v = v.strip()
+        if not v:
+            raise ValueError("title cannot be blank")
+        return v
+
+
+class GroupMembersAddRequest(BaseModel):
+    user_ids: list[int] = Field(..., min_length=1, max_length=50)
+
+    @field_validator("user_ids")
+    @classmethod
+    def _dedupe(cls, v: list[int]) -> list[int]:
+        return list(dict.fromkeys(v))
+
+
+class GroupRoleUpdateRequest(BaseModel):
+    role: str = Field(..., pattern="^(admin|member)$")
+
+
+class GroupActionResponse(BaseModel):
+    message: str
+    conversation: ConversationDetailOut
+
+
+# ---- Participant details (chat info screen) ----
+
+class ParticipantDetailsOut(BaseModel):
+    user_id: int
+    username: str
+    full_name: str | None = None
+    avatar_url: str | None = None
+    bio: str | None = None
+    is_private: bool = False
+    is_online: bool = False
+    # Null when either side has "Show activity status" off (reciprocal,
+    # like Instagram), or the user was never seen.
+    last_seen_at: datetime | None = None
+    activity_status_visible: bool = False
+    followers_count: int = 0
+    following_count: int = 0
+    posts_count: int = 0
+    is_following: bool = False
+    is_followed_by: bool = False
+    request_pending: bool = False
+    is_blocked: bool = False
+    has_active_story: bool = False
+    shared_media_count: int = 0
+    shared_links_count: int = 0
+    conversation_id: int
+    role: str | None = None
+    joined_at: datetime | None = None
+    membership_status: str = "accepted"
+    is_me: bool = False
+
+
+# ---- Streak dashboard ----
+
+class StreakPartnerOut(BaseModel):
+    conversation_id: int
+    user: UserSummaryOut
+    days: int
+    longest_days: int = 0
+    is_active: bool
+    completed_today: bool = False
+    sent_today_by_me: bool = False
+    sent_today_by_them: bool = False
+    expires_at: datetime | None = None
+    last_activity_day: date | None = None
+    started_on: date | None = None
+
+
+class StreakLeaderboardEntryOut(BaseModel):
+    rank: int
+    user: UserSummaryOut
+    best_streak_days: int
+    active_streaks: int
+    is_me: bool = False
+
+
+class StreakDashboardOut(BaseModel):
+    timezone: str
+    today: date
+    total_active_streaks: int
+    longest_active_streak: int
+    my_rank: int | None = None
+    my_best_streak_days: int = 0
+    streaks: list[StreakPartnerOut]
+    streaks_total: int
+    leaderboard: list[StreakLeaderboardEntryOut]
+    leaderboard_total: int
+    page: int
+    limit: int
+    has_more: bool
 
 
 class ChatFontUpdateRequest(BaseModel):

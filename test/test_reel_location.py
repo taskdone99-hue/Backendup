@@ -52,7 +52,10 @@ from app import models
 from app.database import Base, get_db
 from app.auth import create_access_token
 from app.routers.content_routes import reels_router
-from app.routers.video_routes import router as videos_router
+# /api/videos/* reel settings (incl. PUT /api/videos/{id}/metadata) are served by
+# video_routes.videos_router; video_routes.router is the legacy /api/reel-tools
+# prefix since Reels and long-form Videos were split (commit 0fadeb9).
+from app.routers.video_routes import videos_router
 from app.routers.location_routes import router as locations_router
 
 Base.metadata.create_all(bind=test_engine)

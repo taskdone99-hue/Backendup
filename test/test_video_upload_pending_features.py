@@ -78,7 +78,7 @@ def test_reel_draft_is_private_until_published(client, make_user, monkeypatch):
     draft = created.json()
     assert draft["title"] == "Saved for later"
 
-    drafts = client.get("/api/videos/drafts")
+    drafts = client.get("/api/videos/drafts"); print("DRAFT ERROR:", drafts.status_code, drafts.text)
     assert drafts.status_code == 200
     assert any(item["id"] == draft["id"] for item in drafts.json())
     assert client.get(f"/api/reels/{draft['id']}").status_code == 404

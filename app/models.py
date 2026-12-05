@@ -215,6 +215,10 @@ class User(Base):
     hide_comments = Column(Boolean, default=False, nullable=False, server_default=expression.false())
     hide_share_count = Column(Boolean, default=False, nullable=False, server_default=expression.false())
     hide_saved_count = Column(Boolean, default=False, nullable=False, server_default=expression.false())
+    # Updated when the user's chat WebSocket connects/disconnects. Only ever
+    # shown to other people through chat_read_service.presence_for, which
+    # applies the "Show activity status" privacy setting. NULL = never seen.
+    last_seen_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     refresh_tokens = relationship(
@@ -1671,6 +1675,14 @@ class Conversation(Base):
     # Only meaningful for group conversations; 1:1 chats derive their display
     # name client-side from the other participant.
     title = Column(String(100), nullable=True)
+    # Group-only profile fields (PATCH /api/chat/conversations/{id},
+    # POST /api/chat/conversations/{id}/avatar). NULL for 1:1 chats and for
+    # groups created before these columns existed.
+    description = Column(String(500), nullable=True)
+    avatar_url = Column(String(500), nullable=True)
+    # Who created the group. NULL for 1:1 chats and pre-existing groups.
+    # SET NULL so deleting the creator's account never deletes the group.
+    created_by_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     participants = relationship(
@@ -1702,6 +1714,11 @@ class ConversationParticipant(Base):
     # conversation creator's own row is always 'accepted' — see
     # chat_routes.create_conversation for who gets 'pending'.
     status = Column(Enum(ParticipantStatus), default=ParticipantStatus.accepted, nullable=False)
+    # Group role: "admin" or "member". Plain string (not a MySQL ENUM) so
+    # adding a role later needs no ALTER. NULL reads as "member" — every row
+    # that existed before this column. See chat_read_service.effective_admin_ids
+    # for how a legacy group with no admin at all is handled.
+    role = Column(String(20), nullable=True, default="member")
 
     conversation = relationship("Conversation", back_populates="participants")
     user = relationship("User", foreign_keys=[user_id])
@@ -1990,6 +2007,45 @@ class MessageStatus(Base):
 
     message = relationship("Message", back_populates="statuses")
     user = relationship("User", foreign_keys=[user_id])
+
+
+class ChatStreak(Base):
+    """Daily shot streak between the two people in one 1:1 conversation.
+
+    A "shot" is a photo or video successfully sent through
+    POST /api/chat/conversations/{id}/media. A streak day counts once both
+    people have sent at least one shot that day; days are calendar days in
+    the STREAK_TIMEZONE env var (default UTC) — see chat_streak_service.
+
+    user_low_id < user_high_id always, so each pair has exactly one row per
+    conversation. Every write goes through conditional UPDATE statements in
+    chat_streak_service.record_shot, which makes concurrent and duplicate
+    sends safe without application-level locks.
+    """
+
+    __tablename__ = "chat_streaks"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", name="uq_chat_streak_conversation"),
+        Index("ix_chat_streaks_low_last_day", "user_low_id", "last_streak_day"),
+        Index("ix_chat_streaks_high_last_day", "user_high_id", "last_streak_day"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    conversation_id = Column(
+        Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False
+    )
+    user_low_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    user_high_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    # Last streak day each person sent a qualifying shot.
+    user_low_last_shot_day = Column(Date, nullable=True)
+    user_high_last_shot_day = Column(Date, nullable=True)
+    # Consecutive mutual days ending at last_streak_day.
+    current_count = Column(Integer, nullable=False, default=0, server_default="0")
+    longest_count = Column(Integer, nullable=False, default=0, server_default="0")
+    last_streak_day = Column(Date, nullable=True)
+    started_on = Column(Date, nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 
 
 # ==========================================================================

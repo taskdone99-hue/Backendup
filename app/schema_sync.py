@@ -39,6 +39,20 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     "chat_message_options": [
         ("url", "VARCHAR(1000) NULL"),
     ],
+    # Group profile + creator (GET/PATCH /api/chat/conversations/{id}).
+    "conversations": [
+        ("description", "VARCHAR(500) NULL"),
+        ("avatar_url", "VARCHAR(500) NULL"),
+        ("created_by_id", "INTEGER NULL"),
+    ],
+    # Group admin/member role. NULL = member (all pre-existing rows).
+    "conversation_participants": [
+        ("role", "VARCHAR(20) NULL"),
+    ],
+    # Chat presence "last seen" (privacy-gated on read).
+    "users": [
+        ("last_seen_at", "DATETIME NULL"),
+    ],
 }
 
 _REQUIRED_INDEXES: list[tuple[str, str, str]] = [

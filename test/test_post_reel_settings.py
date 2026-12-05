@@ -85,11 +85,24 @@ def _create_reel(client, **data):
 
 # ============================================================ 1. global settings API
 
+# The response contract grew (commit 823faca) from the original two switches
+# to five: hide_share_count, plus hide_save_count (preferred name) and
+# hide_saved_count (kept for older clients; always the same value).
+def _expected(like=False, comments=False, share=False, save=False):
+    return {
+        "hide_like_count": like,
+        "hide_comments": comments,
+        "hide_share_count": share,
+        "hide_save_count": save,
+        "hide_saved_count": save,
+    }
+
+
 def test_defaults_are_off(client, make_user):
     client.login(make_user("u"))
     r = client.get("/api/users/me/engagement-settings")
     assert r.status_code == 200
-    assert r.json() == {"hide_like_count": False, "hide_comments": False}
+    assert r.json() == _expected()
 
 
 def test_put_saves_and_get_returns_them(client, make_user, db):
@@ -97,8 +110,8 @@ def test_put_saves_and_get_returns_them(client, make_user, db):
     client.login(u)
     r = _settings(client, hide_like_count=True, hide_comments=True)
     assert r.status_code == 200
-    assert r.json() == {"hide_like_count": True, "hide_comments": True}
-    assert client.get("/api/users/me/engagement-settings").json() == {"hide_like_count": True, "hide_comments": True}
+    assert r.json() == _expected(like=True, comments=True)
+    assert client.get("/api/users/me/engagement-settings").json() == _expected(like=True, comments=True)
     db.refresh(u)
     assert (u.hide_like_count, u.hide_comments) == (True, True)
 
@@ -106,8 +119,22 @@ def test_put_saves_and_get_returns_them(client, make_user, db):
 def test_put_one_field_keeps_the_other(client, make_user):
     client.login(make_user("u"))
     _settings(client, hide_like_count=True, hide_comments=True)
-    assert _settings(client, hide_comments=False).json() == {"hide_like_count": True, "hide_comments": False}
-    assert _settings(client, hide_like_count=False).json() == {"hide_like_count": False, "hide_comments": False}
+    assert _settings(client, hide_comments=False).json() == _expected(like=True)
+    assert _settings(client, hide_like_count=False).json() == _expected()
+
+
+def test_share_and_save_switches_and_save_alias(client, make_user, db):
+    u = make_user("u")
+    client.login(u)
+    assert _settings(client, hide_share_count=True).json() == _expected(share=True)
+    # preferred name and legacy name control the same stored switch
+    assert _settings(client, hide_save_count=True).json() == _expected(share=True, save=True)
+    assert _settings(client, hide_saved_count=False).json() == _expected(share=True)
+    # partial updates leave the original two switches untouched
+    _settings(client, hide_like_count=True)
+    assert _settings(client, hide_share_count=False).json() == _expected(like=True)
+    db.refresh(u)
+    assert (u.hide_share_count, u.hide_saved_count) == (False, False)
 
 
 @pytest.mark.parametrize("body", [{}, {"hide_like_count": None}, {"hide_comments": "maybe"}, {"hide_like_count": []}])

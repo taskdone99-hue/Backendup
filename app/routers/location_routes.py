@@ -6,6 +6,7 @@ from app import models
 from app.auth import get_current_user
 from app.database import get_db
 from app.services import geocoding_service, location_service
+from app.services.location_service import search_locations  # Compatibility seam; not used by Places search
 from app.services.geocoding_service import (
     GeocodingError,
     GeocodingNotConfigured,
@@ -258,12 +259,10 @@ def create_location(
 # -------------------------------------------------------------------
 # Existing location reels endpoint — preserved
 # -------------------------------------------------------------------
-
 @router.get("/{location_id}/reels")
 def get_location_reels(
     location_id: int,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
 ):
     location = (
         db.query(models.Location)
@@ -281,10 +280,7 @@ def get_location_reels(
         db.query(models.Reel)
         .filter(
             models.Reel.location_id == location_id,
-            or_(
-                models.Reel.visibility == "public",
-                models.Reel.user_id == current_user.id,
-            ),
+            models.Reel.visibility == "public",
         )
         .order_by(models.Reel.created_at.desc())
         .all()
