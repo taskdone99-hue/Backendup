@@ -147,11 +147,17 @@ def build_conversation_detail(
             admins = _member_outs(db, admin_rows, viewer_id, admin_ids, True)
 
     other = None
+    other_left = False
     if not conversation.is_group:
         other_id = next((p.user_id for p in light if p.user_id != viewer_id), None)
+        if other_id is None:  # older "delete chat" removed their row
+            other_id = reads.missing_direct_partner_ids(db, [conversation], viewer_id).get(conversation.id)
+            other_left = other_id is not None
         other = db.get(models.User, other_id) if other_id else None
 
-    media_count, links_count = reads.shared_counts(db, conversation.id)
+    my_row = db.query(CP).filter(CP.conversation_id == conversation.id, CP.user_id == viewer_id).first()
+    hidden = reads.hidden_before(my_row)
+    media_count, links_count = reads.shared_counts(db, conversation.id, after_id=hidden)
     shared_media = None
     if include_shared_media:
         rows = (
@@ -161,6 +167,7 @@ def build_conversation_detail(
                 models.Message.conversation_id == conversation.id,
                 models.Message.is_deleted.is_(False),
                 models.Message.media_url.isnot(None),
+                models.Message.id > hidden,
             )
             .order_by(models.Message.id.desc()).limit(SHARED_MEDIA_PREVIEW).all()
         )
@@ -207,6 +214,7 @@ def build_conversation_detail(
         shared_links_count=links_count,
         shared_media=shared_media,
         streak=None if conversation.is_group else _streak_out(db, conversation.id, viewer_id),
+        other_participant_left=other_left,
     )
 
 
@@ -326,8 +334,10 @@ def get_participant_details(
         out.is_online = manager.is_online(user_id)
         out.last_seen_at = target.last_seen_at
     out.has_active_story = user_id in reads.users_with_visible_active_story(db, current_user.id, [user_id])
+    viewer_row = db.query(CP).filter(CP.conversation_id == conversation_id, CP.user_id == current_user.id).first()
     out.shared_media_count, out.shared_links_count = reads.shared_counts(
-        db, conversation_id, sender_id=user_id if conversation.is_group else None
+        db, conversation_id, sender_id=user_id if conversation.is_group else None,
+        after_id=reads.hidden_before(viewer_row),
     )
     return out
 

@@ -159,13 +159,15 @@ def role_of(user_id: int, admin_ids: set[int]) -> str:
 # ---------------------------------------------------------------------------
 
 def shared_counts(
-    db: Session, conversation_id: int, sender_id: int | None = None
+    db: Session, conversation_id: int, sender_id: int | None = None, after_id: int = 0
 ) -> tuple[int, int]:
     """(media_count, links_count) for one conversation, optionally only what
-    `sender_id` sent. Two COUNT queries, no rows loaded."""
+    `sender_id` sent, and only messages newer than `after_id` (history the
+    viewer deleted is not counted). Two COUNT queries, no rows loaded."""
     base = [
         models.Message.conversation_id == conversation_id,
         models.Message.is_deleted.is_(False),
+        models.Message.id > after_id,
     ]
     if sender_id is not None:
         base.append(models.Message.sender_id == sender_id)
@@ -176,3 +178,29 @@ def shared_counts(
         select(func.count(models.Message.id)).where(*base, link_filter())
     ).scalar_one()
     return int(media), int(links)
+
+
+# ---------------------------------------------------------------------------
+# 1:1 chats: delete-for-me + repairing chats where one person's row is gone
+# ---------------------------------------------------------------------------
+
+def hidden_before(participant) -> int:
+    """Messages with id <= this are hidden for that participant (they
+    deleted the chat). 0 = nothing hidden."""
+    return int(getattr(participant, "cleared_before_message_id", None) or 0)
+
+
+def missing_direct_partner_ids(db: Session, conversations, viewer_id: int) -> dict[int, int]:
+    """conversation_id -> the other person's user id, for 1:1 chats where
+    the viewer is the only participant left (the other person removed their
+    row with the old "delete chat"). Worked out from message senders — every
+    1:1 starts with the other person's auto-intro message — in one query."""
+    ids = [c.id for c in conversations if not c.is_group and len(c.participants) < 2]
+    if not ids:
+        return {}
+    rows = db.execute(
+        select(models.Message.conversation_id, func.min(models.Message.sender_id))
+        .where(models.Message.conversation_id.in_(ids), models.Message.sender_id != viewer_id)
+        .group_by(models.Message.conversation_id)
+    ).all()
+    return {cid: uid for cid, uid in rows if uid is not None}

@@ -431,17 +431,29 @@ def _build_conversation_outs(
                     models.Message.conversation_id.in_(conv_ids),
                     models.Message.sender_id != viewer_id,
                     models.Message.id > func.coalesce(me.last_read_message_id, 0),
+                    models.Message.id > func.coalesce(me.cleared_before_message_id, 0),
                 )
                 .group_by(models.Message.conversation_id)
                 .all()
             )
             unread_counts = {cid: n for cid, n in rows}
 
+    # 1:1 chats where the other person's row is gone (older "delete chat"):
+    # show who it was instead of an empty chat.
+    missing_partner: dict[int, int] = {}
+    missing_users: dict[int, models.User] = {}
+    if viewer_id is not None:
+        missing_partner = chat_read_service.missing_direct_partner_ids(db, conversations, viewer_id)
+        if missing_partner:
+            missing_users = {
+                u.id: u for u in db.query(models.User).filter(models.User.id.in_(set(missing_partner.values()))).all()
+            }
+
     muted_ids: set[int] = set()
     streak_rows: dict[int, models.ChatStreak] = {}
     visible: dict[int, bool] = {}
     story_ids: set[int] = set()
-    user_ids = {p.user_id for c in conversations for p in c.participants}
+    user_ids = {p.user_id for c in conversations for p in c.participants} | set(missing_users)
     if viewer_id is not None:
         muted_ids = {
             r[0] for r in db.query(models.ConversationMute.conversation_id).filter(
@@ -482,11 +494,27 @@ def _build_conversation_outs(
         my_participant = my_rows.get(conversation.id)
         my_status = my_participant.status.value if my_participant is not None else "accepted"
         last_message = last_messages.get(conversation.id)
+        if last_message is not None and my_participant is not None \
+                and last_message.id <= chat_read_service.hidden_before(my_participant):
+            last_message = None  # this viewer deleted the chat after that message
         last_out = message_outs.get(last_message.id) if last_message is not None else None
 
         other = None
+        other_status = None
+        other_left = False
         if not conversation.is_group:
             other = next((p for p in participants if p.id != viewer_id), None)
+            other_row = next((p for p in conversation.participants if p.user_id != viewer_id), None)
+            if other_row is not None:
+                other_status = other_row.status.value
+            elif conversation.id in missing_partner and missing_partner[conversation.id] in missing_users:
+                u = missing_users[missing_partner[conversation.id]]
+                other = schemas.ChatParticipantOut(
+                    id=u.id, username=u.username, full_name=u.full_name, avatar_url=u.avatar_url,
+                    is_online=chat_read_service.online_for(u.id, viewer_id, visible),
+                    has_active_story=u.id in story_ids,
+                )
+                other_left = True
         if conversation.is_group:
             display_name = conversation.title or ", ".join(
                 p.username for p in participants if p.id != viewer_id
@@ -530,6 +558,9 @@ def _build_conversation_outs(
             is_request=my_status == models.ParticipantStatus.pending.value,
             last_message_at=last_message.created_at if last_message is not None else None,
             streak=streak_out,
+            other_participant_status=other_status,
+            awaiting_acceptance=other_status == models.ParticipantStatus.pending.value,
+            other_participant_left=other_left,
         ))
     return items
 
@@ -595,7 +626,46 @@ def _find_existing_direct_conversation(
         participant_ids = {p.user_id for p in conv.participants}
         if participant_ids == {user_id, other_id}:
             return conv
+    # Older "delete chat" removed one person's row. Reuse that chat (and put
+    # the missing person back) instead of starting a duplicate. Either of the
+    # two may be the one left in it.
+    for viewer, partner in ((user_id, other_id), (other_id, user_id)):
+        their_ids = select(models.ConversationParticipant.conversation_id).where(
+            models.ConversationParticipant.user_id == viewer
+        )
+        lonely = (
+            db.query(models.Conversation)
+            .filter(models.Conversation.is_group.is_(False), models.Conversation.id.in_(their_ids))
+            .all()
+        )
+        lonely = [c for c in lonely if len(c.participants) == 1]
+        found = chat_read_service.missing_direct_partner_ids(db, lonely, viewer)
+        for conv in lonely:
+            if found.get(conv.id) == partner:
+                _restore_direct_partner(db, conv, partner)
+                return conv
     return None
+
+
+def _restore_direct_partner(db: Session, conversation: models.Conversation, user_id: int) -> None:
+    """Put back the participant row an older "delete chat" removed. They had
+    deleted the chat, so the old history stays hidden from them; status is
+    accepted if they follow the remaining person, otherwise it's a request."""
+    remaining = conversation.participants[0].user_id if conversation.participants else None
+    follows = remaining is not None and db.query(models.Follow.id).filter(
+        models.Follow.follower_id == user_id, models.Follow.following_id == remaining
+    ).first() is not None
+    last_id = db.query(func.max(models.Message.id)).filter(
+        models.Message.conversation_id == conversation.id
+    ).scalar() or 0
+    db.add(models.ConversationParticipant(
+        conversation_id=conversation.id, user_id=user_id,
+        status=models.ParticipantStatus.accepted if follows else models.ParticipantStatus.pending,
+        deleted_at=datetime.now(timezone.utc), cleared_before_message_id=last_id,
+        last_read_message_id=last_id,
+    ))
+    db.commit()
+    db.refresh(conversation)
 
 
 def get_or_create_direct_conversation(
@@ -615,6 +685,10 @@ def get_or_create_direct_conversation(
 
     existing = _find_existing_direct_conversation(db, current_user.id, other_user.id)
     if existing is not None:
+        mine = next((p for p in existing.participants if p.user_id == current_user.id), None)
+        if mine is not None and mine.deleted_at is not None:
+            mine.deleted_at = None  # you opened it again: show it (old history stays hidden)
+            db.commit()
         return existing, False
 
     conversation = models.Conversation(is_group=False, title=None)
@@ -798,6 +872,7 @@ def get_conversations(
         .where(
             Msg.sender_id != viewer_id,
             Msg.id > func.coalesce(me2.last_read_message_id, 0),
+            Msg.id > func.coalesce(me2.cleared_before_message_id, 0),
         )
         .group_by(Msg.conversation_id)
         .subquery("unread")
@@ -816,6 +891,11 @@ def get_conversations(
     )
     accepted = me.status == models.ParticipantStatus.accepted
     pending = me.status == models.ParticipantStatus.pending
+    # A 1:1 chat I deleted stays hidden until someone sends a newer message.
+    base = base.where(or_(
+        me.deleted_at.is_(None),
+        func.coalesce(last_sq.c.last_id, 0) > func.coalesce(me.cleared_before_message_id, 0),
+    ))
     if filter == "requests":
         base = base.where(pending)
     else:
@@ -894,12 +974,7 @@ def get_conversations(
             unread_sq.c.n > 0,
         )
     ).scalar_one()
-    requests_total = db.execute(
-        select(func.count(models.ConversationParticipant.id)).where(
-            models.ConversationParticipant.user_id == viewer_id,
-            models.ConversationParticipant.status == models.ParticipantStatus.pending,
-        )
-    ).scalar_one()
+    requests_total = _requests_count(db, viewer_id)
 
     return schemas.ConversationsResponse(
         items=items,
@@ -926,6 +1001,7 @@ def get_message_requests(
         .filter(
             models.ConversationParticipant.user_id == current_user.id,
             models.ConversationParticipant.status == models.ParticipantStatus.pending,
+            _not_hidden_for_me_clause(),
         )
         .options(selectinload(models.Conversation.participants).joinedload(
             models.ConversationParticipant.user
@@ -934,7 +1010,57 @@ def get_message_requests(
         .all()
     )
     items = _build_conversation_outs(db, conversations, current_user.id)
-    return schemas.ConversationsResponse(items=items)
+    return schemas.ConversationsResponse(
+        items=items,
+        total=len(items),
+        has_more=False,
+        requests_count=len(items),
+        unread_conversations_count=_unread_conversations_count(db, current_user.id),
+    )
+
+
+def _not_hidden_for_me_clause():
+    """For a query joined to the caller's ConversationParticipant row: hide a
+    1:1 chat the caller deleted, until a message newer than the deletion."""
+    cp = models.ConversationParticipant
+    newer = (
+        select(models.Message.id)
+        .where(
+            models.Message.conversation_id == cp.conversation_id,
+            models.Message.id > func.coalesce(cp.cleared_before_message_id, 0),
+        )
+        .exists()
+    )
+    return or_(cp.deleted_at.is_(None), newer)
+
+
+def _requests_count(db: Session, viewer_id: int) -> int:
+    return db.query(func.count(models.ConversationParticipant.id)).filter(
+        models.ConversationParticipant.user_id == viewer_id,
+        models.ConversationParticipant.status == models.ParticipantStatus.pending,
+        _not_hidden_for_me_clause(),
+    ).scalar()
+
+
+def _unread_conversations_count(db: Session, viewer_id: int) -> int:
+    """Accepted chats with at least one unread message from someone else
+    (ignoring history hidden by delete-for-me)."""
+    cp = models.ConversationParticipant
+    unread = (
+        select(models.Message.id)
+        .where(
+            models.Message.conversation_id == cp.conversation_id,
+            models.Message.sender_id != viewer_id,
+            models.Message.id > func.coalesce(cp.last_read_message_id, 0),
+            models.Message.id > func.coalesce(cp.cleared_before_message_id, 0),
+        )
+        .exists()
+    )
+    return db.query(func.count(cp.id)).filter(
+        cp.user_id == viewer_id,
+        cp.status == models.ParticipantStatus.accepted,
+        unread,
+    ).scalar()
 
 
 @router.post(
@@ -1128,6 +1254,25 @@ def delete_conversation(
     conversation = _get_conversation_or_404(db, conversation_id)
     my_participant = _get_participant_or_403(db, conversation_id, current_user.id)
 
+    others = [p for p in conversation.participants if p.user_id != current_user.id]
+    if not conversation.is_group and others:
+        # 1:1 "delete for me": keep the row (so the other person still sees
+        # who they're chatting with, and the same chat is reused later) and
+        # hide everything up to now from the caller. A newer message brings
+        # the chat back for them, with only the new messages.
+        last_id = db.query(func.max(models.Message.id)).filter(
+            models.Message.conversation_id == conversation_id
+        ).scalar() or 0
+        my_participant.deleted_at = datetime.now(timezone.utc)
+        my_participant.cleared_before_message_id = last_id
+        my_participant.last_read_message_id = max(my_participant.last_read_message_id or 0, last_id)
+        db.commit()
+        if all(p.deleted_at is not None and chat_read_service.hidden_before(p) >= last_id
+               for p in conversation.participants):
+            db.delete(conversation)  # both people deleted it: nobody can see it any more
+            db.commit()
+        return schemas.MessageResponse(message="Conversation deleted")
+
     if conversation.is_group:
         # Leaving a group: if the caller is the last admin, hand admin to the
         # earliest-joined remaining member so the group stays manageable.
@@ -1184,10 +1329,12 @@ def get_messages(
     current_user: models.User = Depends(get_current_user),
 ):
     _get_conversation_or_404(db, conversation_id)
-    _require_participant(db, conversation_id, current_user.id)
+    me = _get_participant_or_403(db, conversation_id, current_user.id)
 
     query = db.query(models.Message).filter(
     models.Message.conversation_id == conversation_id,
+    # history hidden by this user's "delete chat" stays hidden
+    models.Message.id > chat_read_service.hidden_before(me),
 )
     if filter == "links":
         query = query.filter(
@@ -1242,12 +1389,13 @@ def get_conversation_media(
     ones with an attachment) so a client can reuse its message-rendering
     code for grid/gallery view."""
     _get_conversation_or_404(db, conversation_id)
-    _require_participant(db, conversation_id, current_user.id)
+    me = _get_participant_or_403(db, conversation_id, current_user.id)
 
     query = db.query(models.Message).filter(
         models.Message.conversation_id == conversation_id,
         models.Message.is_deleted.is_(False),
         models.Message.media_url.isnot(None),
+        models.Message.id > chat_read_service.hidden_before(me),
     )
     if media_type is not None:
         query = query.filter(models.Message.media_type == media_type)
@@ -1391,6 +1539,11 @@ async def _create_and_dispatch_message(
     and notify anyone who isn't currently connected. `preview` is the
     short text used in that notification (e.g. the caption, or "Sent a
     photo" for a caption-less media message)."""
+    conversation = db.get(models.Conversation, conversation_id)
+    if conversation is not None and not conversation.is_group and len(conversation.participants) == 1:
+        partner = chat_read_service.missing_direct_partner_ids(db, [conversation], current_user.id).get(conversation_id)
+        if partner is not None:
+            _restore_direct_partner(db, conversation, partner)  # so the message reaches them
     db.add(message)
     if message.message_type == "sticker" and message.sticker_id is not None:
         db.add(models.StickerUsage(user_id=current_user.id, sticker_id=message.sticker_id))

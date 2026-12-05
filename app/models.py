@@ -1719,6 +1719,12 @@ class ConversationParticipant(Base):
     # that existed before this column. See chat_read_service.effective_admin_ids
     # for how a legacy group with no admin at all is handled.
     role = Column(String(20), nullable=True, default="member")
+    # 1:1 "delete chat" (for me only): the row is kept so the other person
+    # still sees who they're talking to; messages with id <= this are hidden
+    # from this participant, and the chat reappears for them when a newer
+    # message arrives. NULL = never deleted.
+    deleted_at = Column(DateTime(timezone=True), nullable=True)
+    cleared_before_message_id = Column(Integer, nullable=True)
 
     conversation = relationship("Conversation", back_populates="participants")
     user = relationship("User", foreign_keys=[user_id])

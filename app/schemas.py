@@ -2453,6 +2453,13 @@ class ConversationOut(BaseModel):
     is_request: bool = False  # same as status == "pending"
     last_message_at: datetime | None = None
     streak: "ConversationStreakOut | None" = None  # 1:1 only, null if never started
+    # 1:1 only. `status` above is YOUR status; these describe the other person:
+    # "pending" = they haven't accepted your message request yet.
+    other_participant_status: str | None = None
+    awaiting_acceptance: bool = False
+    # 1:1 only: the other person left this chat (older "delete chat" behaviour);
+    # other_participant still shows who it was.
+    other_participant_left: bool = False
 
 
 class ConversationStreakOut(BaseModel):
@@ -2530,6 +2537,7 @@ class ConversationDetailOut(BaseModel):
     # gallery is GET /api/chat/conversations/{id}/media.
     shared_media: list[SharedMediaItemOut] | None = None
     streak: ConversationStreakOut | None = None
+    other_participant_left: bool = False
 
 
 class GroupUpdateRequest(BaseModel):

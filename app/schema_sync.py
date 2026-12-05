@@ -48,6 +48,9 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     # Group admin/member role. NULL = member (all pre-existing rows).
     "conversation_participants": [
         ("role", "VARCHAR(20) NULL"),
+        # 1:1 delete-for-me (row kept; history before this id hidden)
+        ("deleted_at", "DATETIME NULL"),
+        ("cleared_before_message_id", "INTEGER NULL"),
     ],
     # Chat presence "last seen" (privacy-gated on read).
     "users": [
