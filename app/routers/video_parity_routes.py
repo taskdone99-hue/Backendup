@@ -9,7 +9,7 @@ from app import models
 from app.services.long_video_visibility import can_view_video, visible_videos_clause
 from app.auth import get_current_user
 from app.database import get_db
-from app.services import tag_service
+from app.services import tag_service, remix_rules
 from app.routers.long_video_routes import _out, delete_video as _delete_video_by_id
 
 router = APIRouter(tags=["Videos", "Video Insights"])
@@ -361,16 +361,26 @@ def remove_video_tag(video_id: int, user_id: int, db: Session = Depends(get_db),
     return {"message": "Tag removed", "video_id": video_id, "user_id": user_id}
 
 
+def _visible_video(db: Session, video_id: int, viewer_id: int):
+    """Same rule as the UID remix paths: private / unpublished long videos
+    of other users look like they don't exist."""
+    row = _video(db, video_id)
+    if not can_view_video(row, viewer_id):
+        raise HTTPException(404, "Video not found")
+    return row
+
+
 class VideoRemixIn(BaseModel):
     audio_id: int = Field(gt=0)
 
 
 @router.post("/api/videos/{video_id}/audio-remix", status_code=201)
 def create_video_remix(video_id: int, payload: VideoRemixIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _video(db, video_id)
+    _visible_video(db, video_id, user.id)
     audio = db.query(models.Audio).filter(models.Audio.id == payload.audio_id).first()
     if audio is None:
         raise HTTPException(404, "Audio not found")
+    remix_rules.require_audio_reusable(db, audio, user.id)
     row = db.query(models.VideoAudioRemix).filter_by(video_id=video_id, user_id=user.id).first()
     if row is None:
         row = models.VideoAudioRemix(video_id=video_id, user_id=user.id, audio_id=payload.audio_id)
@@ -384,7 +394,7 @@ def create_video_remix(video_id: int, payload: VideoRemixIn, db: Session = Depen
 @router.get("/api/videos/{video_id}/remixes")
 def list_video_remixes(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
                        db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _video(db, video_id)
+    _visible_video(db, video_id, user.id)
     q = db.query(models.VideoAudioRemix).filter_by(video_id=video_id)
     total = q.count()
     rows = q.order_by(models.VideoAudioRemix.created_at.desc()).offset(offset).limit(limit).all()

@@ -44,6 +44,7 @@ from app.services.video_settings_service import (
 from app.services.location_service import resolve_location_from_form, find_or_create_location
 from app.services.hashtag_service import extract_hashtags, register_hashtags, sync_post_hashtags
 from app.services.mention_service import sync_mentions
+from app.services import remix_rules
 from app.services.notification_service import notify_user
 from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_blocked
 
@@ -1028,6 +1029,7 @@ async def create_reel(
         audio = db.query(models.Audio).filter(models.Audio.id == audio_id).first()
         if audio is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio not found")
+        remix_rules.require_audio_reusable(db, audio, current_user.id)
 
     try:
         location = resolve_location_from_form(
@@ -1326,6 +1328,21 @@ def get_reel(
     return _to_reel_detail(db, reel, viewer_id)
 
 
+@reels_router.get("/uid/{reel_uid}", response_model=schemas.ReelDetailOut)
+def get_reel_by_uid(
+    reel_uid: str,
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """Single reel by its public video_uid: same response and visibility
+    rules as GET /api/reels/{reel_id}."""
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    viewer_id = current_user.id if current_user else None
+    _require_author_visible(db, reel.user, viewer_id)
+    require_reel_viewable(db, reel, viewer_id)
+    return _to_reel_detail(db, reel, viewer_id)
+
+
 @reels_router.put("/{reel_id}", response_model=schemas.ReelDetailOut)
 async def update_reel(
     reel_id: int,
@@ -1354,6 +1371,8 @@ async def update_reel(
             audio = db.query(models.Audio).filter(models.Audio.id == audio_id).first()
             if audio is None:
                 raise HTTPException(status_code=404, detail="Audio not found")
+            if audio_id != reel.audio_id:  # keeping the sound it already has is always fine
+                remix_rules.require_audio_reusable(db, audio, current_user.id)
         reel.audio_id = audio_id
 
     if "caption" in updates:
@@ -1589,6 +1608,7 @@ def remix_reel_audio(
     reel_id: int,
     file: UploadFile,
     caption: str | None = Form(default=None),
+    thumbnail: UploadFile | None = File(default=None),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -1598,7 +1618,7 @@ def remix_reel_audio(
     the same shape as a "use this audio" remix.
     """
     original = _get_reel_or_404(db, reel_id)
-    return _create_audio_remix(db, original, file, caption, current_user)
+    return _create_audio_remix(db, original, file, caption, current_user, thumbnail)
 
 
 @reels_router.get("/{reel_id}/remixes", response_model=schemas.PaginatedReelDetailResponse)
@@ -1623,9 +1643,19 @@ def _create_audio_remix(
     file: UploadFile,
     caption: str | None,
     current_user: models.User,
+    thumbnail: UploadFile | None = None,
 ) -> schemas.ReelDetailOut:
-    """Shared implementation for numeric and UID audio-remix endpoints."""
+    """Shared implementation for numeric and UID audio-remix endpoints.
+
+    The new reel gets its own video_uid and a thumbnail: the uploaded
+    `thumbnail` image if sent, else a frame grabbed by FFmpeg, else the
+    original reel's thumbnail (so the card is never blank). The owner can
+    replace it later with POST /api/reels/uid/{video_uid}/thumbnail."""
     require_reel_viewable(db, original, current_user.id)
+    remix_rules.require_reel_remixable(original, current_user.id)
+    if original.audio_id is not None:
+        # a remix of a remix: the sound's source reel may have remixing off
+        remix_rules.require_audio_reusable(db, original.audio, current_user.id)
 
     if original.audio_id is None:
         audio = models.Audio(
@@ -1640,15 +1670,31 @@ def _create_audio_remix(
 
     url, kind = save_upload_file(file, "reels", allow_video=True)
     if kind != "video":
+        delete_media_file(url)  # the file just sent in this request, not stored content
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Reels must be a video file"
         )
 
+    thumbnail_url = None
+    if thumbnail is not None and thumbnail.filename:
+        thumbnail_url, thumb_kind = save_upload_file(thumbnail, "thumbnails", allow_video=False)
+        if thumb_kind != "image":
+            delete_media_file(url)
+            delete_media_file(thumbnail_url)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Thumbnail must be an image file"
+            )
+    if thumbnail_url is None:
+        thumbnail_url = generate_video_thumbnail(url) or original.thumbnail_url
+
     duration_seconds = get_video_duration(url)
     remix = models.Reel(
+        video_uid=str(uuid.uuid4()),
+        upload_status="PUBLISHED",
         user_id=current_user.id,
         caption=caption,
         video_url=url,
+        thumbnail_url=thumbnail_url,
         duration_seconds=duration_seconds,
         remixed_from_id=original.id,
         audio_id=original.audio_id,
@@ -1688,12 +1734,13 @@ def remix_reel_audio_by_uid(
     reel_uid: str,
     file: UploadFile,
     caption: str | None = Form(default=None),
+    thumbnail: UploadFile | None = File(default=None),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """Create a reel remix using the original reel's public video UID."""
     original = _get_reel_by_video_uid_or_404(db, reel_uid)
-    return _create_audio_remix(db, original, file, caption, current_user)
+    return _create_audio_remix(db, original, file, caption, current_user, thumbnail)
 
 
 @reels_router.get(
@@ -1794,8 +1841,10 @@ async def remix_video_audio_by_uid(
         if isinstance(audio_id, bool) or not isinstance(audio_id, int) or audio_id < 1:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
                                 detail="audio_id is required and must be a positive integer")
-        if db.query(models.Audio.id).filter(models.Audio.id == audio_id).first() is None:
+        audio = db.query(models.Audio).filter(models.Audio.id == audio_id).first()
+        if audio is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio not found")
+        remix_rules.require_audio_reusable(db, audio, current_user.id)
         row = db.query(models.VideoAudioRemix).filter_by(video_id=video.id, user_id=current_user.id).first()
         if row is None:
             row = models.VideoAudioRemix(video_id=video.id, user_id=current_user.id, audio_id=audio_id)
@@ -1813,8 +1862,10 @@ async def remix_video_audio_by_uid(
     if file is None or isinstance(file, str):
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="file is required (form-data)")
     caption = form.get("caption")
+    thumb = form.get("thumbnail")
     remix = await run_in_threadpool(
-        _create_audio_remix, db, original, file, caption if isinstance(caption, str) else None, current_user
+        _create_audio_remix, db, original, file, caption if isinstance(caption, str) else None, current_user,
+        None if thumb is None or isinstance(thumb, str) else thumb,
     )
     return JSONResponse(status_code=status.HTTP_201_CREATED, content=jsonable_encoder(remix))
 
