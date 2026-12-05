@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 from sqlalchemy.orm import Session
 
 from app import models
+from app.services.long_video_visibility import can_view_video, visible_videos_clause
 from app.auth import get_current_user
 from app.database import get_db
 from app.services.media_service import (
@@ -358,9 +359,8 @@ def list_videos(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    query = db.query(models.Video).filter(
-        (models.Video.visibility == "public") | (models.Video.user_id == current_user.id)
-    )
+    # Drafts (not yet published) are only listed for their owner.
+    query = db.query(models.Video).filter(visible_videos_clause(current_user.id))
     total = query.count()
     rows = query.order_by(models.Video.created_at.desc(), models.Video.id.desc()).offset(offset).limit(limit).all()
     return {"total": total, "limit": limit, "offset": offset, "items": [_out(row, db, current_user.id) for row in rows]}
@@ -407,7 +407,7 @@ def get_video(
     current_user: models.User = Depends(get_current_user),
 ):
     row = db.query(models.Video).filter(models.Video.id == video_id).first()
-    if row is None or (row.visibility == "private" and row.user_id != current_user.id):
+    if not can_view_video(row, current_user.id):
         raise HTTPException(status_code=404, detail="Video not found")
     return _out(row, db, current_user.id)
 

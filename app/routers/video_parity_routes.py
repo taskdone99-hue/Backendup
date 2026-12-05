@@ -6,6 +6,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 from app import models
+from app.services.long_video_visibility import can_view_video, visible_videos_clause
 from app.auth import get_current_user
 from app.database import get_db
 from app.services import tag_service
@@ -37,7 +38,14 @@ def _owned(db: Session, video_id: int, user):
 
 
 def _public_clause(user_id: int):
-    return (models.Video.visibility == "public") | (models.Video.user_id == user_id)
+    # Public AND published for everyone else; owners also see their drafts.
+    return visible_videos_clause(user_id)
+
+
+def _visible_or_404(video, user):
+    if not can_view_video(video, user.id):
+        raise HTTPException(404, "Video not found")
+    return video
 
 
 def _page(db, query, limit, offset, viewer_id):
@@ -73,9 +81,7 @@ def trending_videos(limit: int = Query(20, ge=1, le=100), offset: int = Query(0,
 
 @router.post("/api/videos/{video_id}/save", status_code=201)
 def save_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    video = _video(db, video_id)
-    if video.visibility != "public" and video.user_id != user.id:
-        raise HTTPException(404, "Video not found")
+    video = _visible_or_404(_video(db, video_id), user)
     saved = db.query(models.VideoSavedItem).filter_by(video_id=video_id, user_id=user.id).first()
     if saved is None:
         saved = models.VideoSavedItem(video_id=video_id, user_id=user.id)
@@ -106,10 +112,7 @@ def get_video_by_uid(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    video = _video_by_uid(db, video_uid)
-
-    if video.visibility == "private" and video.user_id != user.id:
-        raise HTTPException(404, "Video not found")
+    video = _visible_or_404(_video_by_uid(db, video_uid), user)
 
     return _out(video, db, user.id)
 
@@ -178,7 +181,7 @@ def like_video_by_uid(
 ):
     video = _video_by_uid(db, video_uid)
 
-    if video.visibility != "public" and video.user_id != user.id:
+    if not can_view_video(video, user.id):
         raise HTTPException(404, "Video not found")
 
     row = db.query(models.VideoLike).filter_by(
@@ -248,7 +251,7 @@ def list_video_likes_by_uid(
 ):
     video = _video_by_uid(db, video_uid)
 
-    if video.visibility != "public" and video.user_id != user.id:
+    if not can_view_video(video, user.id):
         raise HTTPException(404, "Video not found")
 
     query = db.query(models.VideoLike).filter_by(video_id=video.id)
@@ -282,7 +285,7 @@ def list_video_likes_by_uid(
 @router.post("/api/videos/uid/{video_uid}/save", status_code=201)
 def save_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    if video.visibility != "public" and video.user_id != user.id:
+    if not can_view_video(video, user.id):
         raise HTTPException(404, "Video not found")
     saved = db.query(models.VideoSavedItem).filter_by(video_id=video.id, user_id=user.id).first()
     if saved is None:

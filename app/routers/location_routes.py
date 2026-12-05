@@ -2,11 +2,12 @@ from fastapi import APIRouter, Body, Depends, HTTPException, Query, status
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
-from app import models
-from app.auth import get_current_user
+from app import models, schemas
+from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.services import geocoding_service, location_service
-from app.services.location_service import search_locations  # Compatibility seam; not used by Places search
+from app.services.location_service import search_locations
+from app.services.video_settings_service import visible_reels_clause
 from app.services.geocoding_service import (
     GeocodingError,
     GeocodingNotConfigured,
@@ -85,7 +86,32 @@ def get_nearby_locations(
 
 
 # -------------------------------------------------------------------
+# Search locations already saved in this app (restored).
+# Public, like /nearby. This is the ONLY route here that uses
+# search_locations; /places/search below never touches it.
+# -------------------------------------------------------------------
+
+@router.get("/search", summary="Search locations already saved in this app")
+def search_saved_locations(
+    q: str = Query(..., min_length=1, max_length=200),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+):
+    """Matches saved locations by name, city or address. For real-world
+    places that may not be saved yet, use /places/search."""
+    total, rows = search_locations(db, q.strip(), limit, offset)
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "items": [_location_to_dict(location) for location in rows],
+    }
+
+
+# -------------------------------------------------------------------
 # Search real-world places through Google or OpenStreetMap Nominatim
+# (external provider only — never the saved-locations search above)
 # -------------------------------------------------------------------
 
 @router.get("/places/search")
@@ -259,11 +285,25 @@ def create_location(
 # -------------------------------------------------------------------
 # Existing location reels endpoint — preserved
 # -------------------------------------------------------------------
+
 @router.get("/{location_id}/reels")
 def get_location_reels(
     location_id: int,
+    limit: int | None = Query(None, ge=1, le=100, description="Optional page size; omit for all"),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
 ):
+    """Reels tagged at a location. Public: works logged out (public
+    accounts' public reels only). Logged in, you also see reels you may see
+    through follows, close friends or ownership. Private accounts you don't
+    follow, blocked users, private/members-only, audience-restricted and
+    scheduled-but-unpublished reels are excluded — the same rules as other
+    reel lists (visible_reels_clause)."""
+    # Local import: content_routes is large and imports location services,
+    # so importing it at module load risks a cycle.
+    from app.routers.content_routes import _visible_authors_clause
+
     location = (
         db.query(models.Location)
         .filter(models.Location.id == location_id)
@@ -276,20 +316,28 @@ def get_location_reels(
             detail="Location not found",
         )
 
-    reels = (
+    viewer_id = current_user.id if current_user is not None else None
+    query = (
         db.query(models.Reel)
+        .join(models.User, models.Reel.user_id == models.User.id)
         .filter(
             models.Reel.location_id == location_id,
-            models.Reel.visibility == "public",
+            _visible_authors_clause(db, viewer_id),
+            visible_reels_clause(db, viewer_id),
         )
-        .order_by(models.Reel.created_at.desc())
-        .all()
     )
+    total = query.count()
+    query = query.order_by(models.Reel.created_at.desc(), models.Reel.id.desc()).offset(offset)
+    if limit is not None:
+        query = query.limit(limit)
+    reels = query.all()
 
     return {
         "location_id": location.id,
         "location_name": location.name,
-        "total": len(reels),
+        "total": total,
+        "limit": limit,
+        "offset": offset,
         "items": [
             {
                 "id": reel.id,
@@ -301,3 +349,85 @@ def get_location_reels(
             for reel in reels
         ],
     }
+
+
+# -------------------------------------------------------------------
+# Location detail + posts/stories tagged at a location (restored; these
+# were dropped by an earlier rewrite of this module). Public, optional
+# auth, same visibility rules as the rest of the app. Declared after
+# /search, /nearby, /places/search and /reverse-geocode so those static
+# paths are matched first.
+# -------------------------------------------------------------------
+
+def _location_or_404(db: Session, location_id: int) -> models.Location:
+    location = location_service.get_location_or_404(db, location_id)
+    if location is None:
+        raise HTTPException(status_code=404, detail="Location not found")
+    return location
+
+
+@router.get("/{location_id}", summary="Get a saved location")
+def get_location(location_id: int, db: Session = Depends(get_db)):
+    return _location_to_dict(_location_or_404(db, location_id))
+
+
+@router.get(
+    "/{location_id}/posts",
+    response_model=schemas.PaginatedPostDetailResponse,
+    summary="Posts tagged at a location",
+)
+def get_location_posts(
+    location_id: int,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """Private accounts' posts only for their followers (a pending follow
+    request is not enough); blocked users excluded both ways."""
+    from app.routers.content_routes import _to_post_detail, _visible_authors_clause
+
+    _location_or_404(db, location_id)
+    viewer_id = current_user.id if current_user is not None else None
+    query = (
+        db.query(models.Post)
+        .join(models.User, models.Post.user_id == models.User.id)
+        .filter(models.Post.location_id == location_id, _visible_authors_clause(db, viewer_id))
+    )
+    total = query.count()
+    posts = query.order_by(models.Post.created_at.desc(), models.Post.id.desc()).offset(offset).limit(limit).all()
+    return schemas.PaginatedPostDetailResponse(
+        total=total, limit=limit, offset=offset,
+        items=[_to_post_detail(db, p, viewer_id) for p in posts],
+    )
+
+
+@router.get(
+    "/{location_id}/stories",
+    response_model=schemas.MyStoriesResponse,
+    summary="Active stories tagged at a location",
+)
+def get_location_stories(
+    location_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """Unexpired stories only. Close-friends-only stories are shown only to
+    the owner and people on the owner's Close Friends list."""
+    from app.routers.content_routes import _visible_authors_clause
+    from app.routers.story_routes import _active_story_query, _to_story_out, _viewer_can_see_story
+
+    _location_or_404(db, location_id)
+    viewer_id = current_user.id if current_user is not None else None
+    stories = (
+        _active_story_query(db)
+        .join(models.User, models.Story.user_id == models.User.id)
+        .filter(models.Story.location_id == location_id, _visible_authors_clause(db, viewer_id))
+        .order_by(models.Story.created_at.desc(), models.Story.id.desc())
+        .all()
+    )
+    if viewer_id is None:
+        visible = [s for s in stories if s.visibility != models.StoryVisibility.close_friends]
+    else:
+        visible = [s for s in stories if _viewer_can_see_story(db, s, viewer_id)]
+    return schemas.MyStoriesResponse(items=[_to_story_out(s, viewer_id) for s in visible])

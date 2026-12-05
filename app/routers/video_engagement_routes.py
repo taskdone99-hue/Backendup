@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from app import models, schemas
+from app.services.long_video_visibility import can_view_video
 from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.routers.comment_routes import _enforce_owner_comment_settings
@@ -220,7 +221,8 @@ async def create_video_media_comment_by_uid(
 
 @router.post("/api/videos/{video_id}/like")
 def like_video(video_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    _video(db, video_id)
+    if not can_view_video(_video(db, video_id), user.id):
+        raise HTTPException(404, "Video not found")
     row = db.query(models.VideoLike).filter_by(video_id=video_id, user_id=user.id).first()
     if row is None:
         row = models.VideoLike(video_id=video_id, user_id=user.id); db.add(row); db.commit()
@@ -237,7 +239,8 @@ def unlike_video(video_id: int, db: Session = Depends(get_db), user: models.User
 
 @router.get("/api/videos/{video_id}/likes")
 def list_video_likes(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    _video(db, video_id)
+    if not can_view_video(_video(db, video_id), user.id):
+        raise HTTPException(404, "Video not found")
     q = db.query(models.VideoLike).filter_by(video_id=video_id)
     total = q.count()
     rows = q.order_by(models.VideoLike.created_at.desc()).offset(offset).limit(limit).all()

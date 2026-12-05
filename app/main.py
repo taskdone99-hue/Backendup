@@ -43,7 +43,6 @@ from app.routers import (
     brand_collaboration_routes,
     search_routes,
     hashtag_routes,
-    privacy_routes,
     account_privacy_routes,
     analytics_content_routes,
     content_category_routes,
@@ -195,7 +194,8 @@ app.include_router(location_routes.router)
 app.include_router(monetization_routes.router)
 app.include_router(creator_collaboration_routes.router)
 app.include_router(brand_collaboration_routes.router)
-app.include_router(privacy_routes.router)
+# privacy_routes is already included above (with /api/privacy/blocked); a
+# second include only duplicated every route and its Swagger operation id.
 app.include_router(account_privacy_routes.router)
 app.include_router(analytics_content_routes.router)
 app.include_router(content_category_routes.router)

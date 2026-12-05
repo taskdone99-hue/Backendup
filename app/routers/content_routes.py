@@ -233,7 +233,7 @@ def _get_reel_by_video_uid_or_404(db: Session, video_uid: str) -> models.Reel:
     """Resolve the shared Reel/video-content row by its public UID."""
     reel = db.query(models.Reel).filter(models.Reel.video_uid == video_uid).first()
     if reel is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reel not found")
     return reel
 
 

@@ -21,6 +21,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import and_, case, or_
 from sqlalchemy.orm import Session
 
+from app.services.long_video_visibility import visible_videos_clause
 from app.database import get_db
 from app import models, schemas
 from app.auth import get_current_user, get_current_user_optional
@@ -240,7 +241,7 @@ def get_user_tagged(
         if ctype == "reel":
             query = query.filter(visible_reels_clause(db, viewer_id))
         elif ctype == "video":
-            query = query.filter(or_(models.Video.visibility == "public", models.Video.user_id == viewer_id))
+            query = query.filter(visible_videos_clause(viewer_id))
         if not show_hidden:
             query = query.filter(Tag.hidden_from_profile.is_(False))
         return query

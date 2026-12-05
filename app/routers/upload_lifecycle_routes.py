@@ -203,22 +203,32 @@ def _upload(db, model, uid, file, user, folder, request=None):
     if request is not None and media_jobs.wants_async(request):
         return _upload_async(db, model, uid, row, file, user, folder)
 
+    # Remember the current state: if this file is rejected, the draft goes
+    # back to it (e.g. a draft that already has a good video stays READY /
+    # PROCESSING instead of looking like an empty "UPLOADING 0%" upload).
+    previous_status, previous_progress = row.upload_status, row.upload_progress
     row.upload_status = "UPLOADING"
     row.upload_progress = 0
     db.commit()
 
-    url, kind = save_upload_file(file, folder, allow_video=True)
+    try:
+        url, kind = save_upload_file(file, folder, allow_video=True)
 
-    if kind != "video":
-        raise HTTPException(400, "File must be a video")
+        if kind != "video":
+            raise HTTPException(400, "File must be a video")
 
-    meta = get_video_metadata(url)
+        meta = get_video_metadata(url)
 
-    if not meta:
-        raise HTTPException(
-            400,
-            "Could not read video metadata; ensure ffprobe is installed",
-        )
+        if not meta:
+            raise HTTPException(
+                400,
+                "Could not read video metadata; ensure ffprobe is installed",
+            )
+    except HTTPException:
+        db.rollback()
+        row.upload_status, row.upload_progress = previous_status, previous_progress
+        db.commit()
+        raise
 
     path = _local_path_from_url(url)
 
