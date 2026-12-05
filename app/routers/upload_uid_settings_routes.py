@@ -2,12 +2,16 @@
 
 import json
 
+from datetime import datetime
+
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
 from app.services.video_settings_service import normalize_age_restriction
 from app import models
 from app.auth import get_current_user
+from app.services import video_settings_service as vss
 from app.database import get_db
 from app.services.media_service import save_upload_file
 
@@ -225,6 +229,25 @@ def _register(kind: str, model, uid_name: str, base: str):
                 detail="scheduled_at is required when schedule_enabled is true",
             )
 
+        stored_at = None
+        if enabled:
+            # Parse instead of storing the raw string: a string in a DateTime
+            # column crashed (SQLite) or depended on MySQL's lenient parsing.
+            # Same rules as the published-ID schedule API: ISO 8601, a value
+            # without an offset is UTC, and it must be in the future.
+            try:
+                when = TypeAdapter(datetime).validate_python(scheduled_at)
+                in_the_past = vss.as_utc(when) <= vss.utcnow()
+                stored_at = vss.to_storage_utc(when)
+            except (ValidationError, OverflowError, ValueError):
+                raise HTTPException(
+                    status_code=422,
+                    detail="scheduled_at must be an ISO 8601 date-time, e.g. 2030-01-01T10:00:00Z",
+                )
+            if in_the_past:
+                raise HTTPException(status_code=422, detail="scheduled_at must be in the future")
+            scheduled_at = vss.as_utc(when).isoformat().replace("+00:00", "Z")
+
         value = {
             "schedule_enabled": enabled,
             "scheduled_at": scheduled_at if enabled else None,
@@ -233,7 +256,7 @@ def _register(kind: str, model, uid_name: str, base: str):
 
         if kind == "reel":
             row.schedule_enabled = enabled
-            row.scheduled_at = scheduled_at if enabled else None
+            row.scheduled_at = stored_at
             db.commit()
 
         return _settings_response(kind, uid, data)
