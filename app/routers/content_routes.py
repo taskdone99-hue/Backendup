@@ -13,6 +13,8 @@ from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
+from fastapi.encoders import jsonable_encoder
+from fastapi.responses import JSONResponse
 from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -22,6 +24,7 @@ from app import models, schemas
 from app.auth import get_current_user, get_current_user_optional
 from app.form_fields import OptionalFloatForm, OptionalIntForm
 from app.services import media_jobs
+from app.services.long_video_visibility import can_view_video
 from app.routers.media_job_routes import accepted_upload_response
 from app.services.media_service import (
     delete_media_file,
@@ -1710,26 +1713,115 @@ def get_reel_remixes_by_uid(
     return _get_remixes_for_original(db, original, limit, offset, viewer_id)
 
 
+# /api/videos/uid/{video_uid}/audio-remix and /remixes serve BOTH:
+#   * a long video (models.Video) with that video_uid -> long-video audio remix
+#     (JSON {"audio_id": n}; records which audio a user used on the video), and
+#   * a reel with that video_uid -> the original reel remix behaviour (multipart
+#     file + caption, creates a new reel), kept for existing clients.
+# Reel and long-video UIDs are independent random ids, so one UID never
+# matches both; the long video is checked first.
+
+_VIDEO_UID_REMIX_DOC = {
+    "requestBody": {
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object", "required": ["audio_id"],
+                    "properties": {"audio_id": {"type": "integer", "minimum": 1}},
+                },
+                "example": {"audio_id": 12},
+            },
+            "multipart/form-data": {
+                "schema": {
+                    "type": "object", "required": ["file"],
+                    "properties": {"file": {"type": "string", "format": "binary"}, "caption": {"type": "string"}},
+                },
+            },
+        },
+        "description": "Long video UID: JSON {audio_id}. Reel UID (legacy alias): form-data file + caption.",
+    }
+}
+
+
+def _long_video_remix_out(row, video) -> dict:
+    return {"id": row.id, "video_id": video.id, "video_uid": video.video_uid, "user_id": row.user_id,
+            "audio_id": row.audio_id, "created_at": row.created_at}
+
+
+def _visible_long_video_by_uid(db: Session, video_uid: str, viewer_id: int | None):
+    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    if video is not None and not can_view_video(video, viewer_id):
+        # Private / unpublished long videos look like they don't exist.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    return video
+
+
+def _reel_for_video_uid_path_or_404(db: Session, video_uid: str) -> models.Reel:
+    """Reel fallback for the /api/videos/uid/... remix paths: neither a long
+    video nor a reel has this UID -> 404 "Video not found" (it's a video URL)."""
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == video_uid).first()
+    if reel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    return reel
+
+
 @video_uid_remix_router.post(
     "/{video_uid}/audio-remix",
-    response_model=schemas.ReelDetailOut,
     status_code=status.HTTP_201_CREATED,
+    summary="Long video: use an audio track (JSON). Reel UID: create a reel remix (form-data)",
+    openapi_extra=_VIDEO_UID_REMIX_DOC,
 )
-def remix_video_audio_by_uid(
+async def remix_video_audio_by_uid(
     video_uid: str,
-    file: UploadFile,
-    caption: str | None = Form(default=None),
+    request: Request,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Video alias for audio remix; resolves the same shared Reel row by UID."""
-    original = _get_reel_by_video_uid_or_404(db, video_uid)
-    return _create_audio_remix(db, original, file, caption, current_user)
+    """**Long video UID** — body `{"audio_id": n}`: records that you used that
+    audio on the video (one per user per video; calling again replaces it).
+    Only for long videos you can see (public + published, or your own).
+
+    **Reel UID** (legacy alias of POST /api/reels/uid/{reel_uid}/audio-remix) —
+    form-data `file` (+ optional `caption`): creates a new reel that uses the
+    original reel's sound."""
+    video = _visible_long_video_by_uid(db, video_uid, current_user.id)
+    if video is not None:
+        try:
+            payload = await request.json()
+        except Exception:  # noqa: BLE001
+            payload = None
+        audio_id = payload.get("audio_id") if isinstance(payload, dict) else None
+        if isinstance(audio_id, bool) or not isinstance(audio_id, int) or audio_id < 1:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="audio_id is required and must be a positive integer")
+        if db.query(models.Audio.id).filter(models.Audio.id == audio_id).first() is None:
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio not found")
+        row = db.query(models.VideoAudioRemix).filter_by(video_id=video.id, user_id=current_user.id).first()
+        if row is None:
+            row = models.VideoAudioRemix(video_id=video.id, user_id=current_user.id, audio_id=audio_id)
+            db.add(row)
+        else:
+            row.audio_id = audio_id
+        db.commit()
+        db.refresh(row)
+        return JSONResponse(status_code=status.HTTP_201_CREATED,
+                            content=jsonable_encoder(_long_video_remix_out(row, video)))
+
+    original = _reel_for_video_uid_path_or_404(db, video_uid)
+    form = await request.form()
+    file = form.get("file")
+    if file is None or isinstance(file, str):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="file is required (form-data)")
+    caption = form.get("caption")
+    remix = await run_in_threadpool(
+        _create_audio_remix, db, original, file, caption if isinstance(caption, str) else None, current_user
+    )
+    return JSONResponse(status_code=status.HTTP_201_CREATED, content=jsonable_encoder(remix))
 
 
 @video_uid_remix_router.get(
     "/{video_uid}/remixes",
-    response_model=schemas.PaginatedReelDetailResponse,
+    summary="Long video: audio remixes. Reel UID: reels remixed from it",
 )
 def get_video_remixes_by_uid(
     video_uid: str,
@@ -1738,9 +1830,21 @@ def get_video_remixes_by_uid(
     db: Session = Depends(get_db),
     current_user: models.User | None = Depends(get_current_user_optional),
 ):
-    """Video alias for listing remixes of the shared video-content row."""
-    original = _get_reel_by_video_uid_or_404(db, video_uid)
+    """**Long video UID**: who used which audio on this video, newest first
+    (`{total, limit, offset, items}`). Only for long videos you can see.
+
+    **Reel UID** (legacy alias of GET /api/reels/uid/{reel_uid}/remixes):
+    the reels remixed from it."""
     viewer_id = current_user.id if current_user else None
+    video = _visible_long_video_by_uid(db, video_uid, viewer_id)
+    if video is not None:
+        q = db.query(models.VideoAudioRemix).filter_by(video_id=video.id)
+        total = q.count()
+        rows = q.order_by(models.VideoAudioRemix.created_at.desc(), models.VideoAudioRemix.id.desc()) \
+            .offset(offset).limit(limit).all()
+        return {"total": total, "limit": limit, "offset": offset,
+                "items": [_long_video_remix_out(r, video) for r in rows]}
+    original = _reel_for_video_uid_path_or_404(db, video_uid)
     return _get_remixes_for_original(db, original, limit, offset, viewer_id)
 
 
