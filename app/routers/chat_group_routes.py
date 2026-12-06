@@ -26,7 +26,7 @@ from sqlalchemy.orm import Session, joinedload
 from app import models, schemas
 from app.auth import get_current_user
 from app.database import get_db
-from app.routers.chat_routes import _get_conversation_or_404, _get_participant_or_403
+from app.routers.chat_routes import _get_conversation_or_404, _get_participant_or_403, request_state
 from app.routers.user_routes import _content_counts
 from app.services import chat_read_service as reads
 from app.services import chat_streak_service as streaks
@@ -103,6 +103,10 @@ def _streak_out(db: Session, conversation_id: int, viewer_id: int) -> schemas.Co
     )
 
 
+def _sv(value):
+    return value.value if hasattr(value, "value") else (str(value) if value is not None else None)
+
+
 def build_conversation_detail(
     db: Session,
     conversation: models.Conversation,
@@ -121,6 +125,9 @@ def build_conversation_detail(
                             detail="You're not a participant in this conversation")
     admin_ids = reads.effective_admin_ids(light) if conversation.is_group else set()
     member_total = len(light)
+    other_row = None if conversation.is_group else next((p for p in light if p.user_id != viewer_id), None)
+    other_row_status = _sv(other_row.status) if other_row is not None else None
+    req = request_state(conversation.is_group, _sv(me.status), other_row_status)
 
     members = None
     if include_members:
@@ -200,7 +207,12 @@ def build_conversation_detail(
         created_by=created_by,
         member_count=member_total,
         my_role=reads.role_of(viewer_id, admin_ids) if conversation.is_group else None,
-        my_status=me.status.value if hasattr(me.status, "value") else str(me.status),
+        my_status=_sv(me.status),
+        request_status=req["status"],
+        request_direction=req["direction"],
+        is_request=req["direction"] == "incoming",
+        awaiting_acceptance=req["direction"] == "outgoing",
+        other_participant_status=other_row_status,
         is_muted=is_conversation_muted(db, viewer_id, conversation.id),
         can_manage=conversation.is_group and viewer_id in admin_ids,
         admin_ids=sorted(admin_ids),

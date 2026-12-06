@@ -201,6 +201,14 @@ def _get_or_create_direct_conversation(
     Same reuse-existing-1:1-thread logic as
     POST /api/chat/conversations.
     """
+    # Use the chat module's finder first: it also reuses chats one person
+    # deleted or that an older delete left with one participant, so a story
+    # reply never starts a duplicate chat.
+    from app.routers.chat_routes import _find_existing_direct_conversation
+
+    existing = _find_existing_direct_conversation(db, user_a_id, user_b_id)
+    if existing is not None:
+        return existing
 
     my_conversation_ids = select(
         models.ConversationParticipant.conversation_id

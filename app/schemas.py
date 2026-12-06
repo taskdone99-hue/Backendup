@@ -2427,10 +2427,16 @@ class ConversationOut(BaseModel):
     participants: list[ChatParticipantOut]
     last_message: MessageOut | None = None
     unread_count: int = 0
-    # This viewer's own participant status — "pending" means the thread is
-    # sitting in their Message Requests until they accept/decline (see
-    # chat_routes.get_message_requests / accept_conversation).
+    # Message-request status of the chat. 1:1: "pending" for BOTH people
+    # until the receiver accepts (use request_direction / is_request to tell
+    # sender from receiver), then "accepted". Groups: always "accepted".
     status: str = "accepted"
+    # The viewer's own participant row status (what `status` used to hold):
+    # "pending" = the chat sits in the viewer's Message Requests.
+    my_participant_status: str = "accepted"
+    # 1:1 pending requests only: "outgoing" (you sent it, waiting for them)
+    # or "incoming" (they sent it, you can accept / decline). null otherwise.
+    request_direction: str | None = None
     is_muted: bool = False
     # Only meaningful from POST /api/chat/conversations: whether this call
     # just created the 1:1 thread (vs. returning an existing one), and — if
@@ -2450,11 +2456,11 @@ class ConversationOut(BaseModel):
     member_count: int = 0
     my_role: str | None = None  # "admin" | "member" in groups, null for 1:1
     other_participant: ChatParticipantOut | None = None  # 1:1 only
-    is_request: bool = False  # same as status == "pending"
+    is_request: bool = False  # incoming request: show Accept / Decline (= request_direction == "incoming")
     last_message_at: datetime | None = None
     streak: "ConversationStreakOut | None" = None  # 1:1 only, null if never started
-    # 1:1 only. `status` above is YOUR status; these describe the other person:
-    # "pending" = they haven't accepted your message request yet.
+    # 1:1 only, the other person's row: "pending" = they haven't accepted
+    # your message request yet (awaiting_acceptance = outgoing request).
     other_participant_status: str | None = None
     awaiting_acceptance: bool = False
     # 1:1 only: the other person left this chat (older "delete chat" behaviour);
@@ -2490,7 +2496,8 @@ class ConversationsResponse(BaseModel):
     limit: int | None = None
     has_more: bool = False
     unread_conversations_count: int | None = None
-    requests_count: int | None = None
+    requests_count: int | None = None  # incoming requests (the Requests badge)
+    outgoing_requests_count: int | None = None  # requests you sent that aren't accepted yet
 
 
 # ---- Group details / management ----
@@ -2521,6 +2528,12 @@ class ConversationDetailOut(BaseModel):
     member_count: int
     my_role: str | None = None
     my_status: str = "accepted"
+    # Same meaning as on ConversationOut (1:1 message requests).
+    request_status: str = "accepted"
+    request_direction: str | None = None
+    is_request: bool = False
+    awaiting_acceptance: bool = False
+    other_participant_status: str | None = None
     is_muted: bool = False
     can_manage: bool = False  # caller may edit info / members / roles
     admin_ids: list[int] = []

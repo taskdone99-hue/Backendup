@@ -535,6 +535,7 @@ def _build_conversation_outs(
                     expires_at=st.expires_at, longest_days=st.longest_days,
                 )
 
+        request = request_state(conversation.is_group, my_status, other_status)
         items.append(schemas.ConversationOut(
             id=conversation.id,
             is_group=conversation.is_group,
@@ -543,7 +544,9 @@ def _build_conversation_outs(
             participants=participants,
             last_message=last_out,
             unread_count=int(unread_counts.get(conversation.id, 0)) if my_participant is not None else 0,
-            status=my_status,
+            status=request["status"],
+            my_participant_status=my_status,
+            request_direction=request["direction"],
             is_muted=conversation.id in muted_ids,
             conversation_type="group" if conversation.is_group else "direct",
             display_name=display_name,
@@ -555,11 +558,11 @@ def _build_conversation_outs(
                 if conversation.is_group and my_participant is not None else None
             ),
             other_participant=other,
-            is_request=my_status == models.ParticipantStatus.pending.value,
+            is_request=request["direction"] == "incoming",
             last_message_at=last_message.created_at if last_message is not None else None,
             streak=streak_out,
             other_participant_status=other_status,
-            awaiting_acceptance=other_status == models.ParticipantStatus.pending.value,
+            awaiting_acceptance=request["direction"] == "outgoing",
             other_participant_left=other_left,
         ))
     return items
@@ -821,6 +824,11 @@ def create_conversation(
 
 
 ConversationFilter = Literal["all", "unread", "requests", "direct", "groups"]
+RequestDirection = Literal["incoming", "outgoing", "all"]
+_DIRECTION_HELP = (
+    "Only with requests: incoming = requests sent to you (default, the Requests tab); "
+    "outgoing = requests you sent that aren't accepted yet; all = both"
+)
 
 
 def _escape_like(text: str) -> str:
@@ -840,6 +848,7 @@ def get_conversations(
         None, max_length=100,
         description="Search group title or other participants' username / full name",
     ),
+    direction: RequestDirection = Query("incoming", description=_DIRECTION_HELP),
     page: int | None = Query(None, ge=1, description="1-based page. Omit page AND limit for the full list."),
     limit: int | None = Query(None, ge=1, le=100, description="Page size (default 20 when page is given)"),
     db: Session = Depends(get_db),
@@ -900,7 +909,8 @@ def get_conversations(
     # was can't show anyone: leave it out (rows are kept).
     base = base.where(not_(chat_read_service.unknown_partner_clause(models.Conversation.id, viewer_id)))
     if filter == "requests":
-        base = base.where(pending)
+        outgoing = _outgoing_request_clause(me)
+        base = base.where({"incoming": pending, "outgoing": outgoing, "all": or_(pending, outgoing)}[direction])
     else:
         base = base.where(accepted)
         if filter == "unread":
@@ -978,23 +988,30 @@ def get_conversations(
         has_more=paginate and page_no * page_size < total,
         unread_conversations_count=unread_total,
         requests_count=requests_total,
+        outgoing_requests_count=_outgoing_requests_count(db, viewer_id),
     )
 
 
 @router.get("/requests", response_model=schemas.ConversationsResponse)
 def get_message_requests(
+    direction: RequestDirection = Query("incoming", description=_DIRECTION_HELP),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """1:1 threads started by someone this user doesn't yet follow —
-    sitting here, unnotified-as-a-normal-DM, until accepted or declined.
+    sitting here, unnotified-as-a-normal-DM, until accepted or declined
+    (direction=incoming, the default). direction=outgoing lists the
+    requests this user sent that the other person hasn't accepted yet.
     (Also available as GET /api/chat/conversations?filter=requests.)"""
+    cp = models.ConversationParticipant
+    incoming = cp.status == models.ParticipantStatus.pending
+    outgoing = _outgoing_request_clause(cp)
     conversations = (
         db.query(models.Conversation)
-        .join(models.ConversationParticipant)
+        .join(cp)
         .filter(
-            models.ConversationParticipant.user_id == current_user.id,
-            models.ConversationParticipant.status == models.ParticipantStatus.pending,
+            cp.user_id == current_user.id,
+            {"incoming": incoming, "outgoing": outgoing, "all": or_(incoming, outgoing)}[direction],
             _not_hidden_for_me_clause(),
         )
         .options(selectinload(models.Conversation.participants).joinedload(
@@ -1008,9 +1025,51 @@ def get_message_requests(
         items=items,
         total=len(items),
         has_more=False,
-        requests_count=len(items),
+        requests_count=_requests_count(db, current_user.id),
+        outgoing_requests_count=_outgoing_requests_count(db, current_user.id),
         unread_conversations_count=_unread_conversations_count(db, current_user.id),
     )
+
+
+def request_state(is_group: bool, my_status: str | None, other_status: str | None) -> dict:
+    """Message-request view of a chat for one viewer.
+
+    1:1 chats: while either person's row is pending the request isn't
+    accepted yet, so status is "pending" for both; direction tells them
+    apart ("incoming" = the viewer's row is pending, they can accept /
+    decline; "outgoing" = the viewer sent it and the other row is pending).
+    Groups have no requests."""
+    pending = models.ParticipantStatus.pending.value
+    if is_group:
+        return {"status": my_status or "accepted", "direction": None}
+    if my_status == pending:
+        return {"status": pending, "direction": "incoming"}
+    if other_status == pending:
+        return {"status": pending, "direction": "outgoing"}
+    return {"status": models.ParticipantStatus.accepted.value, "direction": None}
+
+
+def _outgoing_request_clause(cp):
+    """For a query on the caller's ConversationParticipant row `cp`: 1:1
+    chats the caller sent that the other person hasn't accepted yet."""
+    other = aliased(models.ConversationParticipant)
+    conv = aliased(models.Conversation)
+    return and_(
+        cp.status == models.ParticipantStatus.accepted,
+        select(conv.id).where(conv.id == cp.conversation_id, conv.is_group.is_(False)).exists(),
+        select(other.id).where(
+            other.conversation_id == cp.conversation_id,
+            other.user_id != cp.user_id,
+            other.status == models.ParticipantStatus.pending,
+        ).exists(),
+    )
+
+
+def _outgoing_requests_count(db: Session, viewer_id: int) -> int:
+    cp = models.ConversationParticipant
+    return db.query(func.count(cp.id)).filter(
+        cp.user_id == viewer_id, _outgoing_request_clause(cp), _not_hidden_for_me_clause(),
+    ).scalar()
 
 
 def _not_hidden_for_me_clause():
@@ -1071,7 +1130,18 @@ def accept_conversation(
     current_user: models.User = Depends(get_current_user),
 ):
     participant = _get_participant_or_403(db, conversation_id, current_user.id)
-    participant.status = models.ParticipantStatus.accepted
+    if participant.status != models.ParticipantStatus.pending:
+        other_pending = db.query(models.ConversationParticipant.id).filter(
+            models.ConversationParticipant.conversation_id == conversation_id,
+            models.ConversationParticipant.user_id != current_user.id,
+            models.ConversationParticipant.status == models.ParticipantStatus.pending,
+        ).first() is not None
+        if other_pending:  # the sender can't accept their own request for the other person
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="You sent this request; only the other person can accept it",
+            )
+    participant.status = models.ParticipantStatus.accepted  # already accepted: no-op (idempotent)
     db.commit()
     return schemas.ConversationRequestActionResponse(
         message="Message request accepted", conversation_id=conversation_id
@@ -1220,6 +1290,7 @@ def unmute_conversation(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    _get_participant_or_403(db, conversation_id, current_user.id)  # same check as mute
     row = (
         db.query(models.ConversationMute)
         .filter(

@@ -37,7 +37,8 @@ def test_sender_sees_awaiting_acceptance_for_private_recipient(client, make_user
     _send(client, a, cid, "hi")
 
     mine, _ = _item(client, a, cid)
-    assert mine["status"] == "accepted"            # the sender's own row (unchanged)
+    assert mine["status"] == "pending"             # request not accepted yet (both sides)
+    assert mine["my_participant_status"] == "accepted" and mine["request_direction"] == "outgoing"
     assert mine["other_participant_status"] == "pending"
     assert mine["awaiting_acceptance"] is True
     assert mine["is_request"] is False
