@@ -9,8 +9,8 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from typing import Iterable
 
-from sqlalchemy import and_, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, func, not_, or_, select
+from sqlalchemy.orm import Session, aliased
 
 from app import models
 from app.ws_manager import manager
@@ -190,17 +190,82 @@ def hidden_before(participant) -> int:
     return int(getattr(participant, "cleared_before_message_id", None) or 0)
 
 
-def missing_direct_partner_ids(db: Session, conversations, viewer_id: int) -> dict[int, int]:
-    """conversation_id -> the other person's user id, for 1:1 chats where
-    the viewer is the only participant left (the other person removed their
-    row with the old "delete chat"). Worked out from message senders — every
-    1:1 starts with the other person's auto-intro message — in one query."""
+def missing_direct_partner_ids(db, conversations, viewer_id) -> dict[int, int]:
+    """1:1 chats where only the viewer is left (an older "delete chat"
+    removed the other person's row): work out who the other person was.
+
+    Messages may be gone too (disappearing chats delete them when the chat
+    screen closes), so several records are checked, in this order:
+    messages they sent, message notifications between the two, the streak
+    row, and their own mute / theme settings for the chat. At most five small
+    queries, and only when such chats exist."""
     ids = [c.id for c in conversations if not c.is_group and len(c.participants) < 2]
     if not ids:
         return {}
-    rows = db.execute(
+    found: dict[int, int] = {}
+
+    def _take(rows):
+        for cid, uid in rows:
+            if cid not in found and uid is not None and uid != viewer_id:
+                found[cid] = uid
+
+    def _left():
+        return [i for i in ids if i not in found]
+
+    _take(db.execute(
         select(models.Message.conversation_id, func.min(models.Message.sender_id))
         .where(models.Message.conversation_id.in_(ids), models.Message.sender_id != viewer_id)
         .group_by(models.Message.conversation_id)
-    ).all()
-    return {cid: uid for cid, uid in rows if uid is not None}
+    ).all())
+    if _left():
+        N = models.Notification
+        for target_id, user_id, actor_id in db.execute(
+            select(N.target_id, N.user_id, N.actor_id).where(
+                N.target_type == "conversation", N.target_id.in_(_left()),
+                or_(N.user_id == viewer_id, N.actor_id == viewer_id),
+            ).order_by(N.id)
+        ).all():
+            _take([(target_id, actor_id if user_id == viewer_id else user_id)])
+    if _left():
+        S = models.ChatStreak
+        for cid, low, high in db.execute(
+            select(S.conversation_id, S.user_low_id, S.user_high_id).where(S.conversation_id.in_(_left()))
+        ).all():
+            _take([(cid, high if low == viewer_id else low)])
+    for M in (models.ConversationMute, models.ConversationThemePreference):
+        if not _left():
+            break
+        _take(db.execute(
+            select(M.conversation_id, func.min(M.user_id))
+            .where(M.conversation_id.in_(_left()), M.user_id != viewer_id)
+            .group_by(M.conversation_id)
+        ).all())
+    return found
+
+
+def unknown_partner_clause(conversation_id_col, viewer_id):
+    """True for a 1:1 chat that has only one participant AND no record of
+    who the other person was. Such a chat can't show anyone, so lists and
+    counts leave it out (the rows themselves are kept)."""
+    CP, Msg, N, S = models.ConversationParticipant, models.Message, models.Notification, models.ChatStreak
+    alone = (
+        select(func.count(CP.id)).where(CP.conversation_id == conversation_id_col).scalar_subquery() < 2
+    )
+    evidence = or_(
+        select(Msg.id).where(Msg.conversation_id == conversation_id_col, Msg.sender_id != viewer_id).exists(),
+        select(N.id).where(
+            N.target_type == "conversation", N.target_id == conversation_id_col,
+            or_(and_(N.user_id == viewer_id, N.actor_id.isnot(None), N.actor_id != viewer_id),
+                and_(N.actor_id == viewer_id, N.user_id != viewer_id)),
+        ).exists(),
+        select(S.id).where(S.conversation_id == conversation_id_col).exists(),
+        select(models.ConversationMute.id).where(
+            models.ConversationMute.conversation_id == conversation_id_col,
+            models.ConversationMute.user_id != viewer_id).exists(),
+        select(models.ConversationThemePreference.conversation_id).where(
+            models.ConversationThemePreference.conversation_id == conversation_id_col,
+            models.ConversationThemePreference.user_id != viewer_id).exists(),
+    )
+    conv = aliased(models.Conversation)  # own alias: works whether or not the outer query has Conversation
+    is_direct = select(conv.id).where(conv.id == conversation_id_col, conv.is_group.is_(False)).exists()
+    return and_(is_direct, alone, not_(evidence))

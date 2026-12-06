@@ -7,7 +7,7 @@ from fastapi import (
 )
 from typing import Literal
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, exists, func, not_, or_, select
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from pydantic import BaseModel, Field
 
@@ -896,6 +896,9 @@ def get_conversations(
         me.deleted_at.is_(None),
         func.coalesce(last_sq.c.last_id, 0) > func.coalesce(me.cleared_before_message_id, 0),
     ))
+    # A 1:1 chat with only me in it and no record of who the other person
+    # was can't show anyone: leave it out (rows are kept).
+    base = base.where(not_(chat_read_service.unknown_partner_clause(models.Conversation.id, viewer_id)))
     if filter == "requests":
         base = base.where(pending)
     else:
@@ -964,16 +967,7 @@ def get_conversations(
     )
 
     # Tab badges: two aggregate queries, no rows loaded.
-    unread_total = db.execute(
-        select(func.count())
-        .select_from(models.ConversationParticipant)
-        .join(unread_sq, unread_sq.c.cid == models.ConversationParticipant.conversation_id)
-        .where(
-            models.ConversationParticipant.user_id == viewer_id,
-            models.ConversationParticipant.status == models.ParticipantStatus.accepted,
-            unread_sq.c.n > 0,
-        )
-    ).scalar_one()
+    unread_total = _unread_conversations_count(db, viewer_id)
     requests_total = _requests_count(db, viewer_id)
 
     return schemas.ConversationsResponse(
@@ -1031,7 +1025,10 @@ def _not_hidden_for_me_clause():
         )
         .exists()
     )
-    return or_(cp.deleted_at.is_(None), newer)
+    return and_(
+        or_(cp.deleted_at.is_(None), newer),
+        not_(chat_read_service.unknown_partner_clause(cp.conversation_id, cp.user_id)),
+    )
 
 
 def _requests_count(db: Session, viewer_id: int) -> int:
@@ -1060,6 +1057,7 @@ def _unread_conversations_count(db: Session, viewer_id: int) -> int:
         cp.user_id == viewer_id,
         cp.status == models.ParticipantStatus.accepted,
         unread,
+        not_(chat_read_service.unknown_partner_clause(cp.conversation_id, viewer_id)),
     ).scalar()
 
 
