@@ -551,11 +551,16 @@ def get_streak_dashboard(
     my_following = {
         r[0] for r in db.query(models.Follow.following_id).filter(models.Follow.follower_id == me).all()
     }
+    # people who follow me (was never filled, so is_followed_by was always false)
+    my_followers = {
+        r[0] for r in db.query(models.Follow.follower_id).filter(models.Follow.following_id == me).all()
+    }
     my_streaks = []
     for row, partner in mine_rows:
         st = streaks.state_for(row, me, today)
         summary = schemas.UserSummaryOut.model_validate(partner)
         summary.is_following = partner.id in my_following
+        summary.is_followed_by = partner.id in my_followers
         my_streaks.append(schemas.StreakPartnerOut(
             conversation_id=row.conversation_id, user=summary, days=st.days,
             longest_days=st.longest_days, is_active=st.is_active,
@@ -591,6 +596,7 @@ def get_streak_dashboard(
     for i, (uid, best, n_active, user) in enumerate(board_rows):
         summary = schemas.UserSummaryOut.model_validate(user)
         summary.is_following = uid in my_following
+        summary.is_followed_by = uid in my_followers
         leaderboard.append(schemas.StreakLeaderboardEntryOut(
             rank=(page - 1) * limit + i + 1, user=summary,
             best_streak_days=int(best), active_streaks=int(n_active), is_me=uid == me,
