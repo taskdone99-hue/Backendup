@@ -269,3 +269,38 @@ def unknown_partner_clause(conversation_id_col, viewer_id):
     conv = aliased(models.Conversation)  # own alias: works whether or not the outer query has Conversation
     is_direct = select(conv.id).where(conv.id == conversation_id_col, conv.is_group.is_(False)).exists()
     return and_(is_direct, alone, not_(evidence))
+
+
+def superseded_lonely_clause(conversation_id_col, viewer_id):
+    """True for an old broken 1:1 chat (only the viewer left in it) when the
+    viewer already has a working 1:1 chat with the person it belonged to -
+    e.g. conversation 12 (only User A left) next to conversation 13 (A and B).
+    Such a chat is invalid: lists and counts leave it out (rows are kept)."""
+    CP, Msg, N, S = models.ConversationParticipant, models.Message, models.Notification, models.ChatStreak
+    conv = aliased(models.Conversation)
+    alone = select(func.count(CP.id)).where(CP.conversation_id == conversation_id_col).scalar_subquery() < 2
+    is_direct = select(conv.id).where(conv.id == conversation_id_col, conv.is_group.is_(False)).exists()
+    # who the broken chat was with (same records missing_direct_partner_ids reads)
+    partner_ids = [
+        select(Msg.sender_id).where(Msg.conversation_id == conversation_id_col, Msg.sender_id != viewer_id),
+        select(N.user_id).where(N.target_type == "conversation", N.target_id == conversation_id_col,
+                                N.actor_id == viewer_id, N.user_id != viewer_id),
+        select(N.actor_id).where(N.target_type == "conversation", N.target_id == conversation_id_col,
+                                 N.user_id == viewer_id, N.actor_id.isnot(None), N.actor_id != viewer_id),
+        select(S.user_low_id).where(S.conversation_id == conversation_id_col, S.user_low_id != viewer_id),
+        select(S.user_high_id).where(S.conversation_id == conversation_id_col, S.user_high_id != viewer_id),
+    ]
+    me2, other2 = aliased(CP), aliased(CP)
+    conv2 = aliased(models.Conversation)
+    working_chat_with_partner = (
+        select(other2.id)
+        .join(me2, and_(me2.conversation_id == other2.conversation_id, me2.user_id == viewer_id))
+        .join(conv2, and_(conv2.id == other2.conversation_id, conv2.is_group.is_(False)))
+        .where(
+            other2.conversation_id != conversation_id_col,
+            other2.user_id != viewer_id,
+            or_(*[other2.user_id.in_(q) for q in partner_ids]),
+        )
+        .exists()
+    )
+    return and_(is_direct, alone, working_chat_with_partner)

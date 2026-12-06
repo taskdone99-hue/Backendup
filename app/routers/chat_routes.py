@@ -645,28 +645,46 @@ def _find_existing_direct_conversation(
         found = chat_read_service.missing_direct_partner_ids(db, lonely, viewer)
         for conv in lonely:
             if found.get(conv.id) == partner:
-                _restore_direct_partner(db, conv, partner)
+                _restore_direct_partner(db, conv, partner, initiator_id=user_id)
                 return conv
     return None
 
 
-def _restore_direct_partner(db: Session, conversation: models.Conversation, user_id: int) -> None:
-    """Put back the participant row an older "delete chat" removed. They had
-    deleted the chat, so the old history stays hidden from them; status is
-    accepted if they follow the remaining person, otherwise it's a request."""
-    remaining = conversation.participants[0].user_id if conversation.participants else None
-    follows = remaining is not None and db.query(models.Follow.id).filter(
-        models.Follow.follower_id == user_id, models.Follow.following_id == remaining
-    ).first() is not None
+def _restore_direct_partner(
+    db: Session, conversation: models.Conversation, user_id: int, *, initiator_id: int
+) -> None:
+    """Put back the participant row an older "delete chat" removed, for a
+    chat that `initiator_id` is starting / writing in right now.
+
+    The request is worked out fresh from the initiator's point of view (the
+    old statuses belong to an earlier, abandoned request):
+      * initiator: accepted (they are the one reaching out);
+      * the other person: accepted if they follow the initiator, otherwise
+        pending (an incoming request) - and visible, so they see it.
+    Whoever was re-added had deleted the chat, so the old history stays
+    hidden from them (cleared_before_message_id)."""
     last_id = db.query(func.max(models.Message.id)).filter(
         models.Message.conversation_id == conversation.id
     ).scalar() or 0
+    other_id = user_id if user_id != initiator_id else next(
+        (p.user_id for p in conversation.participants if p.user_id != initiator_id), None
+    )
+    other_follows = other_id is not None and db.query(models.Follow.id).filter(
+        models.Follow.follower_id == other_id, models.Follow.following_id == initiator_id
+    ).first() is not None
+    if user_id == initiator_id:
+        status_value = models.ParticipantStatus.accepted
+    else:
+        status_value = models.ParticipantStatus.accepted if other_follows else models.ParticipantStatus.pending
     db.add(models.ConversationParticipant(
-        conversation_id=conversation.id, user_id=user_id,
-        status=models.ParticipantStatus.accepted if follows else models.ParticipantStatus.pending,
-        deleted_at=datetime.now(timezone.utc), cleared_before_message_id=last_id,
-        last_read_message_id=last_id,
+        conversation_id=conversation.id, user_id=user_id, status=status_value,
+        deleted_at=None, cleared_before_message_id=last_id, last_read_message_id=last_id,
     ))
+    for p in conversation.participants:  # the person who stayed in the chat
+        if p.user_id == initiator_id and p.status == models.ParticipantStatus.pending:
+            p.status = models.ParticipantStatus.accepted  # stale incoming state from the old request
+        elif p.user_id != initiator_id and p.status == models.ParticipantStatus.pending and other_follows:
+            p.status = models.ParticipantStatus.accepted
     db.commit()
     db.refresh(conversation)
 
@@ -835,33 +853,11 @@ def _escape_like(text: str) -> str:
     return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
-@router.get("/conversations", response_model=schemas.ConversationsResponse)
-def get_conversations(
-    filter: ConversationFilter = Query(
-        "all",
-        description=(
-            "all = inbox (accepted direct + group chats); unread = inbox chats with unread "
-            "messages; requests = pending message requests; direct = 1:1 only; groups = groups only"
-        ),
-    ),
-    q: str | None = Query(
-        None, max_length=100,
-        description="Search group title or other participants' username / full name",
-    ),
-    direction: RequestDirection = Query("incoming", description=_DIRECTION_HELP),
-    page: int | None = Query(None, ge=1, description="1-based page. Omit page AND limit for the full list."),
-    limit: int | None = Query(None, ge=1, le=100, description="Page size (default 20 when page is given)"),
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    """Unified Chats / Groups screen list, most recently active first.
-
-    Filtering, search, ordering, unread counts and pagination all run in
-    SQL; rows for the page are then built in a fixed number of batched
-    queries (see _build_conversation_outs). Called with no query
-    parameters it behaves exactly as before: every accepted conversation,
-    no pagination."""
-    viewer_id = current_user.id
+def _chat_list_query(viewer_id: int, filter: str = "all", direction: str = "incoming", q: str | None = None):
+    """The ONE query behind every chat list and badge: GET /conversations
+    (all filters), GET /requests, requests_count, outgoing_requests_count and
+    unread_conversations_count. Returns (select of cid/unread/last_id/
+    activity_at, activity_at column)."""
     Msg = models.Message
     me = aliased(models.ConversationParticipant)
 
@@ -908,6 +904,9 @@ def get_conversations(
     # A 1:1 chat with only me in it and no record of who the other person
     # was can't show anyone: leave it out (rows are kept).
     base = base.where(not_(chat_read_service.unknown_partner_clause(models.Conversation.id, viewer_id)))
+    # ...and an old broken chat whose person you already have a working chat
+    # with (conversation 12 next to 13) is a stale duplicate: leave it out.
+    base = base.where(not_(chat_read_service.superseded_lonely_clause(models.Conversation.id, viewer_id)))
     if filter == "requests":
         outgoing = _outgoing_request_clause(me)
         base = base.where({"incoming": pending, "outgoing": outgoing, "all": or_(pending, outgoing)}[direction])
@@ -942,11 +941,55 @@ def get_conversations(
             participant_match,
         ))
 
+    return base, activity_at
+
+
+def _chat_list_count(db: Session, viewer_id: int, filter: str, direction: str = "incoming") -> int:
+    base, _ = _chat_list_query(viewer_id, filter, direction)
+    return db.execute(select(func.count()).select_from(base.subquery())).scalar_one()
+
+
+def _badge_counts(db: Session, viewer_id: int) -> dict:
+    return {
+        "unread_conversations_count": _chat_list_count(db, viewer_id, "unread"),
+        "requests_count": _chat_list_count(db, viewer_id, "requests", "incoming"),
+        "outgoing_requests_count": _chat_list_count(db, viewer_id, "requests", "outgoing"),
+    }
+
+
+@router.get("/conversations", response_model=schemas.ConversationsResponse)
+def get_conversations(
+    filter: ConversationFilter = Query(
+        "all",
+        description=(
+            "all = inbox (accepted direct + group chats); unread = inbox chats with unread "
+            "messages; requests = pending message requests; direct = 1:1 only; groups = groups only"
+        ),
+    ),
+    q: str | None = Query(
+        None, max_length=100,
+        description="Search group title or other participants' username / full name",
+    ),
+    direction: RequestDirection = Query("incoming", description=_DIRECTION_HELP),
+    page: int | None = Query(None, ge=1, description="1-based page. Omit page AND limit for the full list."),
+    limit: int | None = Query(None, ge=1, le=100, description="Page size (default 20 when page is given)"),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Unified Chats / Groups screen list, most recently active first.
+
+    Filtering, search, ordering, unread counts and pagination all run in
+    SQL; rows for the page are then built in a fixed number of batched
+    queries (see _build_conversation_outs). Called with no query
+    parameters it behaves exactly as before: every accepted conversation,
+    no pagination."""
+    viewer_id = current_user.id
+    base, activity_at = _chat_list_query(viewer_id, filter, direction, q)
     paginate = page is not None or limit is not None
     page_no = page or 1
     page_size = limit or 20
     ordered = base.order_by(
-        activity_at.desc(), func.coalesce(last_sq.c.last_id, 0).desc(), models.Conversation.id.desc()
+        activity_at.desc(), func.coalesce(base.selected_columns.last_id, 0).desc(), models.Conversation.id.desc()
     )
     total = None
     if paginate:
@@ -976,19 +1019,14 @@ def get_conversations(
         unread_counts={r.cid: r.unread for r in rows},
     )
 
-    # Tab badges: two aggregate queries, no rows loaded.
-    unread_total = _unread_conversations_count(db, viewer_id)
-    requests_total = _requests_count(db, viewer_id)
-
+    # Tab badges: counted with the same query as the lists themselves.
     return schemas.ConversationsResponse(
         items=items,
         total=total,
         page=page_no if paginate else None,
         limit=page_size if paginate else None,
         has_more=paginate and page_no * page_size < total,
-        unread_conversations_count=unread_total,
-        requests_count=requests_total,
-        outgoing_requests_count=_outgoing_requests_count(db, viewer_id),
+        **_badge_counts(db, viewer_id),
     )
 
 
@@ -1003,32 +1041,8 @@ def get_message_requests(
     (direction=incoming, the default). direction=outgoing lists the
     requests this user sent that the other person hasn't accepted yet.
     (Also available as GET /api/chat/conversations?filter=requests.)"""
-    cp = models.ConversationParticipant
-    incoming = cp.status == models.ParticipantStatus.pending
-    outgoing = _outgoing_request_clause(cp)
-    conversations = (
-        db.query(models.Conversation)
-        .join(cp)
-        .filter(
-            cp.user_id == current_user.id,
-            {"incoming": incoming, "outgoing": outgoing, "all": or_(incoming, outgoing)}[direction],
-            _not_hidden_for_me_clause(),
-        )
-        .options(selectinload(models.Conversation.participants).joinedload(
-            models.ConversationParticipant.user
-        ))
-        .order_by(models.Conversation.created_at.desc())
-        .all()
-    )
-    items = _build_conversation_outs(db, conversations, current_user.id)
-    return schemas.ConversationsResponse(
-        items=items,
-        total=len(items),
-        has_more=False,
-        requests_count=_requests_count(db, current_user.id),
-        outgoing_requests_count=_outgoing_requests_count(db, current_user.id),
-        unread_conversations_count=_unread_conversations_count(db, current_user.id),
-    )
+    return get_conversations(filter="requests", q=None, direction=direction, page=None, limit=None,
+                             db=db, current_user=current_user)
 
 
 def request_state(is_group: bool, my_status: str | None, other_status: str | None) -> dict:
@@ -1612,7 +1626,7 @@ async def _create_and_dispatch_message(
     if conversation is not None and not conversation.is_group and len(conversation.participants) == 1:
         partner = chat_read_service.missing_direct_partner_ids(db, [conversation], current_user.id).get(conversation_id)
         if partner is not None:
-            _restore_direct_partner(db, conversation, partner)  # so the message reaches them
+            _restore_direct_partner(db, conversation, partner, initiator_id=current_user.id)  # so the message reaches them
     db.add(message)
     if message.message_type == "sticker" and message.sticker_id is not None:
         db.add(models.StickerUsage(user_id=current_user.id, sticker_id=message.sticker_id))
