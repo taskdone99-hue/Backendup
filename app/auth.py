@@ -29,7 +29,9 @@ OTP_RESEND_COOLDOWN_SECONDS = int(os.getenv("OTP_RESEND_COOLDOWN_SECONDS", "30")
 OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "5"))
 
 # tokenUrl points at login since that's the primary way a client gets a token now
-bearer_scheme = HTTPBearer()
+# auto_error=False: a missing Authorization header reaches get_current_user,
+# which answers 401 (HTTPBearer's own default for that case is 403).
+bearer_scheme = HTTPBearer(auto_error=False)
 
 bearer_scheme_optional = HTTPBearer(auto_error=False)
 
@@ -85,10 +87,18 @@ def create_access_token(data: dict) -> str:
 
 
 def get_current_user(
-    credentials: HTTPAuthorizationCredentials = Depends(bearer_scheme),
+    credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
     db: Session = Depends(get_db)
 ) -> models.User:
 
+    if credentials is None or not credentials.credentials:
+        # No (or empty) bearer token: 401, like an invalid token, so clients
+        # can treat both as "log in again".
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Not authenticated",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
     token = credentials.credentials
 
     credentials_exception = HTTPException(

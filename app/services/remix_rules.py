@@ -11,6 +11,25 @@ from app import models
 
 REEL_REMIX_DISABLED = "Remixing is disabled for this reel"
 AUDIO_REMIX_DISABLED = "Remixing is disabled for this audio"
+PRIVATE_ACCOUNT = "This account is private"
+
+
+def require_author_visible(db: Session, author: models.User | None, viewer_id: int) -> None:
+    """You can only remix / reuse the sound of content you're allowed to see:
+    blocked either way -> 404; private account you don't follow -> 403.
+    Same rule (and messages) as opening a private account's reel."""
+    if author is None or author.id == viewer_id:
+        return
+    from app.services.privacy_service import is_blocked
+
+    if is_blocked(db, viewer_id, author.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if author.is_private:
+        follows = db.query(models.Follow.id).filter(
+            models.Follow.follower_id == viewer_id, models.Follow.following_id == author.id
+        ).first() is not None
+        if not follows:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=PRIVATE_ACCOUNT)
 
 
 def require_reel_remixable(original: models.Reel, user_id: int) -> None:
@@ -22,5 +41,7 @@ def require_audio_reusable(db: Session, audio: models.Audio | None, user_id: int
     if audio is None or not audio.source_reel_id:
         return  # library / uploaded sounds aren't tied to a reel's setting
     source = db.get(models.Reel, audio.source_reel_id)
+    if source is not None:
+        require_author_visible(db, source.user, user_id)  # sound of a reel you can't see
     if source is not None and source.user_id != user_id and not source.remixing_enabled:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=AUDIO_REMIX_DISABLED)

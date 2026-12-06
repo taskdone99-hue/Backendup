@@ -1668,6 +1668,9 @@ def _create_audio_remix(
     `thumbnail` image if sent, else a frame grabbed by FFmpeg, else the
     original reel's thumbnail (so the card is never blank). The owner can
     replace it later with POST /api/reels/uid/{video_uid}/thumbnail."""
+    # Private account you don't follow -> 403, blocked -> 404 (checked
+    # before anything else, so nothing is created or uploaded).
+    remix_rules.require_author_visible(db, original.user, current_user.id)
     require_reel_viewable(db, original, current_user.id)
     remix_rules.require_reel_remixable(original, current_user.id)
     if original.audio_id is not None:
@@ -1745,8 +1748,10 @@ def _get_remixes_for_original(
     offset: int,
     viewer_id: int | None,
 ) -> schemas.PaginatedReelDetailResponse:
+    _require_author_visible(db, original.user, viewer_id)  # private / blocked original
     require_reel_viewable(db, original, viewer_id)
-    query = db.query(models.Reel).filter(
+    query = db.query(models.Reel).join(models.User, models.Reel.user_id == models.User.id).filter(
+        _visible_authors_clause(db, viewer_id),
         models.Reel.remixed_from_id == original.id,
         visible_reels_clause(db, viewer_id),
     )
