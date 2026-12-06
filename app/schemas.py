@@ -1182,8 +1182,63 @@ class AudioOut(BaseModel):
         from_attributes = True
 
 
+class AudioOwnerOut(UserSummaryOut):
+    is_verified: bool = False  # approved KPP (creator partner) application
+
+
+class AudioOriginalReelOut(BaseModel):
+    """The reel an original audio came from (the ORIGINAL tile)."""
+    id: int
+    video_uid: str | None = None
+    thumbnail_url: str | None = None
+    user_id: int
+    remixing_enabled: bool = True
+
+    class Config:
+        from_attributes = True
+
+
+class RemixOptionsOut(BaseModel):
+    """What the Remix Camera offers for this audio (validated on publish)."""
+    max_duration_seconds: int
+    track_duration_seconds: int | None = None
+    layouts: list[str]
+    speeds: list[float]
+    filters: list[str]
+    default_layout: str
+    default_speed: float
+    default_filter: str
+
+
+class RemixTargetOut(BaseModel):
+    """Where the Remix button publishes to: `reel` = remix the original reel
+    (POST /api/reels/uid/{reel_uid}/audio-remix); `audio` = the sound has no
+    original reel, create a reel with it (POST /api/reels with audio_id)."""
+    kind: str
+    method: str = "POST"
+    endpoint: str
+    reel_uid: str | None = None
+    audio_id: int
+
+
 class AudioDetailOut(AudioOut):
     reels_count: int = 0
+    # ---- Audio & Remixes hub (all optional: older list responses unchanged)
+    duration_seconds: int | None = None
+    is_original: bool = False            # came from a user's reel / post ("ORIGINAL AUDIO")
+    label: str | None = None             # "Original Audio" for original sounds
+    cover_url: str | None = None
+    owner: AudioOwnerOut | None = None
+    remixes_count: int = 0
+    plays_count: int = 0
+    is_saved: bool = False
+    waveform: list[float] | None = None  # peaks 0..1 for the player
+    original_reel: AudioOriginalReelOut | None = None
+    can_remix: bool = False
+    remix_disabled_reason: str | None = None  # login_required | remixing_disabled | not_available
+    remix_target: RemixTargetOut | None = None
+    remix_options: RemixOptionsOut | None = None
+    share_url: str | None = None
 
 
 class PaginatedAudioResponse(BaseModel):
@@ -1246,6 +1301,14 @@ class ReelDetailOut(ReelOut):
     audience: ReelAudience = ReelAudience.everyone
     age_restriction: ReelAgeRestriction | None = None
     remixing_enabled: bool = True
+    # Remix camera metadata (null on reels that aren't remixes)
+    remix_layout: str | None = None
+    remix_speed: float | None = None
+    remix_filter: str | None = None
+    audio_start_seconds: float | None = None
+    # Filled by GET /api/audio/{id}/reels (null elsewhere)
+    plays_count: int | None = None
+    is_original_audio: bool = False  # the reel the sound came from (ORIGINAL tile)
     downloads_enabled: bool = True
     visibility: ReelVisibility = ReelVisibility.public
     schedule_enabled: bool = False

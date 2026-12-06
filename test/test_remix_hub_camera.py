@@ -1,0 +1,264 @@
+"""Audio & Remixes hub + Remix Camera & Share (UI screens 1 and 2).
+
+Screen 1 (hub): GET /api/audio/{id} header (cover, ORIGINAL AUDIO label,
+owner with verified badge + Follow, remixes, plays, duration, waveform,
+save, share) and GET /api/audio/{id}/reels?sort=popular&include_original=true
+(ORIGINAL tile first, then remixes by plays with layout labels).
+Screen 2 (camera): the same audio details carry remix_options (max length =
+track length, layouts, speeds 0.5/1/2, filters) and remix_target; Share
+publishes with POST /api/reels/uid/{uid}/audio-remix + layout / speed /
+filter / audio_start_seconds.
+
+Real media files are used so FFmpeg duration / waveform / thumbnail run.
+"""
+import shutil
+import sys
+import uuid
+from pathlib import Path
+
+import pytest
+
+from app import models
+
+MEDIA = Path(__file__).parent / "sweep_media"
+
+
+@pytest.fixture()
+def static_dir(monkeypatch, tmp_path):
+    for name, module in list(sys.modules.items()):
+        if name.startswith("app") and hasattr(module, "STATIC_ROOT"):
+            monkeypatch.setattr(module, "STATIC_ROOT", tmp_path)
+    (tmp_path / "reels").mkdir()
+    return tmp_path
+
+
+@pytest.fixture()
+def original(static_dir, make_user, make_reel):
+    """priya.ux's reel with a real 1.5s video (its sound becomes the original audio)."""
+    owner = make_user("priya_ux")
+    name = f"{uuid.uuid4().hex}.mp4"
+    shutil.copy(MEDIA / "clip.mp4", static_dir / "reels" / name)
+    reel = make_reel(owner, video_url=f"/static/reels/{name}", video_uid=str(uuid.uuid4()),
+                     caption="120Hz OLED Pulse", thumbnail_url="/static/thumbnails/pulse.jpg",
+                     duration_seconds=1.5)
+    return reel
+
+
+def _clip():
+    return {"file": ("remix.mp4", (MEDIA / "clip.mp4").read_bytes(), "video/mp4")}
+
+
+def _remix(client, reel, **form):
+    return client.post(f"/api/reels/uid/{reel.video_uid}/audio-remix", files=_clip(),
+                       data={k: str(v) for k, v in form.items()})
+
+
+def _view(db, reel, viewer, n=1):
+    for i in range(n):
+        db.add(models.ReelInsightEvent(reel_id=reel.id, viewer_id=viewer.id, event_type="view",
+                                       audience_type="follower", client_event_id=uuid.uuid4().hex))
+    db.commit()
+
+
+# ------------------------------------------------------------------ publish (screen 2 Share)
+
+def test_publish_remix_with_camera_settings(client, make_user, original, db):
+    fan = make_user("arjun_tech")
+    client.login(fan)
+    r = _remix(client, original, layout="pip", speed="0.5", filter="neon", audio_start_seconds="0.2",
+               caption="my take")
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == \
+        ("pip", 0.5, "neon", 0.2)
+    assert body["remixed_from_id"] == original.id and body["video_uid"] and body["thumbnail_url"]
+    assert body["audio"]["id"] == db.get(models.Reel, original.id).audio_id
+
+
+def test_publish_defaults(client, make_user, original):
+    client.login(make_user("dev_karan"))
+    body = _remix(client, original).json()
+    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == \
+        ("side_by_side", 1.0, "natural", 0.0)
+
+
+@pytest.mark.parametrize("form,msg", [
+    ({"layout": "grid"}, "layout must be one of"),
+    ({"speed": "3"}, "speed must be one of"),
+    ({"filter": "sepia"}, "filter must be one of"),
+    ({"audio_start_seconds": "-1"}, "can't be negative"),
+    ({"audio_start_seconds": "5"}, "less than the track length"),
+])
+def test_publish_rejects_bad_camera_settings(client, make_user, original, db, form, msg):
+    client.login(make_user("bad_input"))
+    before = db.query(models.Reel).count()
+    r = _remix(client, original, **form)
+    assert r.status_code == 400 and msg in r.json()["message"]
+    assert db.query(models.Reel).count() == before   # nothing published
+
+
+def test_clip_longer_than_the_rest_of_the_track_is_rejected(client, make_user, original, db, static_dir):
+    client.login(make_user("too_long"))
+    _remix(client, original)                               # creates the audio (1.5s track -> 2s rounded)
+    audio = db.get(models.Audio, db.get(models.Reel, original.id).audio_id)
+    audio.duration_seconds = 1
+    db.commit()
+    files_before = len(list((static_dir / "reels").iterdir()))
+    r = _remix(client, original, audio_start_seconds="0.6")  # 0.4s left (+1s tolerance) < 1.5s clip
+    assert r.status_code == 400 and "track allows at most" in r.json()["message"]
+    assert len(list((static_dir / "reels").iterdir())) == files_before  # uploaded file removed
+
+
+def test_video_uid_alias_accepts_camera_settings(client, make_user, original):
+    client.login(make_user("alias_user"))
+    r = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(),
+                    data={"layout": "top_bottom", "speed": "2", "filter": "warm"})
+    assert r.status_code == 201, r.text
+    assert (r.json()["remix_layout"], r.json()["remix_speed"], r.json()["remix_filter"]) == ("top_bottom", 2.0, "warm")
+    bad = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(), data={"speed": "fast"})
+    assert bad.status_code == 400 and "speed must be a number" in bad.json()["message"]
+
+
+def test_remixing_disabled_still_blocks_publish(client, make_user, original, db):
+    db.get(models.Reel, original.id).remixing_enabled = False
+    db.commit()
+    client.login(make_user("blocked_fan"))
+    assert _remix(client, original, layout="pip").status_code == 403
+
+
+# ------------------------------------------------------------------ hub header (screen 1)
+
+def test_audio_details_for_the_hub_header(client, make_user, original, db, follow):
+    owner = original.user
+    db.add(models.KPPApplication(user_id=owner.id, status="approved", eligibility_snapshot={}))
+    db.commit()
+    fans = [make_user(f"fan{i}") for i in range(3)]
+    for f in fans:
+        client.login(f)
+        _view(db, _remix_reel(client, original, db), f, 2)
+    _view(db, original, fans[0], 5)
+    viewer = make_user("viewer")
+    follow(viewer, owner)
+    audio_id = db.get(models.Reel, original.id).audio_id
+    client.login(viewer)
+    assert client.post(f"/api/audio/{audio_id}/save").status_code == 200
+
+    d = client.get(f"/api/audio/{audio_id}").json()
+    assert d["is_original"] is True and d["label"] == "Original Audio" and d["title"] == "120Hz OLED Pulse"
+    assert d["owner"]["username"] == "priya_ux" and d["owner"]["is_verified"] is True
+    assert d["owner"]["is_following"] is True and d["owner"]["is_followed_by"] is False
+    assert d["remixes_count"] == 3 and d["reels_count"] == 4
+    assert d["plays_count"] == 3 * 2 + 5                       # views of remixes + original
+    assert d["duration_seconds"] == 2                          # 1.5s video, whole seconds
+    assert isinstance(d["waveform"], list) and len(d["waveform"]) == 48 and max(d["waveform"]) == 1.0
+    assert d["is_saved"] is True
+    assert d["cover_url"] == "/static/thumbnails/pulse.jpg"
+    assert d["original_reel"]["video_uid"] == original.video_uid
+    assert d["can_remix"] is True and d["remix_disabled_reason"] is None
+    assert d["remix_target"] == {"kind": "reel", "method": "POST", "reel_uid": original.video_uid,
+                                 "endpoint": f"/api/reels/uid/{original.video_uid}/audio-remix", "audio_id": audio_id}
+    opts = d["remix_options"]
+    assert opts["max_duration_seconds"] == 2 and opts["speeds"] == [0.5, 1.0, 2.0]
+    assert opts["layouts"] == ["side_by_side", "pip", "top_bottom", "sequence"]
+    assert opts["filters"] == ["natural", "warm", "neon", "raw"]
+    # waveform is cached after the first call
+    assert db.get(models.AudioWaveform, audio_id) is not None
+
+
+def _remix_reel(client, original, db, **form):
+    body = _remix(client, original, **form).json()
+    return db.get(models.Reel, body["id"])
+
+
+def test_audio_details_anonymous_and_disabled_states(client, make_user, original, db):
+    client.login(make_user("seed"))
+    _remix(client, original)
+    audio_id = db.get(models.Reel, original.id).audio_id
+
+    client.login(None)
+    d = client.get(f"/api/audio/{audio_id}").json()
+    assert (d["can_remix"], d["remix_disabled_reason"], d["is_saved"]) == (False, "login_required", False)
+
+    db.get(models.Reel, original.id).remixing_enabled = False
+    db.commit()
+    client.login(make_user("other"))
+    d = client.get(f"/api/audio/{audio_id}").json()
+    assert (d["can_remix"], d["remix_disabled_reason"]) == (False, "remixing_disabled")
+    client.login(original.user)
+    assert client.get(f"/api/audio/{audio_id}").json()["can_remix"] is True   # the owner still can
+
+
+def test_private_owners_original_is_not_available(client, make_user, original, db):
+    client.login(make_user("seed2"))
+    _remix(client, original)
+    audio_id = db.get(models.Reel, original.id).audio_id
+    original.user.is_private = True
+    db.commit()
+    client.login(make_user("stranger"))
+    d = client.get(f"/api/audio/{audio_id}").json()
+    assert d["original_reel"] is None and (d["can_remix"], d["remix_disabled_reason"]) == (False, "not_available")
+
+
+def test_uploaded_sound_gets_duration_waveform_and_audio_target(client, make_user, static_dir):
+    client.login(make_user("beatmaker"))
+    r = client.post("/api/audio", data={"title": "Lo-fi loop"},
+                    files={"file": ("loop.m4a", (MEDIA / "audio.m4a").read_bytes(), "audio/mp4")})
+    assert r.status_code == 201, r.text
+    audio_id = r.json()["id"]
+    d = client.get(f"/api/audio/{audio_id}").json()
+    assert d["duration_seconds"] == 1 and len(d["waveform"]) == 48
+    assert d["is_original"] is False and d["label"] is None and d["original_reel"] is None
+    assert d["owner"]["username"] == "beatmaker"
+    assert d["can_remix"] is True
+    assert d["remix_target"] == {"kind": "audio", "method": "POST", "endpoint": "/api/reels",
+                                 "reel_uid": None, "audio_id": audio_id}
+
+
+def test_unknown_audio_is_404(client):
+    assert client.get("/api/audio/99999").status_code == 404
+    assert client.get("/api/audio/99999/reels").status_code == 404
+
+
+# ------------------------------------------------------------------ remix grid (screen 1)
+
+def test_remix_grid_original_first_then_by_plays(client, make_user, original, db):
+    users = [make_user(f"grid{i}") for i in range(4)]
+    layouts = ["side_by_side", "pip", "top_bottom", "sequence"]
+    plays = [2, 9, 0, 5]
+    remixes = []
+    for u, layout, n in zip(users, layouts, plays):
+        client.login(u)
+        reel = _remix_reel(client, original, db, layout=layout)
+        _view(db, reel, u, n)
+        remixes.append(reel)
+    _view(db, original, users[0], 1)
+    audio_id = db.get(models.Reel, original.id).audio_id
+
+    client.login(make_user("browser"))
+    body = client.get(f"/api/audio/{audio_id}/reels", params={"sort": "popular", "include_original": "true"}).json()
+    assert body["total"] == 5
+    ids = [i["id"] for i in body["items"]]
+    assert ids == [original.id, remixes[1].id, remixes[3].id, remixes[0].id, remixes[2].id]
+    first = body["items"][0]
+    assert first["is_original_audio"] is True and first["remix_layout"] is None and first["plays_count"] == 1
+    assert [i["remix_layout"] for i in body["items"][1:]] == ["pip", "sequence", "side_by_side", "top_bottom"]
+    assert [i["plays_count"] for i in body["items"][1:]] == [9, 5, 2, 0]
+
+    # paging keeps the order: page 1 has the original + 1, page 2 continues
+    p1 = client.get(f"/api/audio/{audio_id}/reels",
+                    params={"sort": "popular", "include_original": "true", "limit": 2}).json()
+    p2 = client.get(f"/api/audio/{audio_id}/reels",
+                    params={"sort": "popular", "include_original": "true", "limit": 2, "offset": 2}).json()
+    assert [i["id"] for i in p1["items"] + p2["items"]] == ids[:4]
+
+    # default call is unchanged: newest first, no original pinning
+    plain = client.get(f"/api/audio/{audio_id}/reels").json()
+    assert plain["total"] == 5 and plain["items"][0]["id"] == remixes[-1].id
+    assert client.get(f"/api/audio/{audio_id}/reels", params={"sort": "views"}).status_code == 400
+
+
+def test_reel_remixes_list_carries_layout(client, make_user, original, db):
+    client.login(make_user("layout_user"))
+    _remix(client, original, layout="sequence")
+    items = client.get(f"/api/reels/uid/{original.video_uid}/remixes").json()["items"]
+    assert items[0]["remix_layout"] == "sequence"

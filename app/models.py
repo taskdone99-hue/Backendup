@@ -784,6 +784,13 @@ class Reel(Base):
     # its audio. This is an informal reference to reels.id instead — a
     # remix that outlives its original just keeps a dangling id.
     remixed_from_id = Column(Integer, nullable=True, index=True)
+    # Remix camera metadata (NULL on reels that aren't remixes). Allowed
+    # values live in app/services/remix_service.py (REMIX_LAYOUTS / _SPEEDS /
+    # _FILTERS) and are returned to the camera in the audio's remix_options.
+    remix_layout = Column(String(20), nullable=True)   # side_by_side | pip | top_bottom | sequence
+    remix_speed = Column(Float, nullable=True)         # 0.5 | 1 | 2
+    remix_filter = Column(String(20), nullable=True)   # natural | warm | neon | raw
+    audio_start_seconds = Column(Float, nullable=True) # where in the audio the clip starts
     # The sound this reel uses — set directly on creation ("use this audio")
     # or copied from the original when remixing (see
     # content_routes.remix_reel_audio). SET NULL rather than a hard FK
@@ -1164,6 +1171,18 @@ class Audio(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     created_by = relationship("User", foreign_keys=[created_by_user_id])
+
+
+class AudioWaveform(Base):
+    """Peaks (floats 0..1) for an audio's waveform player, computed once with
+    FFmpeg (app/services/remix_service.py). Its own table so audio_tracks
+    needs no ALTER; created by create_all at startup."""
+
+    __tablename__ = "audio_waveforms"
+
+    audio_id = Column(Integer, ForeignKey("audio_tracks.id", ondelete="CASCADE"), primary_key=True)
+    peaks = Column(JSON, nullable=False)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
 class SavedCollection(Base):

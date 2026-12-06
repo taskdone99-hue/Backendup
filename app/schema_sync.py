@@ -29,6 +29,14 @@ logger = logging.getLogger("schema_sync")
 
 # table -> [(column, DDL type)]
 _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    # Remix camera metadata (Audio & Remixes hub / Remix Camera screens).
+    # NULL on every reel that isn't a remix.
+    "reels": [
+        ("remix_layout", "VARCHAR(20) NULL"),
+        ("remix_speed", "FLOAT NULL"),
+        ("remix_filter", "VARCHAR(20) NULL"),
+        ("audio_start_seconds", "FLOAT NULL"),
+    ],
     "video_comments": [
         ("media_url", "VARCHAR(1000) NULL"),
         ("media_type", "VARCHAR(20) NULL"),
