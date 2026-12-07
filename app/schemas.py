@@ -2455,6 +2455,15 @@ class MessageOut(BaseModel):
     # "sent" from the sender's own point of view isn't tracked separately;
     # this reflects the furthest state any recipient has reached.
     status: str = "sent"
+    # Starred (favourite) messages: POST /api/chat/messages/{id}/favorite.
+    is_starred: bool = False
+    # Shots (photo / video messages) and Shot Replays. Recipients:
+    # replays_used / replays_left for themselves. Sender: is_replayed
+    # ("Replayed" under your Shot) when "Tell me when they replay" is on.
+    is_shot: bool = False
+    replays_used: int = 0
+    replays_left: int | None = None
+    is_replayed: bool = False
     created_at: datetime
 
     class Config:
@@ -2482,11 +2491,19 @@ class PaginatedMessagesResponse(BaseModel):
 
 
 class ConversationNotificationSettingsUpdate(BaseModel):
-    """Partial update: omitted settings retain their current values."""
+    """Partial update: omitted settings retain their current values.
+    Notifications screen: show_notifications, show_on_lock_screen, preview,
+    sound, vibrate."""
 
     mute_messages: bool | None = None
     mute_calls: bool | None = None
     hide_message_previews: bool | None = None
+    show_notifications: bool | None = Field(default=None, description='"Show notifications" for this chat')
+    show_on_lock_screen: bool | None = Field(default=None, description='"Show on lock screen"')
+    preview: Literal["name_and_message", "name_only", "nothing"] | None = Field(
+        default=None, description='"Preview shows": name_and_message | name_only | nothing')
+    sound: str | None = Field(default=None, max_length=30, description="A key from notification_sounds (default, none, ...)")
+    vibrate: bool | None = None
 
 
 class ConversationNotificationSettingsOut(BaseModel):
@@ -2494,6 +2511,50 @@ class ConversationNotificationSettingsOut(BaseModel):
     mute_messages: bool
     mute_calls: bool
     hide_message_previews: bool
+    show_notifications: bool = True
+    show_on_lock_screen: bool = True
+    preview: str = "name_and_message"
+    preview_label: str = "Name and message"
+    sound: str = "default"
+    sound_label: str = "Default"
+    vibrate: bool = True
+
+
+class ConversationMuteUpdate(BaseModel):
+    """Mute notifications screen. Body is optional: no body = until you turn
+    it back on, silencing messages and Shots (the old behaviour)."""
+
+    duration: Literal["off", "1h", "8h", "1w", "always"] = Field(
+        default="always", description="off = Don't mute; always = Until I turn it back on")
+    messages: bool = Field(default=True, description="No sound or vibration for new messages")
+    shot_sounds: bool = Field(default=True, description="No alert when a Shot arrives")
+
+
+class ConversationMuteOut(BaseModel):
+    message: str
+    conversation_id: int
+    muted: bool
+    duration: str
+    duration_label: str
+    muted_until: datetime | None = None
+    messages: bool
+    shot_sounds: bool
+
+
+class ShotReplayResponse(BaseModel):
+    message: str
+    message_id: int
+    conversation_id: int
+    replays_used: int
+    replays_allowed: int
+    replays_left: int
+
+
+class RestrictStatusOut(BaseModel):
+    user_id: int
+    username: str
+    is_restricted: bool
+    restricted_at: datetime | None = None
 
 
 class ConversationOut(BaseModel):
@@ -3319,6 +3380,12 @@ class MediaMessageResponse(BaseModel):
     media_type: MediaType | None
     reply_to_message_id: int | None
     created_at: datetime
+    # same as MessageOut: starred, Shot and Shot Replays fields
+    is_starred: bool = False
+    is_shot: bool = False
+    replays_used: int = 0
+    replays_left: int | None = None
+    is_replayed: bool = False
     # The recipient's automatic default menu, if this send triggered it (see MessageOut.auto_reply).
     auto_reply: MessageOut | None = None
 

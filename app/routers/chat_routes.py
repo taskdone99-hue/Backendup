@@ -16,12 +16,12 @@ from app import models, schemas
 from app.auth import get_current_user, get_user_from_raw_token
 from app.ws_manager import manager
 from app.services.notification_service import notify_user
-from app.services.privacy_service import is_blocked, is_conversation_muted
+from app.services.privacy_service import is_blocked, is_conversation_muted, is_restricted, mute_active_clause
 from app.services.media_service import save_upload_file
 from app.routers.content_routes import _require_author_visible
 from app.services.video_settings_service import require_reel_viewable, viewer_can_view
 from app.services import chat_option_service
-from app.services import chat_read_service, chat_streak_service
+from app.services import chat_read_service, chat_streak_service, privacy_service
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
 
@@ -263,6 +263,7 @@ def _to_message_out(
     *,
     prefetched_statuses: list | None = None,
     prefetched_reply_original=_NOT_PREFETCHED,
+    extras: dict | None = None,
 ) -> schemas.MessageOut:
     """`viewer_id` only matters for shared-reel messages, whose preview depends
     on who's looking (see _build_shared_reel_out).
@@ -358,12 +359,62 @@ def _to_message_out(
         recipient_statuses = (
             db.query(models.MessageStatus).filter(models.MessageStatus.message_id == message.id).all()
         )
+    if extras is None:
+        extras = _message_extras(db, [message], viewer_id)
+    # Restrict: people who restricted the sender never show them "read".
+    no_read = extras["restricters"] if message.sender_id == viewer_id else set()
     if recipient_statuses:
-        if all(s.read_at is not None for s in recipient_statuses):
+        if all(s.read_at is not None and s.user_id not in no_read for s in recipient_statuses):
             out.status = "read"
         elif all(s.delivered_at is not None for s in recipient_statuses):
             out.status = "delivered"
+    out.is_starred = message.id in extras["starred"]
+    out.is_shot = _is_shot(message)
+    if out.is_shot and viewer_id is not None:
+        replays = extras["replays"].get(message.id, {})
+        if message.sender_id == viewer_id:
+            out.is_replayed = bool(replays) and extras["alerts"].get(message.conversation_id, True)
+        else:
+            used = replays.get(viewer_id, 0)
+            out.replays_used = used
+            allowed = extras["allowances"].get(message.conversation_id, 1)
+            out.replays_left = max(0, allowed - used)
     return out
+
+
+def _is_shot(message: models.Message) -> bool:
+    """A Shot is a photo or video message (same as the streak rule)."""
+    kind = getattr(message.media_type, "value", message.media_type)
+    return bool(message.media_url) and kind in ("image", "video") and not message.is_deleted
+
+
+def _message_extras(db: Session, messages: list[models.Message], viewer_id: int | None) -> dict:
+    """Viewer-specific bits for a batch of messages, a fixed number of queries:
+    stars, Shot replays, Shot Replays settings, and who restricted the viewer."""
+    from app.routers.chat_conversation_settings_routes import shot_replay_allowance, shot_replay_alerts
+    extras = {"starred": set(), "replays": {}, "allowances": {}, "alerts": {}, "restricters": set()}
+    if viewer_id is None or not messages:
+        return extras
+    ids = [m.id for m in messages]
+    conv_ids = {m.conversation_id for m in messages}
+    extras["starred"] = {r[0] for r in db.query(models.MessageFavorite.message_id).filter(
+        models.MessageFavorite.user_id == viewer_id, models.MessageFavorite.message_id.in_(ids)).all()}
+    shot_ids = [m.id for m in messages if _is_shot(m)]
+    if shot_ids:
+        for r in db.query(models.MessageReplay).filter(models.MessageReplay.message_id.in_(shot_ids),
+                                                       models.MessageReplay.replay_count > 0).all():
+            extras["replays"].setdefault(r.message_id, {})[r.user_id] = r.replay_count
+        settings = {r.conversation_id: r for r in db.query(models.ConversationDisappearingSetting).filter(
+            models.ConversationDisappearingSetting.conversation_id.in_(conv_ids)).all()}
+        prefs = {r.conversation_id: r for r in db.query(models.ConversationThemePreference).filter(
+            models.ConversationThemePreference.user_id == viewer_id,
+            models.ConversationThemePreference.conversation_id.in_(conv_ids)).all()}
+        extras["allowances"] = {cid: shot_replay_allowance(settings.get(cid)) for cid in conv_ids}
+        extras["alerts"] = {cid: shot_replay_alerts(prefs.get(cid)) for cid in conv_ids}
+    if any(m.sender_id == viewer_id for m in messages):
+        extras["restricters"] = {r[0] for r in db.query(models.UserRestrict.restricter_id).filter(
+            models.UserRestrict.restricted_id == viewer_id).all()}
+    return extras
 
 
 def _to_message_outs(
@@ -385,11 +436,13 @@ def _to_message_outs(
         {o.id: o for o in db.query(models.Message).filter(models.Message.id.in_(reply_ids)).all()}
         if reply_ids else {}
     )
+    extras = _message_extras(db, messages, viewer_id)
     return {
         m.id: _to_message_out(
             db, m, viewer_id,
             prefetched_statuses=statuses[m.id],
             prefetched_reply_original=originals.get(m.reply_to_message_id),
+            extras=extras,
         )
         for m in messages
     }
@@ -469,9 +522,10 @@ def _build_conversation_outs(
                 models.ConversationMute.user_id == viewer_id,
                 models.ConversationMute.conversation_id.in_(conv_ids),
                 models.ConversationMute.mute_messages.is_(True),
+                mute_active_clause(),
             ).all()
         }
-        visible = chat_read_service.activity_status_visible_map(db, user_ids)
+        visible = chat_read_service.activity_status_visible_map(db, user_ids, viewer_id)
         story_ids = chat_read_service.users_with_visible_active_story(db, viewer_id, user_ids)
         direct_ids = [c.id for c in conversations if not c.is_group]
         streak_rows = chat_streak_service.streaks_by_conversation(db, direct_ids)
@@ -697,7 +751,8 @@ def _restore_direct_partner(
         status_value = models.ParticipantStatus.accepted if other_follows else models.ParticipantStatus.pending
     db.add(models.ConversationParticipant(
         conversation_id=conversation.id, user_id=user_id, status=status_value,
-        deleted_at=None, cleared_before_message_id=last_id, last_read_message_id=last_id,
+        deleted_at=None, cleared_before_message_id=last_id, media_cleared_before_message_id=None,
+        last_read_message_id=last_id,
     ))
     for p in conversation.participants:  # the person who stayed in the chat
         if p.user_id == initiator_id and p.status == models.ParticipantStatus.pending:
@@ -926,18 +981,25 @@ def _chat_list_query(viewer_id: int, filter: str = "all", direction: str = "inco
     # ...and an old broken chat whose person you already have a working chat
     # with (conversation 12 next to 13) is a stale duplicate: leave it out.
     base = base.where(not_(chat_read_service.superseded_lonely_clause(models.Conversation.id, viewer_id)))
-    # Chat Lock: chats you locked only show under filter=locked (on every
-    # device - the lock is stored server-side).
+    # Chat Lock: filter=locked lists every chat you locked (the "Locked
+    # chats" folder). Other lists leave out locked chats with "Hide from chat
+    # list" on (locks saved before that option existed count as on).
     pref = aliased(models.ConversationThemePreference)
     locked = (
         select(pref.id)
         .where(pref.conversation_id == models.Conversation.id, pref.user_id == viewer_id, pref.is_locked.is_(True))
         .exists()
     )
+    hidden_locked = (
+        select(pref.id)
+        .where(pref.conversation_id == models.Conversation.id, pref.user_id == viewer_id, pref.is_locked.is_(True),
+               or_(pref.lock_hide_from_list.is_(None), pref.lock_hide_from_list.is_(True)))
+        .exists()
+    )
     if filter == "locked":
         base = base.where(locked)
     else:
-        base = base.where(not_(locked))
+        base = base.where(not_(hidden_locked))
     if filter == "locked":
         pass
     elif filter == "requests":
@@ -1239,12 +1301,7 @@ def get_conversation_notification_settings(
         )
         .first()
     )
-    return schemas.ConversationNotificationSettingsOut(
-        conversation_id=conversation_id,
-        mute_messages=bool(row.mute_messages) if row else False,
-        mute_calls=bool(row.mute_calls) if row else False,
-        hide_message_previews=bool(row.hide_message_previews) if row else False,
-    )
+    return _notification_settings_out(conversation_id, row)
 
 
 @router.put(
@@ -1267,7 +1324,14 @@ def update_conversation_notification_settings(
         .first()
     )
 
+    from app.routers.chat_conversation_settings_routes import NOTIFICATION_SOUNDS
     updates = payload.model_dump(exclude_unset=True)
+    sound = updates.get("sound")
+    if sound is not None:
+        sound = sound.strip().lower()
+        if sound not in NOTIFICATION_SOUNDS:
+            raise HTTPException(status_code=400, detail="sound must be one of: " + ", ".join(NOTIFICATION_SOUNDS))
+        updates["sound"] = sound
     if row is None:
         row = models.ConversationMute(
             user_id=current_user.id,
@@ -1279,43 +1343,116 @@ def update_conversation_notification_settings(
         db.add(row)
         db.flush()
 
+    # Notifications screen fields -> columns (None = default)
+    columns = {"show_notifications": "show_notifications", "show_on_lock_screen": "show_on_lock_screen",
+               "sound": "notification_sound", "vibrate": "vibrate"}
     for field, value in updates.items():
-        if value is not None:
+        if value is None:
+            continue
+        if field == "preview":
+            row.preview_mode = value
+            row.hide_message_previews = value == "nothing"
+        elif field == "hide_message_previews":
+            # older field: keeps its original push text ("You received a new message")
+            row.hide_message_previews = value
+            row.preview_mode = None
+        elif field in columns:
+            setattr(row, columns[field], value)
+        else:
             setattr(row, field, value)
 
-    result = schemas.ConversationNotificationSettingsOut(
-        conversation_id=conversation_id,
-        mute_messages=bool(row.mute_messages),
-        mute_calls=bool(row.mute_calls),
-        hide_message_previews=bool(row.hide_message_previews),
-    )
-
-    if not (
-        result.mute_messages
-        or result.mute_calls
-        or result.hide_message_previews
-    ):
+    result = _notification_settings_out(conversation_id, row)
+    if _mute_row_is_default(row):
         db.delete(row)
 
     db.commit()
     return result
 
 
-@router.post("/conversations/{conversation_id}/mute", response_model=schemas.MessageResponse)
-def mute_conversation(
+def _notification_settings_out(conversation_id: int, row) -> schemas.ConversationNotificationSettingsOut:
+    from app.routers.chat_conversation_settings_routes import NOTIFICATION_SOUNDS, PREVIEW_MODES
+    preview = (row.preview_mode if row is not None else None) or (
+        "nothing" if row is not None and row.hide_message_previews else "name_and_message")
+    sound = (row.notification_sound if row is not None else None) or "default"
+    return schemas.ConversationNotificationSettingsOut(
+        conversation_id=conversation_id,
+        mute_messages=bool(row.mute_messages) if row else False,
+        mute_calls=bool(row.mute_calls) if row else False,
+        hide_message_previews=bool(row.hide_message_previews) if row else False,
+        show_notifications=row.show_notifications is not False if row else True,
+        show_on_lock_screen=row.show_on_lock_screen is not False if row else True,
+        preview=preview, preview_label=PREVIEW_MODES[preview][0],
+        sound=sound, sound_label=NOTIFICATION_SOUNDS.get(sound, sound.title()),
+        vibrate=row.vibrate is not False if row else True,
+    )
+
+
+def _mute_row_is_default(row) -> bool:
+    """Nothing set: the row can go (same as before for the older fields)."""
+    return not (row.mute_messages or row.mute_calls or row.hide_message_previews or row.mute_shot_sounds) and all(
+        getattr(row, name) in (None, default) for name, default in (
+            ("show_notifications", True), ("show_on_lock_screen", True), ("preview_mode", "name_and_message"),
+            ("notification_sound", "default"), ("vibrate", True)))
+
+
+def _mute_row(db: Session, conversation_id: int, user_id: int):
+    return db.query(models.ConversationMute).filter(
+        models.ConversationMute.user_id == user_id,
+        models.ConversationMute.conversation_id == conversation_id,
+    ).first()
+
+
+def _mute_out(conversation_id: int, row, message: str) -> schemas.ConversationMuteOut:
+    from app.routers.chat_conversation_settings_routes import MUTE_DURATIONS
+    until = row.muted_until if row is not None else None
+    if until is not None and until.tzinfo is None:
+        until = until.replace(tzinfo=timezone.utc)
+    shots = None
+    if row is not None:
+        shots = row.mute_messages if row.mute_shot_sounds is None else row.mute_shot_sounds
+    active = row is not None and (bool(row.mute_messages) or bool(shots)) and (
+        until is None or until > datetime.now(timezone.utc))
+    duration = ((row.mute_duration or ("always" if until is None else "1h")) if active else "off")
+    return schemas.ConversationMuteOut(
+        message=message, conversation_id=conversation_id, muted=active, duration=duration,
+        duration_label=MUTE_DURATIONS[duration][0], muted_until=until if active else None,
+        # the toggles show what would be silenced (both on by default)
+        messages=bool(row.mute_messages) if active else True,
+        shot_sounds=bool(shots) if active else True,
+    )
+
+
+@router.get("/conversations/{conversation_id}/mute", response_model=schemas.ConversationMuteOut)
+def get_conversation_mute(
     conversation_id: int,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Mute notifications screen: current duration and what's silenced. A
+    timed mute shows as off once it runs out."""
     _get_participant_or_403(db, conversation_id, current_user.id)
-    existing = (
-        db.query(models.ConversationMute)
-        .filter(
-            models.ConversationMute.user_id == current_user.id,
-            models.ConversationMute.conversation_id == conversation_id,
-        )
-        .first()
-    )
+    row = _mute_row(db, conversation_id, current_user.id)
+    return _mute_out(conversation_id, row, "Mute settings")
+
+
+@router.post("/conversations/{conversation_id}/mute", response_model=schemas.ConversationMuteOut)
+def mute_conversation(
+    conversation_id: int,
+    payload: schemas.ConversationMuteUpdate | None = None,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Save the Mute notifications screen: duration (off | 1h | 8h | 1w |
+    always) and what to silence (messages, Shot sounds). No body = mute
+    messages and Shots until you turn it back on."""
+    from app.routers.chat_conversation_settings_routes import MUTE_DURATIONS
+    payload = payload or schemas.ConversationMuteUpdate()
+    _get_participant_or_403(db, conversation_id, current_user.id)
+    if payload.duration == "off":
+        return unmute_conversation(conversation_id, db, current_user)
+    if not (payload.messages or payload.shot_sounds):
+        raise HTTPException(status_code=400, detail="Choose what to silence: messages and/or shot_sounds")
+    existing = _mute_row(db, conversation_id, current_user.id)
     if existing is None:
         existing = models.ConversationMute(
             user_id=current_user.id,
@@ -1325,33 +1462,90 @@ def mute_conversation(
             hide_message_previews=False,
         )
         db.add(existing)
-    else:
-        existing.mute_messages = True
+    span = MUTE_DURATIONS[payload.duration][1]
+    existing.mute_messages = payload.messages
+    existing.mute_shot_sounds = payload.shot_sounds
+    existing.mute_duration = payload.duration
+    existing.muted_until = datetime.now(timezone.utc) + span if span else None
     db.commit()
-    return schemas.MessageResponse(message="Conversation muted")
+    return _mute_out(conversation_id, existing, "Conversation muted")
 
 
-@router.delete("/conversations/{conversation_id}/mute", response_model=schemas.MessageResponse)
+@router.delete("/conversations/{conversation_id}/mute", response_model=schemas.ConversationMuteOut)
 def unmute_conversation(
     conversation_id: int,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    """Don't mute."""
     _get_participant_or_403(db, conversation_id, current_user.id)  # same check as mute
-    row = (
-        db.query(models.ConversationMute)
-        .filter(
-            models.ConversationMute.user_id == current_user.id,
-            models.ConversationMute.conversation_id == conversation_id,
-        )
-        .first()
-    )
+    row = _mute_row(db, conversation_id, current_user.id)
     if row is not None:
         row.mute_messages = False
-        if not (row.mute_calls or row.hide_message_previews):
+        row.mute_shot_sounds = None
+        row.mute_duration = None
+        row.muted_until = None
+        if _mute_row_is_default(row):
             db.delete(row)
         db.commit()
-    return schemas.MessageResponse(message="Conversation unmuted")
+        row = None
+    return _mute_out(conversation_id, row, "Conversation unmuted")
+
+
+def _visible_message_or_404(db: Session, message_id: int, user_id: int) -> models.Message:
+    message = db.get(models.Message, message_id)
+    if message is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+    me = _get_participant_or_403(db, message.conversation_id, user_id)
+    starred = db.query(models.MessageFavorite.id).filter_by(user_id=user_id, message_id=message_id).first()
+    if message.id <= chat_read_service.hidden_before(me) and starred is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
+    return message
+
+
+# ---------------------------------------------------------------- Shot replays
+
+@router.post("/messages/{message_id}/replay", response_model=schemas.ShotReplayResponse)
+async def replay_shot(
+    message_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Replay a Shot you received. Limited by the chat's Shot Replays setting
+    (No replays / 1 / 2). The sender sees "Replayed" (and gets a
+    `shot_replayed` event) if their "Tell me when they replay" is on."""
+    from app.routers.chat_conversation_settings_routes import shot_replay_alerts, shot_replay_allowance
+    message = _visible_message_or_404(db, message_id, current_user.id)
+    if not _is_shot(message):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Only photo and video Shots can be replayed")
+    if message.sender_id == current_user.id:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You can't replay your own Shot")
+    expires = message.expires_at
+    if expires is not None and (expires if expires.tzinfo else expires.replace(tzinfo=timezone.utc)) <= datetime.now(timezone.utc):
+        raise HTTPException(status_code=status.HTTP_410_GONE, detail="This Shot has expired")
+    setting = db.query(models.ConversationDisappearingSetting).filter_by(conversation_id=message.conversation_id).first()
+    allowed = shot_replay_allowance(setting)
+    row = db.query(models.MessageReplay).filter_by(message_id=message_id, user_id=current_user.id).first()
+    used = row.replay_count if row is not None else 0
+    if used >= allowed:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="This Shot can only be viewed once" if allowed == 0 else "No replays left for this Shot")
+    if row is None:
+        row = models.MessageReplay(message_id=message_id, user_id=current_user.id, replay_count=0)
+        db.add(row)
+    row.replay_count = used + 1
+    row.last_replayed_at = datetime.now(timezone.utc)
+    db.commit()
+    sender_pref = db.query(models.ConversationThemePreference).filter_by(
+        conversation_id=message.conversation_id, user_id=message.sender_id).first()
+    if shot_replay_alerts(sender_pref):
+        await manager.send_to_users([message.sender_id], {
+            "type": "shot_replayed", "conversation_id": message.conversation_id, "message_id": message_id,
+            "user_id": current_user.id, "replay_count": row.replay_count,
+        })
+    return schemas.ShotReplayResponse(
+        message="Shot replayed", message_id=message_id, conversation_id=message.conversation_id,
+        replays_used=row.replay_count, replays_allowed=allowed, replays_left=max(0, allowed - row.replay_count))
 
 
 @router.delete("/conversations/{conversation_id}", response_model=schemas.MessageResponse)
@@ -1381,6 +1575,7 @@ def delete_conversation(
         ).scalar() or 0
         my_participant.deleted_at = datetime.now(timezone.utc)
         my_participant.cleared_before_message_id = last_id
+        my_participant.media_cleared_before_message_id = None
         my_participant.last_read_message_id = max(my_participant.last_read_message_id or 0, last_id)
         db.commit()
         if all(p.deleted_at is not None and chat_read_service.hidden_before(p) >= last_id
@@ -1447,11 +1642,17 @@ def get_messages(
     _get_conversation_or_404(db, conversation_id)
     me = _get_participant_or_403(db, conversation_id, current_user.id)
 
+    hidden = chat_read_service.hidden_before(me)
+    visible_clause = models.Message.id > hidden
+    if hidden and me.deleted_at is None:
+        # Clear Saved Chat History keeps starred messages unless asked to clear them
+        starred = select(models.MessageFavorite.message_id).where(models.MessageFavorite.user_id == current_user.id)
+        visible_clause = or_(visible_clause, models.Message.id.in_(starred))
     query = db.query(models.Message).filter(
-    models.Message.conversation_id == conversation_id,
-    # history hidden by this user's "delete chat" stays hidden
-    models.Message.id > chat_read_service.hidden_before(me),
-)
+        models.Message.conversation_id == conversation_id,
+        # history hidden by this user's "delete chat" / clear stays hidden
+        visible_clause,
+    )
     if filter == "links":
         query = query.filter(
             models.Message.is_deleted.is_(False), chat_read_service.link_filter()
@@ -1511,7 +1712,8 @@ def get_conversation_media(
         models.Message.conversation_id == conversation_id,
         models.Message.is_deleted.is_(False),
         models.Message.media_url.isnot(None),
-        models.Message.id > chat_read_service.hidden_before(me),
+        # "Saved messages only" clears keep photos and videos here
+        models.Message.id > chat_read_service.media_hidden_before(me),
     )
     if media_type is not None:
         query = query.filter(models.Message.media_type == media_type)
@@ -1689,6 +1891,18 @@ async def _create_and_dispatch_message(
     participant_ids = _conversation_participant_ids(db, conversation_id)
     recipient_ids = [uid for uid in participant_ids if uid != current_user.id]
 
+    # Restrict: "Their new messages go to Message requests" (1:1 chats). The
+    # restricter's row goes back to pending, so the chat shows as an incoming
+    # request until they accept or reply.
+    if conversation is not None and not conversation.is_group:
+        for uid in recipient_ids:
+            if is_restricted(db, uid, current_user.id):
+                row = db.query(models.ConversationParticipant).filter_by(
+                    conversation_id=conversation_id, user_id=uid).first()
+                if row is not None and row.status == models.ParticipantStatus.accepted:
+                    row.status = models.ParticipantStatus.pending
+        db.commit()
+
     now = datetime.now(timezone.utc)
     for uid in recipient_ids:
         db.add(models.MessageStatus(
@@ -1707,38 +1921,74 @@ async def _create_and_dispatch_message(
     # (the thread itself is unaffected) — muting only suppresses the
     # Notification row + push below, same as Instagram's "mute
     # notifications for this chat".
-    notify_ids = [
-        uid for uid in offline_ids
-        if not is_conversation_muted(db, uid, conversation_id)
+    for uid in offline_ids:
         # group chats: no message notification between two members who have
         # blocked each other (the message itself still reaches the group)
-        and not is_blocked(db, current_user.id, uid)
-    ]
-    for uid in notify_ids:
+        if is_blocked(db, current_user.id, uid):
+            continue
+        plan = _notification_plan(db, uid, conversation_id, current_user, message, preview)
+        if plan is None:
+            continue
         await notify_user(
             db,
             user_id=uid,
             actor=current_user,
             notif_type=models.NotificationType.message,
-            message=f"{current_user.username} sent you a message",
             target_type="conversation",
             target_id=conversation_id,
-            push_body=(
-                "You received a new message"
-                if (
-                    (settings_row := db.query(models.ConversationMute)
-                     .filter(
-                         models.ConversationMute.user_id == uid,
-                         models.ConversationMute.conversation_id == conversation_id,
-                     )
-                     .first())
-                    and settings_row.hide_message_previews
-                )
-                else preview
-            ),
+            **plan,
         )
 
     return message_out
+
+
+def _notification_plan(db: Session, uid: int, conversation_id: int, sender: models.User,
+                       message: models.Message, preview: str) -> dict | None:
+    """What (if anything) `uid` is notified about a new message, from their
+    Mute notifications, Notifications and Chat Lock settings for this chat.
+    None = no Notification row and no push."""
+    from app.routers.chat_conversation_settings_routes import lock_flags
+    row = db.query(models.ConversationMute).filter(
+        models.ConversationMute.user_id == uid, models.ConversationMute.conversation_id == conversation_id).first()
+    if row is not None:
+        until = row.muted_until
+        if until is not None and until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        mute_active = until is None or until > datetime.now(timezone.utc)
+        if mute_active:
+            if _is_shot(message):
+                # older mutes (no shot setting) silenced Shots too
+                shots_muted = row.mute_messages if row.mute_shot_sounds is None else row.mute_shot_sounds
+                if shots_muted:
+                    return None
+            elif row.mute_messages:
+                return None
+        if row.show_notifications is False:
+            return None
+    # Restrict: their messages are requests now - no notification.
+    if is_restricted(db, uid, sender.id):
+        return None
+    pref = db.query(models.ConversationThemePreference).filter_by(conversation_id=conversation_id, user_id=uid).first()
+    _, _, hide_content = lock_flags(pref)
+    mode = (row.preview_mode if row is not None else None) or (
+        "legacy_hidden" if row is not None and row.hide_message_previews else "name_and_message")
+    text = f"{sender.username} sent you a message"
+    data = {
+        "conversation_id": conversation_id,
+        "show_on_lock_screen": "false" if row is not None and row.show_on_lock_screen is False else "true",
+        "sound": (row.notification_sound if row is not None else None) or "default",
+        "vibrate": "false" if row is not None and row.vibrate is False else "true",
+        "preview": "nothing" if hide_content else ("nothing" if mode == "legacy_hidden" else mode),
+    }
+    if hide_content:  # Chat Lock "Hide notification content"
+        return {"message": "New message", "push_title": "New message", "push_body": "", "push_data": data}
+    if mode == "nothing":
+        return {"message": text, "push_title": "New message", "push_body": "", "push_data": data}
+    if mode == "name_only":
+        return {"message": text, "push_body": "New message", "push_data": data}
+    if mode == "legacy_hidden":
+        return {"message": text, "push_body": "You received a new message", "push_data": data}
+    return {"message": text, "push_body": preview, "push_data": data}
 
 
 @router.post(
@@ -1869,6 +2119,11 @@ async def send_media_message(
         media_type=message_out.media_type,
         reply_to_message_id=message_out.reply_to_message_id,
         created_at=message_out.created_at,
+        is_starred=message_out.is_starred,
+        is_shot=message_out.is_shot,
+        replays_used=message_out.replays_used,
+        replays_left=message_out.replays_left,
+        is_replayed=message_out.is_replayed,
     )
 
 
@@ -1911,7 +2166,10 @@ async def mark_conversation_read(
         if statuses:
             db.commit()
 
-    other_ids = [uid for uid in _conversation_participant_ids(db, conversation_id) if uid != current_user.id]
+    # Restrict: people you restricted don't see when you've read their messages.
+    restricted = set(privacy_service.restricted_user_ids(db, current_user.id))
+    other_ids = [uid for uid in _conversation_participant_ids(db, conversation_id)
+                 if uid != current_user.id and uid not in restricted]
     await manager.send_to_users(
         other_ids,
         {
@@ -2429,14 +2687,19 @@ def remove_message_favorite(
 def get_favorite_messages(
     limit: int = Query(default=50, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    conversation_id: int | None = Query(default=None, description="Only this chat's starred messages"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    rows = (db.query(models.MessageFavorite)
+    """Starred (favourite) messages, newest first."""
+    base = (db.query(models.MessageFavorite)
             .join(models.Message, models.Message.id == models.MessageFavorite.message_id)
             .filter(models.MessageFavorite.user_id == current_user.id,
-                    models.Message.is_deleted.is_(False))
-            .order_by(models.MessageFavorite.created_at.desc())
+                    models.Message.is_deleted.is_(False)))
+    if conversation_id is not None:
+        _get_participant_or_403(db, conversation_id, current_user.id)
+        base = base.filter(models.Message.conversation_id == conversation_id)
+    rows = (base.order_by(models.MessageFavorite.created_at.desc())
             .offset(offset).limit(limit).all())
     items = []
     for row in rows:
@@ -2444,7 +2707,8 @@ def get_favorite_messages(
         if message is not None:
             items.append({"favorite_id": row.id, "saved_at": row.created_at,
                           "message": _to_message_out(db, message, current_user.id)})
-    total = db.query(models.MessageFavorite).filter_by(user_id=current_user.id).count()
+    total = base.count() if conversation_id is not None else \
+        db.query(models.MessageFavorite).filter_by(user_id=current_user.id).count()
     return {"total": total, "limit": limit, "offset": offset, "items": items}
 
 

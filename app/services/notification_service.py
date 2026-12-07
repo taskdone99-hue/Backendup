@@ -60,13 +60,17 @@ async def notify_user(
     target_type: str,
     target_id: int,
     push_body: str | None = None,
+    push_title: str | None = None,
+    push_data: dict | None = None,
 ) -> models.Notification | None:
     """Create a notification for `user_id` and fan it out. No-op if the
     actor is notifying themselves (e.g. can't follow-request yourself).
 
     `message` is used for the DB row and the WS payload. `push_body`, if
     given, is used for the FCM push body instead (e.g. a message preview) —
-    defaults to `message` when omitted."""
+    defaults to `message` when omitted. `push_title` replaces the default
+    title (the actor's username) and `push_data` adds string keys to the FCM
+    data payload (e.g. per-chat sound / vibrate / lock-screen settings)."""
     if actor.id == user_id:
         return None
 
@@ -117,9 +121,10 @@ async def notify_user(
             await run_in_threadpool(
                 send_push,
                 tokens,
-                title=actor.username,
-                body=push_body or message,
+                title=push_title if push_title is not None else actor.username,
+                body=push_body if push_body is not None else message,
                 data={
+                    **{str(k): str(v) for k, v in (push_data or {}).items()},
                     "type": notification.type.value,
                     "notification_id": str(notification.id),
                     "target_type": target_type or "",

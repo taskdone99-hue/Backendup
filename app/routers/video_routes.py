@@ -988,9 +988,7 @@ def update_reel_draft(
     for key, value in values.items():
         target = "caption" if key == "description" else key
         if target in {"audience", "age_restriction", "visibility"} and value is not None:
-            value = value.value
-        if target == "visibility" and value is not None:
-            value = value.value
+            value = getattr(value, "value", value)  # enum -> stored string (was converted twice for visibility)
         if target == "editor_state":
             value = editor_state_service.check_object(value)
         setattr(draft, target, value)

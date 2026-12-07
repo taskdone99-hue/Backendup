@@ -37,9 +37,29 @@ def _get_own_report_or_404(db: Session, report_id: int, current_user: models.Use
 # User-facing
 # ==========================================================================
 
+# Report screen for an account ("Why are you reporting this account?"), in
+# the order and wording the app shows. Submit with POST /api/reports
+# {"target_type": "user", "target_id": <user id>, "reason": <id>}.
+ACCOUNT_REPORT_REASONS = [
+    {"id": "spam", "label": "Spam or scam"},
+    {"id": "harassment_or_bullying", "label": "Harassment or bullying"},
+    {"id": "hate_speech_or_symbols", "label": "Hate speech"},
+    {"id": "nudity_or_sexual_content", "label": "Nudity or sexual content"},
+    {"id": "impersonation", "label": "Pretending to be someone else"},
+    {"id": "other", "label": "Something else"},
+]
+ACCOUNT_REPORT_NOTE = "Your report is anonymous. {username} won't know who reported them."
+
+
 @router.get("/reasons")
-def get_report_reasons():
+def get_report_reasons(
+    target_type: models.ReportTargetType | None = Query(
+        None, description="user = the account Report screen's reasons (labels as shown in the app)"),
+):
     """Return supported report reasons and their subcategories."""
+    if target_type == models.ReportTargetType.user:
+        return {"target_type": "user", "title": "Why are you reporting this account?",
+                "note": ACCOUNT_REPORT_NOTE, "reasons": ACCOUNT_REPORT_REASONS}
     reason_details = {
         models.ReportReason.spam: {
             "label": "Spam",
@@ -98,6 +118,14 @@ def get_report_reasons():
             "subcategories": [
                 {"id": "self_harm", "label": "Self-harm content"},
                 {"id": "suicide_content", "label": "Suicide-related content"},
+            ],
+        },
+        models.ReportReason.impersonation: {
+            "label": "Pretending to be someone else",
+            "subcategories": [
+                {"id": "impersonating_me", "label": "Pretending to be me"},
+                {"id": "impersonating_someone_i_know", "label": "Pretending to be someone I know"},
+                {"id": "impersonating_public_figure", "label": "Pretending to be a public figure or business"},
             ],
         },
         models.ReportReason.other: {

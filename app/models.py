@@ -576,6 +576,18 @@ class ConversationMute(Base):
     mute_messages = Column(Boolean, nullable=False, default=False, server_default="0")
     mute_calls = Column(Boolean, nullable=False, default=False, server_default="0")
     hide_message_previews = Column(Boolean, nullable=False, default=False, server_default="0")
+    # Mute notifications screen: how long (1h | 8h | 1w | always) and until
+    # when (NULL = until turned back on), and whether Shot alerts are silenced.
+    mute_duration = Column(String(10), nullable=True)
+    muted_until = Column(DateTime(timezone=True), nullable=True)
+    mute_shot_sounds = Column(Boolean, nullable=True)
+    # Notifications screen (NULL = default: shown, on lock screen, name and
+    # message preview, default sound, vibrate on).
+    show_notifications = Column(Boolean, nullable=True)
+    show_on_lock_screen = Column(Boolean, nullable=True)
+    preview_mode = Column(String(20), nullable=True)   # name_and_message | name_only | nothing
+    notification_sound = Column(String(30), nullable=True)
+    vibrate = Column(Boolean, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     user = relationship("User", foreign_keys=[user_id])
@@ -1744,6 +1756,9 @@ class ConversationParticipant(Base):
     # message arrives. NULL = never deleted.
     deleted_at = Column(DateTime(timezone=True), nullable=True)
     cleared_before_message_id = Column(Integer, nullable=True)
+    # Clear Saved Chat History "Saved messages only": media up to this id
+    # stays in the Media tab. NULL = same as cleared_before_message_id.
+    media_cleared_before_message_id = Column(Integer, nullable=True)
 
     conversation = relationship("Conversation", back_populates="participants")
     user = relationship("User", foreign_keys=[user_id])
@@ -1820,11 +1835,37 @@ class ConversationThemePreference(Base):
     # Encryption Verify: the safety number this user marked as verified.
     verified_safety_number = Column(String(80), nullable=True)
     verified_at = Column(DateTime(timezone=True), nullable=True)
+    # Chat theme screen: tint key (CHAT_TINTS) and wallpaper type
+    # (default | solid | preset | photo). NULL = default.
+    tint = Column(String(20), nullable=True)
+    wallpaper_type = Column(String(10), nullable=True)
+    # Text & Font screen. NULL = system / medium.
+    font_style = Column(String(20), nullable=True)
+    font_size = Column(String(10), nullable=True)
+    # Chat Lock "When locked" options (only apply while is_locked).
+    lock_hide_from_list = Column(Boolean, nullable=True)
+    lock_hide_notification_content = Column(Boolean, nullable=True)
+    # Shot Replays "Tell me when they replay". NULL = on.
+    shot_replay_alerts = Column(Boolean, nullable=True)
     updated_at = Column(
         DateTime(timezone=True),
         server_default=func.now(),
         onupdate=func.now(),
     )
+
+
+class MessageReplay(Base):
+    """How many times one recipient has replayed one Shot (a photo / video
+    message). Limited by the chat's Shot Replays setting."""
+
+    __tablename__ = "message_replays"
+    __table_args__ = (UniqueConstraint("message_id", "user_id", name="uq_message_replay_user"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    message_id = Column(Integer, ForeignKey("messages.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    replay_count = Column(Integer, nullable=False, default=0)
+    last_replayed_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class UserIdentityKey(Base):
@@ -2547,6 +2588,7 @@ class ReportReason(str, enum.Enum):
     false_information = "false_information"
     intellectual_property = "intellectual_property"
     self_injury = "self_injury"
+    impersonation = "impersonation"   # "Pretending to be someone else"
     other = "other"
 
 

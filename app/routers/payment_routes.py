@@ -75,7 +75,12 @@ async def payment_webhook(
     a provider-specific parse branch) before calling this handler's logic.
     """
     raw_body = await request.body()
-    payload = await request.json()
+    try:
+        payload = await request.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Webhook body must be a JSON object")
 
     provider_str = payload.get("provider", "razorpay")
     try:

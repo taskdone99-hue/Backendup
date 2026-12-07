@@ -74,7 +74,7 @@ def _member_outs(
     admin_ids: set[int], is_group: bool,
 ) -> list[schemas.ChatMemberOut]:
     user_ids = [r.user_id for r in rows]
-    visible = reads.activity_status_visible_map(db, user_ids)
+    visible = reads.activity_status_visible_map(db, user_ids, viewer_id)
     stories = reads.users_with_visible_active_story(db, viewer_id, user_ids)
     return [
         schemas.ChatMemberOut(
@@ -164,7 +164,8 @@ def build_conversation_detail(
 
     my_row = db.query(CP).filter(CP.conversation_id == conversation.id, CP.user_id == viewer_id).first()
     hidden = reads.hidden_before(my_row)
-    media_count, links_count = reads.shared_counts(db, conversation.id, after_id=hidden)
+    media_count, links_count = reads.shared_counts(db, conversation.id, after_id=hidden,
+                                                   media_after_id=reads.media_hidden_before(my_row))
     shared_media = None
     if include_shared_media:
         rows = (
@@ -174,7 +175,7 @@ def build_conversation_detail(
                 models.Message.conversation_id == conversation.id,
                 models.Message.is_deleted.is_(False),
                 models.Message.media_url.isnot(None),
-                models.Message.id > hidden,
+                models.Message.id > reads.media_hidden_before(my_row),
             )
             .order_by(models.Message.id.desc()).limit(SHARED_MEDIA_PREVIEW).all()
         )
@@ -339,7 +340,7 @@ def get_participant_details(
             models.FollowRequest.target_id == user_id,
         ).first() is not None
 
-    visible = reads.activity_status_visible_map(db, {user_id, current_user.id})
+    visible = reads.activity_status_visible_map(db, {user_id, current_user.id}, current_user.id)
     show = is_me or (visible[user_id] and visible[current_user.id])
     out.activity_status_visible = show
     if show:
@@ -349,7 +350,7 @@ def get_participant_details(
     viewer_row = db.query(CP).filter(CP.conversation_id == conversation_id, CP.user_id == current_user.id).first()
     out.shared_media_count, out.shared_links_count = reads.shared_counts(
         db, conversation_id, sender_id=user_id if conversation.is_group else None,
-        after_id=reads.hidden_before(viewer_row),
+        after_id=reads.hidden_before(viewer_row), media_after_id=reads.media_hidden_before(viewer_row),
     )
     return out
 

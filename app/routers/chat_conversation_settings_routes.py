@@ -23,9 +23,6 @@ def _participant(db: Session, conversation_id: int, user_id: int):
 class ExpiryUpdate(BaseModel):
     expiry: Literal["off", "24h", "7d", "90d"]
 
-class ThemeUpdate(BaseModel):
-    theme: str
-
 class ModeUpdate(BaseModel):
     mode: Literal["regular", "disappearing"]
 
@@ -37,7 +34,7 @@ def get_expiry(conversation_id: int, db: Session = Depends(get_db), user: models
     row = db.query(models.ConversationDisappearingSetting).filter_by(conversation_id=conversation_id).first()
     seconds = row.duration_seconds if row else 0
     name = next((k for k, v in DURATIONS.items() if v == seconds), "off")
-    return {"conversation_id": conversation_id, "expiry": name, "duration_seconds": seconds}
+    return {"conversation_id": conversation_id, "expiry": name, "duration_seconds": seconds, **_expiry_extra(name, row)}
 
 @router.put("/{conversation_id}/expiry")
 def set_expiry(conversation_id: int, payload: ExpiryUpdate, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
@@ -51,7 +48,17 @@ def set_expiry(conversation_id: int, payload: ExpiryUpdate, db: Session = Depend
         row.updated_by = user.id
         row.updated_at = datetime.now(timezone.utc)
     db.commit()
-    return {"message": "Disappearing-message setting updated", "conversation_id": conversation_id, "expiry": payload.expiry, "duration_seconds": DURATIONS[payload.expiry]}
+    return {"message": "Disappearing-message setting updated", "conversation_id": conversation_id, "expiry": payload.expiry,
+            "duration_seconds": DURATIONS[payload.expiry], **_expiry_extra(payload.expiry, row)}
+
+
+def _expiry_extra(name: str, row) -> dict:
+    """Disappearing Messages screen: label, options and the note under them.
+    Reset = PUT {"expiry": "off"}."""
+    return {"label": EXPIRY_LABELS[name], "is_default": name == "off",
+            "note": EXPIRY_OFF_NOTE if name == "off" else EXPIRY_NOTE,
+            "options": [{"value": k, "label": v} for k, v in EXPIRY_LABELS.items()],
+            "updated_by": row.updated_by if row is not None else None}
 
 @router.get("/{conversation_id}/mode")
 def get_chat_mode(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
@@ -87,29 +94,6 @@ def set_chat_mode(conversation_id: int, payload: ModeUpdate, db: Session = Depen
     db.commit()
     return {"message": "Chat mode updated", "conversation_id": conversation_id, "mode": payload.mode}
 
-@router.get("/{conversation_id}/theme")
-def get_theme(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    _participant(db, conversation_id, user.id)
-    row = db.query(models.ConversationThemePreference).filter_by(conversation_id=conversation_id, user_id=user.id).first()
-    return {"conversation_id": conversation_id, "theme": row.theme if row else "default", "scope": "user"}
-
-@router.put("/{conversation_id}/theme")
-def set_theme(conversation_id: int, payload: ThemeUpdate, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    _participant(db, conversation_id, user.id)
-    theme = payload.theme.strip().lower()
-    if theme not in THEMES:
-        raise HTTPException(400, "theme must be one of: " + ", ".join(sorted(THEMES)))
-    row = db.query(models.ConversationThemePreference).filter_by(conversation_id=conversation_id, user_id=user.id).first()
-    if row is None:
-        row = models.ConversationThemePreference(conversation_id=conversation_id, user_id=user.id, theme=theme)
-        db.add(row)
-    else:
-        row.theme = theme
-        row.updated_at = datetime.now(timezone.utc)
-    db.commit()
-    return {"message": "Conversation theme updated", "conversation_id": conversation_id, "theme": theme, "scope": "user"}
-
-
 # ==========================================================================
 # Shot Replay Allowance, Chat Wallpaper, Media Visibility, Chat Lock,
 # Encryption Verify, Export Chat, Clear Chat History.
@@ -130,20 +114,55 @@ from pathlib import Path
 
 from fastapi import File, UploadFile, status
 from fastapi.responses import FileResponse
-from pydantic import Field
-from sqlalchemy import func
+from pydantic import Field, model_validator
+from sqlalchemy import func, select
 
 from app.services import chat_read_service, media_service
 from app.ws_manager import manager
 
 extra_router = APIRouter(prefix="/api/chat", tags=["Chat Settings"])
 
+# ---- Option catalogue for the Chat Settings screens (values + labels as
+# shown in the app). Served together by GET /api/chat/settings/options.
 DEFAULT_SHOT_REPLAYS = 1
-MAX_SHOT_REPLAYS = 5
-WALLPAPER_PRESETS = {
-    "midnight": "Midnight", "ocean": "Ocean", "sunset": "Sunset", "forest": "Forest",
-    "doodle": "Doodle", "minimal_light": "Minimal Light", "minimal_dark": "Minimal Dark",
+MAX_SHOT_REPLAYS = 2
+SHOT_REPLAY_OPTIONS = [
+    {"value": 0, "label": "No replays", "description": "Shots can be viewed once"},
+    {"value": 1, "label": "1 replay", "description": "Watch once more, right after viewing"},
+    {"value": 2, "label": "2 replays", "description": None},
+]
+MUTE_DURATIONS = {  # key -> (label, timedelta | None)
+    "off": ("Don't mute", None), "1h": ("1 hour", timedelta(hours=1)), "8h": ("8 hours", timedelta(hours=8)),
+    "1w": ("1 week", timedelta(days=7)), "always": ("Until I turn it back on", None),
 }
+PREVIEW_MODES = {
+    "name_and_message": ("Name and message", None),
+    "name_only": ("Name only", None),
+    "nothing": ("Nothing", 'Shows "New message" with no details'),
+}
+NOTIFICATION_SOUNDS = {"default": "Default", "none": "None", "chime": "Chime", "pop": "Pop", "ping": "Ping",
+                       "bell": "Bell"}
+EXPIRY_LABELS = {"off": "Off", "24h": "24 hours", "7d": "7 days", "90d": "90 days"}
+EXPIRY_NOTE = "Messages sent after this change disappear after the time you choose. Existing messages won't be affected."
+EXPIRY_OFF_NOTE = "New messages sent in this chat will stay until manually deleted. Existing messages won't be affected."
+CHAT_TINTS = {  # key -> (label, hex)
+    "blue": ("Blue", "#29B6F6"), "pink": ("Pink", "#F06292"), "orange": ("Orange", "#FF9800"),
+    "green": ("Green", "#4CAF50"), "lavender": ("Lavender", "#9FA8DA"), "grey": ("Grey", "#E0E0E0"),
+}
+DEFAULT_TINT = "blue"
+WALLPAPER_TYPES = ("default", "solid", "preset", "photo")
+WALLPAPER_PRESETS = {"aurora": "Aurora", "sage": "Sage", "mellow": "Mellow", "mist": "Mist", "sky": "Sky"}
+FONT_STYLES = {  # key -> (label, family)
+    "system": ("System", "Sans"), "editor": ("Editor", "Serif"), "rounded": ("Rounded", "Rounded"),
+    "mono": ("Mono", "Mono"), "classic_sans": ("Classic Sans", "Sans"),
+}
+FONT_SIZES = {"small": "Small", "medium": "Medium", "large": "Large"}
+DEFAULT_FONT_STYLE, DEFAULT_FONT_SIZE = "system", "medium"
+CLEAR_SCOPES = {
+    "messages": ("Saved messages only", "Photos and videos stay in the Media tab"),
+    "messages_and_media": ("Saved messages and media", None),
+}
+LOCK_NOTE = "You'll need your fingerprint or face to open this chat."
 MEDIA_VISIBILITY = ("default", "on", "off")
 APP_DEFAULT_MEDIA_VISIBILITY = "on"  # no global setting exists: "default" means save to gallery
 CHAT_EXPORT_DIR = Path(os.getenv("CHAT_EXPORT_DIR") or Path(__file__).resolve().parent.parent / "chat_exports")
@@ -180,38 +199,70 @@ def _pref(db: Session, conversation_id: int, user_id: int, create: bool = False)
 # ---------------------------------------------------------------- Shot Replay Allowance
 
 class ShotReplayUpdate(BaseModel):
-    replay_allowance: int = Field(..., ge=0, le=MAX_SHOT_REPLAYS,
-                                  description=f"Replays allowed per shot, 0-{MAX_SHOT_REPLAYS} (0 = view once)")
+    replay_allowance: int | None = Field(None, ge=0, le=MAX_SHOT_REPLAYS,
+                                         description="Replays per Shot: 0 = No replays, 1, or 2")
+    replay_alerts: bool | None = Field(None, description='"Tell me when they replay"')
+
+    @model_validator(mode="after")
+    def _one_field(self):
+        if self.replay_allowance is None and self.replay_alerts is None:
+            raise ValueError("Send replay_allowance and/or replay_alerts")
+        return self
 
 
-def _shot_replay_out(conversation_id: int, row):
+def shot_replay_allowance(row) -> int:
+    """Effective replays per Shot for a chat (older rows above 2 count as 2)."""
     value = row.shot_replay_allowance if row is not None else None
+    return DEFAULT_SHOT_REPLAYS if value is None else min(value, MAX_SHOT_REPLAYS)
+
+
+def shot_replay_alerts(pref) -> bool:
+    value = pref.shot_replay_alerts if pref is not None else None
+    return True if value is None else bool(value)
+
+
+def _shot_replay_out(conversation_id: int, row, pref):
+    value = row.shot_replay_allowance if row is not None else None
+    allowance = shot_replay_allowance(row)
     return {"conversation_id": conversation_id,
-            "replay_allowance": DEFAULT_SHOT_REPLAYS if value is None else value,
+            "replay_allowance": allowance,
+            "label": next(o["label"] for o in SHOT_REPLAY_OPTIONS if o["value"] == allowance),
             "is_default": value is None, "max_allowed": MAX_SHOT_REPLAYS,
+            "replay_alerts": shot_replay_alerts(pref),
+            "options": SHOT_REPLAY_OPTIONS,
             "updated_by": row.updated_by if row is not None and value is not None else None,
             "updated_at": _iso(row.updated_at) if row is not None and value is not None else None}
 
 
 @router.get("/{conversation_id}/shot-replay")
 def get_shot_replay(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    """How many times a photo / video shot sent in this chat can be replayed."""
+    """Shot Replays screen: replays per Shot (shared by the chat) and your
+    "Tell me when they replay" alert (yours only)."""
     _participant(db, conversation_id, user.id)
-    return _shot_replay_out(conversation_id, _settings_row(db, conversation_id, user.id))
+    return _shot_replay_out(conversation_id, _settings_row(db, conversation_id, user.id),
+                            _pref(db, conversation_id, user.id))
 
 
 @router.put("/{conversation_id}/shot-replay")
 def set_shot_replay(conversation_id: int, payload: ShotReplayUpdate, db: Session = Depends(get_db),
                     user: models.User = Depends(get_current_user)):
-    """Change the replay allowance for this chat (shared by everyone in it)."""
+    """Save the Shot Replays screen. replay_allowance applies to everyone in
+    the chat; replay_alerts only to you."""
     _participant(db, conversation_id, user.id)
-    row = _settings_row(db, conversation_id, user.id, create=True)
-    row.shot_replay_allowance = payload.replay_allowance
-    row.updated_by = user.id
-    row.updated_at = _now()
+    row = _settings_row(db, conversation_id, user.id)
+    if payload.replay_allowance is not None:
+        row = _settings_row(db, conversation_id, user.id, create=True)
+        row.shot_replay_allowance = payload.replay_allowance
+        row.updated_by = user.id
+        row.updated_at = _now()
+    pref = _pref(db, conversation_id, user.id, create=payload.replay_alerts is not None)
+    if payload.replay_alerts is not None:
+        pref.shot_replay_alerts = payload.replay_alerts
+        pref.updated_at = _now()
     db.commit()
-    db.refresh(row)
-    return {"message": "Shot replay allowance updated", **_shot_replay_out(conversation_id, row)}
+    if row is not None:
+        db.refresh(row)
+    return {"message": "Shot replays updated", **_shot_replay_out(conversation_id, row, pref)}
 
 
 # ---------------------------------------------------------------- Chat Wallpaper
@@ -220,18 +271,45 @@ class WallpaperSelect(BaseModel):
     preset: str | None = Field(None, description="A key from GET /api/chat/wallpapers, or null to remove the wallpaper")
 
 
+def _darken(hex_color: str, factor: float = 0.55) -> str:
+    r, g, b = (int(hex_color[i:i + 2], 16) for i in (1, 3, 5))
+    return "#{:02X}{:02X}{:02X}".format(int(r * factor), int(g * factor), int(b * factor))
+
+
+def _tint_key(pref) -> str:
+    value = pref.tint if pref is not None else None
+    return value if value in CHAT_TINTS else DEFAULT_TINT
+
+
+def _wallpaper_type(pref) -> str:
+    if pref is None:
+        return "default"
+    if pref.wallpaper_type in WALLPAPER_TYPES:
+        return pref.wallpaper_type
+    # rows saved before wallpaper_type existed
+    if pref.wallpaper_url:
+        return "photo"
+    return "preset" if pref.wallpaper_preset in WALLPAPER_PRESETS else "default"
+
+
+def _wallpaper_info(pref) -> dict:
+    kind = _wallpaper_type(pref)
+    preset = pref.wallpaper_preset if kind == "preset" else None
+    return {"type": kind, "preset": preset, "preset_name": WALLPAPER_PRESETS.get(preset) if preset else None,
+            "url": pref.wallpaper_url if kind == "photo" else None,
+            "solid_color": _darken(CHAT_TINTS[_tint_key(pref)][1]) if kind == "solid" else None}
+
+
 def _wallpaper_out(conversation_id: int, pref):
-    preset = pref.wallpaper_preset if pref is not None else None
-    url = pref.wallpaper_url if pref is not None else None
-    kind = "custom" if url else ("preset" if preset else "none")
-    return {"conversation_id": conversation_id, "type": kind, "preset": preset,
-            "preset_name": WALLPAPER_PRESETS.get(preset) if preset else None, "url": url,
-            "updated_at": _iso(pref.updated_at) if pref is not None and kind != "none" else None, "scope": "user"}
+    info = _wallpaper_info(pref)
+    return {"conversation_id": conversation_id, **info,
+            "updated_at": _iso(pref.updated_at) if pref is not None and info["type"] != "default" else None,
+            "scope": "user"}
 
 
 @extra_router.get("/wallpapers")
 def list_wallpaper_presets(user: models.User = Depends(get_current_user)):
-    """Preset wallpapers the app can select (the images ship with the app)."""
+    """Preset wallpapers on the Chat theme screen (the images ship with the app)."""
     return {"items": [{"key": k, "name": v} for k, v in WALLPAPER_PRESETS.items()]}
 
 
@@ -251,7 +329,7 @@ def select_wallpaper(conversation_id: int, payload: WallpaperSelect, db: Session
         raise HTTPException(400, "preset must be one of: " + ", ".join(WALLPAPER_PRESETS))
     pref = _pref(db, conversation_id, user.id, create=True)
     pref.wallpaper_preset = preset
-    pref.wallpaper_url = None
+    pref.wallpaper_type = "preset" if preset else "default"
     pref.updated_at = _now()
     db.commit()
     db.refresh(pref)
@@ -270,6 +348,7 @@ def upload_wallpaper(conversation_id: int, file: UploadFile = File(...), db: Ses
     pref = _pref(db, conversation_id, user.id, create=True)
     pref.wallpaper_url = url
     pref.wallpaper_preset = None
+    pref.wallpaper_type = "photo"
     pref.updated_at = _now()
     db.commit()
     db.refresh(pref)
@@ -311,11 +390,26 @@ def set_media_visibility(conversation_id: int, payload: MediaVisibilityUpdate, d
 # ---------------------------------------------------------------- Chat Lock
 
 class ChatLockUpdate(BaseModel):
-    locked: bool
+    locked: bool = Field(..., description='"Lock this chat" (opens with fingerprint or face)')
+    hide_from_chat_list: bool | None = Field(None, description='"Hide from chat list" - find it in Locked chats instead')
+    hide_notification_content: bool | None = Field(None, description='"Hide notification content" - alerts say "New message" only')
+
+
+def lock_flags(pref) -> tuple[bool, bool, bool]:
+    """(locked, hidden from chat list, notification content hidden). Locks
+    saved before the "When locked" options existed keep hiding the chat."""
+    locked = bool(pref.is_locked) if pref is not None else False
+    if not locked:
+        return False, False, False
+    hide_list = True if pref.lock_hide_from_list is None else bool(pref.lock_hide_from_list)
+    return True, hide_list, bool(pref.lock_hide_notification_content)
 
 
 def _lock_out(conversation_id: int, pref):
-    return {"conversation_id": conversation_id, "locked": bool(pref.is_locked) if pref is not None else False,
+    locked, hide_list, hide_content = lock_flags(pref)
+    return {"conversation_id": conversation_id, "locked": locked,
+            "hide_from_chat_list": hide_list, "hide_notification_content": hide_content,
+            "requires_biometric": locked, "note": LOCK_NOTE if locked else None,
             "updated_at": _iso(pref.lock_updated_at) if pref is not None else None}
 
 
@@ -334,8 +428,20 @@ async def set_chat_lock(conversation_id: int, payload: ChatLockUpdate, db: Sessi
     """Lock / unlock this chat for you; your other signed-in devices get a
     `chat_lock_updated` event right away."""
     _participant(db, conversation_id, user.id)
+    if not payload.locked and (payload.hide_from_chat_list or payload.hide_notification_content):
+        raise HTTPException(400, "Turn on 'Lock this chat' to use the 'When locked' options")
     pref = _pref(db, conversation_id, user.id, create=True)
+    was_locked, was_hidden, was_content_hidden = lock_flags(pref)
     pref.is_locked = payload.locked
+    if payload.locked:
+        # omitted options keep their value (a first lock hides the chat, as before)
+        pref.lock_hide_from_list = payload.hide_from_chat_list if payload.hide_from_chat_list is not None else (
+            was_hidden if was_locked else True)
+        pref.lock_hide_notification_content = (
+            payload.hide_notification_content if payload.hide_notification_content is not None else was_content_hidden)
+    else:
+        pref.lock_hide_from_list = None
+        pref.lock_hide_notification_content = None
     pref.lock_updated_at = _now()
     db.commit()
     db.refresh(pref)
@@ -552,21 +658,230 @@ def download_chat_export(export_id: str, db: Session = Depends(get_db), user: mo
 
 # ---------------------------------------------------------------- Clear Chat History
 
+class ClearHistoryIn(BaseModel):
+    scope: Literal["messages", "messages_and_media"] = Field(
+        "messages_and_media", description="messages = Saved messages only (photos and videos stay in the Media tab)")
+    clear_starred: bool = Field(False, description='"Also clear starred messages"')
+
+
 @router.post("/{conversation_id}/clear")
-async def clear_chat_history(conversation_id: int, db: Session = Depends(get_db),
-                             user: models.User = Depends(get_current_user)):
-    """Clear the messages in this chat for you and keep the chat (it stays in
-    your list, empty). The other people still see their history; nothing is
-    deleted from the server. Works for 1:1 and group chats."""
+async def clear_chat_history(conversation_id: int, payload: ClearHistoryIn | None = None,
+                             db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """Clear Saved Chat History - for you only (the other person keeps
+    theirs; nothing is deleted from the server) and the chat stays in your
+    list. scope=messages keeps photos and videos in the Media tab; starred
+    messages stay (in the chat and in Starred) unless clear_starred is true.
+    Works for 1:1 and group chats. Can't be undone."""
+    payload = payload or ClearHistoryIn()
     me = _participant(db, conversation_id, user.id)
     hidden = chat_read_service.hidden_before(me)
+    media_hidden = chat_read_service.media_hidden_before(me)
     last_id = db.query(func.max(models.Message.id)).filter(models.Message.conversation_id == conversation_id).scalar() or 0
-    cleared = db.query(func.count(models.Message.id)).filter(
+    # starred = favourite messages (POST /api/chat/messages/{id}/favorite)
+    in_chat = select(models.Message.id).where(models.Message.conversation_id == conversation_id,
+                                              models.Message.id <= last_id)
+    starred_q = db.query(models.MessageFavorite).filter(
+        models.MessageFavorite.user_id == user.id, models.MessageFavorite.message_id.in_(in_chat))
+    starred_ids = [r.message_id for r in starred_q.all()]
+    cleared_q = db.query(func.count(models.Message.id)).filter(
         models.Message.conversation_id == conversation_id, models.Message.id > hidden,
-        models.Message.is_deleted.is_(False)).scalar() or 0
+        models.Message.id <= last_id, models.Message.is_deleted.is_(False))
+    if starred_ids and not payload.clear_starred:
+        cleared_q = cleared_q.filter(models.Message.id.notin_(starred_ids))
+    cleared = cleared_q.scalar() or 0
     me.cleared_before_message_id = max(hidden, last_id)
+    # media cut-off: NULL follows cleared_before (media cleared too)
+    me.media_cleared_before_message_id = None if payload.scope == "messages_and_media" else media_hidden
     me.last_read_message_id = max(me.last_read_message_id or 0, last_id)
+    starred_cleared = 0
+    if payload.clear_starred and starred_ids:
+        starred_cleared = starred_q.delete(synchronize_session=False)
     db.commit()
-    await manager.send_to_users([user.id], {"type": "conversation_history_cleared", "conversation_id": conversation_id})
-    return {"message": "Chat history cleared", "conversation_id": conversation_id, "cleared_count": cleared,
+    await manager.send_to_users([user.id], {"type": "conversation_history_cleared", "conversation_id": conversation_id,
+                                            "scope": payload.scope, "clear_starred": payload.clear_starred})
+    return {"message": "Chat history cleared", "conversation_id": conversation_id, "scope": payload.scope,
+            "clear_starred": payload.clear_starred, "cleared_count": cleared,
+            "media_kept_in_media_tab": payload.scope == "messages",
+            "starred_cleared_count": starred_cleared,
+            "starred_kept_count": 0 if payload.clear_starred else len(starred_ids),
             "cleared_before_message_id": me.cleared_before_message_id, "conversation_kept": True}
+
+
+# ---------------------------------------------------------------- Chat theme (tint + wallpaper)
+
+class WallpaperChoice(BaseModel):
+    type: Literal["default", "solid", "preset", "photo"]
+    preset: str | None = Field(None, description="aurora | sage | mellow | mist | sky (type=preset)")
+
+
+class ChatThemeUpdate(BaseModel):
+    tint: str | None = Field(None, description="blue | pink | orange | green | lavender | grey")
+    wallpaper: WallpaperChoice | None = None
+    theme: str | None = Field(None, description="Older theme names, still accepted")
+
+    @model_validator(mode="after")
+    def _one_field(self):
+        if self.tint is None and self.wallpaper is None and self.theme is None:
+            raise ValueError("Send tint and/or wallpaper")
+        return self
+
+
+def _theme_out(conversation_id: int, pref):
+    tint = _tint_key(pref)
+    label, hex_color = CHAT_TINTS[tint]
+    wallpaper = _wallpaper_info(pref)
+    return {"conversation_id": conversation_id,
+            "theme": pref.theme if pref is not None else "default",
+            "tint": {"key": tint, "label": label, "hex": hex_color},
+            "wallpaper": wallpaper,
+            "is_default": tint == DEFAULT_TINT and wallpaper["type"] == "default",
+            "scope": "user"}
+
+
+@router.get("/{conversation_id}/theme")
+def get_theme(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """Chat theme screen: tint and wallpaper (yours only)."""
+    _participant(db, conversation_id, user.id)
+    return _theme_out(conversation_id, _pref(db, conversation_id, user.id))
+
+
+@router.put("/{conversation_id}/theme")
+def set_theme(conversation_id: int, payload: ChatThemeUpdate, db: Session = Depends(get_db),
+              user: models.User = Depends(get_current_user)):
+    """Save the Chat theme screen. To use your own photo, upload it first with
+    POST .../wallpaper (it is selected straight away); type=photo re-selects
+    the last uploaded photo."""
+    _participant(db, conversation_id, user.id)
+    pref = _pref(db, conversation_id, user.id)
+    if payload.theme is not None:
+        theme = payload.theme.strip().lower()
+        if theme not in THEMES:
+            raise HTTPException(400, "theme must be one of: " + ", ".join(sorted(THEMES)))
+    if payload.tint is not None and payload.tint.strip().lower() not in CHAT_TINTS:
+        raise HTTPException(400, "tint must be one of: " + ", ".join(CHAT_TINTS))
+    wp = payload.wallpaper
+    preset = wp.preset.strip().lower() if wp is not None and wp.preset else None
+    if wp is not None and wp.type == "preset" and preset not in WALLPAPER_PRESETS:
+        raise HTTPException(400, "wallpaper.preset must be one of: " + ", ".join(WALLPAPER_PRESETS))
+    if wp is not None and wp.type == "photo" and not (pref is not None and pref.wallpaper_url):
+        raise HTTPException(400, "Upload a photo first: POST /api/chat/conversations/{id}/wallpaper")
+    pref = pref or _pref(db, conversation_id, user.id, create=True)
+    if payload.theme is not None:
+        pref.theme = payload.theme.strip().lower()
+    if payload.tint is not None:
+        pref.tint = payload.tint.strip().lower()
+    if wp is not None:
+        pref.wallpaper_type = wp.type
+        pref.wallpaper_preset = preset if wp.type == "preset" else None
+    pref.updated_at = _now()
+    db.commit()
+    db.refresh(pref)
+    return {"message": "Chat theme updated", **_theme_out(conversation_id, pref)}
+
+
+@router.delete("/{conversation_id}/theme")
+def reset_chat_theme(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """"Reset to default": blue tint, default wallpaper (only for you).
+    An uploaded photo file is kept on the server."""
+    _participant(db, conversation_id, user.id)
+    pref = _pref(db, conversation_id, user.id)
+    if pref is not None:
+        pref.theme = "default"
+        pref.tint = None
+        pref.wallpaper_type = None
+        pref.wallpaper_preset = None
+        pref.wallpaper_url = None
+        pref.updated_at = _now()
+        db.commit()
+    return {"message": "Chat theme reset to default", **_theme_out(conversation_id, pref)}
+
+
+# ---------------------------------------------------------------- Text & Font
+
+class TextFontUpdate(BaseModel):
+    font_style: str | None = Field(None, description="system | editor | rounded | mono | classic_sans")
+    font_size: Literal["small", "medium", "large"] | None = None
+
+    @model_validator(mode="after")
+    def _one_field(self):
+        if self.font_style is None and self.font_size is None:
+            raise ValueError("Send font_style and/or font_size")
+        return self
+
+
+def _font_out(conversation_id: int, pref):
+    style = (pref.font_style if pref is not None else None) or DEFAULT_FONT_STYLE
+    style = style if style in FONT_STYLES else DEFAULT_FONT_STYLE
+    size = (pref.font_size if pref is not None else None) or DEFAULT_FONT_SIZE
+    label, family = FONT_STYLES[style]
+    return {"conversation_id": conversation_id,
+            "font_style": {"key": style, "label": label, "family": family},
+            "font_size": {"key": size, "label": FONT_SIZES[size]},
+            "is_default": style == DEFAULT_FONT_STYLE and size == DEFAULT_FONT_SIZE, "scope": "user"}
+
+
+@router.get("/{conversation_id}/text-font")
+def get_text_font(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """Text & Font screen: font style and size for this chat (yours only)."""
+    _participant(db, conversation_id, user.id)
+    return _font_out(conversation_id, _pref(db, conversation_id, user.id))
+
+
+@router.put("/{conversation_id}/text-font")
+def set_text_font(conversation_id: int, payload: TextFontUpdate, db: Session = Depends(get_db),
+                  user: models.User = Depends(get_current_user)):
+    _participant(db, conversation_id, user.id)
+    style = payload.font_style.strip().lower() if payload.font_style is not None else None
+    if style is not None and style not in FONT_STYLES:
+        raise HTTPException(400, "font_style must be one of: " + ", ".join(FONT_STYLES))
+    pref = _pref(db, conversation_id, user.id, create=True)
+    if style is not None:
+        pref.font_style = style
+    if payload.font_size is not None:
+        pref.font_size = payload.font_size
+    pref.updated_at = _now()
+    db.commit()
+    return {"message": "Text & font updated", **_font_out(conversation_id, pref)}
+
+
+# ---------------------------------------------------------------- options for every screen
+
+def _opts(mapping: dict, *, description_index: int | None = None) -> list[dict]:
+    out = []
+    for key, value in mapping.items():
+        label = value[0] if isinstance(value, tuple) else value
+        item = {"value": key, "label": label}
+        if description_index is not None:
+            item["description"] = value[description_index]
+        out.append(item)
+    return out
+
+
+@extra_router.get("/settings/options")
+def chat_settings_options(user: models.User = Depends(get_current_user)):
+    """Every option list on the Chat Settings screens, with the labels the
+    app shows - so the screens can be built from the server."""
+    from app.routers.report_routes import ACCOUNT_REPORT_REASONS
+    return {
+        "mute_durations": _opts(MUTE_DURATIONS),
+        "notification_previews": _opts(PREVIEW_MODES, description_index=1),
+        "notification_sounds": _opts(NOTIFICATION_SOUNDS),
+        "shot_replays": SHOT_REPLAY_OPTIONS,
+        "disappearing_messages": _opts(EXPIRY_LABELS),
+        "tints": [{"value": k, "label": v[0], "hex": v[1]} for k, v in CHAT_TINTS.items()],
+        "wallpaper_types": [
+            {"value": "default", "label": "Default", "description": None},
+            {"value": "solid", "label": "Solid colour", "description": "Uses your tint, darkened"},
+            {"value": "preset", "label": "Preset", "description": None},
+            {"value": "photo", "label": "Upload a photo", "description": "Choose one from your gallery"},
+        ],
+        "wallpaper_presets": _opts(WALLPAPER_PRESETS),
+        "font_styles": [{"value": k, "label": v[0], "family": v[1]} for k, v in FONT_STYLES.items()],
+        "font_sizes": _opts(FONT_SIZES),
+        "clear_history_scopes": _opts(CLEAR_SCOPES, description_index=1),
+        "report_reasons": ACCOUNT_REPORT_REASONS,
+        "defaults": {"mute_duration": "off", "notification_preview": "name_and_message", "notification_sound": "default",
+                     "shot_replays": DEFAULT_SHOT_REPLAYS, "disappearing_messages": "off", "tint": DEFAULT_TINT,
+                     "wallpaper_type": "default", "font_style": DEFAULT_FONT_STYLE, "font_size": DEFAULT_FONT_SIZE,
+                     "clear_history_scope": "messages_and_media"},
+    }

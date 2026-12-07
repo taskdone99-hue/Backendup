@@ -58,8 +58,15 @@ class _NullWebSocketManager:
         return None
 
 
-notification_service.notification_manager = _NullWebSocketManager()
-notification_service.send_push = lambda *args, **kwargs: None
+@pytest.fixture(autouse=True)
+def _no_notification_sockets_or_push(monkeypatch):
+    """No sockets or push in these tests. Applied per test (and undone
+    afterwards) rather than by reassigning the module globals at import:
+    a module-level reassignment leaked into the rest of the pytest process,
+    so a root-level `pytest -q` that also collects test_smoke.py (which
+    waits on real notification WebSocket events) blocked forever."""
+    monkeypatch.setattr(notification_service, "notification_manager", _NullWebSocketManager())
+    monkeypatch.setattr(notification_service, "send_push", lambda *args, **kwargs: None)
 
 
 @pytest.fixture()

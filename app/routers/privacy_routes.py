@@ -121,6 +121,29 @@ def restrict_user(
     return schemas.RestrictActionResponse(message="User restricted", is_restricted=True)
 
 
+@router.get("/restrict/{user_id}", response_model=schemas.RestrictStatusOut)
+def get_restrict_status(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Restrict screen: is this person restricted by you? (They're never told.)
+    Restricting someone: their new messages go to Message requests, they
+    can't see when you're online or have read their messages, their Shots
+    get no read receipt, and you stay friends."""
+    target = _get_target_user_or_404(db, user_id)
+    row = (
+        db.query(models.UserRestrict)
+        .filter(
+            models.UserRestrict.restricter_id == current_user.id,
+            models.UserRestrict.restricted_id == user_id,
+        )
+        .first()
+    )
+    return schemas.RestrictStatusOut(user_id=target.id, username=target.username, is_restricted=row is not None,
+                                     restricted_at=row.created_at if row is not None else None)
+
+
 @router.delete("/restrict/{user_id}", response_model=schemas.RestrictActionResponse)
 def unrestrict_user(
     user_id: int,

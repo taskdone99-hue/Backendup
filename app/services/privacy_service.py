@@ -118,14 +118,25 @@ def get_mute(db: Session, muter_id: int, muted_id: int) -> models.UserMute | Non
 
 # ---- conversation mute ----
 
+def mute_active_clause():
+    """SQL: a mute row whose duration hasn't run out (muted_until NULL =
+    until turned back on)."""
+    from datetime import datetime, timezone
+    from sqlalchemy import or_
+    return or_(models.ConversationMute.muted_until.is_(None),
+               models.ConversationMute.muted_until > datetime.now(timezone.utc))
+
+
 def is_conversation_muted(db: Session, user_id: int, conversation_id: int) -> bool:
-    """Return whether this user has message notifications muted for a thread."""
+    """Return whether this user has message notifications muted for a thread
+    (a timed mute counts only until it runs out)."""
     return (
         db.query(models.ConversationMute)
         .filter(
             models.ConversationMute.user_id == user_id,
             models.ConversationMute.conversation_id == conversation_id,
             models.ConversationMute.mute_messages.is_(True),
+            mute_active_clause(),
         )
         .first()
         is not None

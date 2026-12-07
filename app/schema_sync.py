@@ -43,6 +43,24 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("lock_updated_at", "DATETIME NULL"),
         ("verified_safety_number", "VARCHAR(80) NULL"),
         ("verified_at", "DATETIME NULL"),
+        ("tint", "VARCHAR(20) NULL"),
+        ("wallpaper_type", "VARCHAR(10) NULL"),
+        ("font_style", "VARCHAR(20) NULL"),
+        ("font_size", "VARCHAR(10) NULL"),
+        ("lock_hide_from_list", "BOOLEAN NULL"),
+        ("lock_hide_notification_content", "BOOLEAN NULL"),
+        ("shot_replay_alerts", "BOOLEAN NULL"),
+    ],
+    # Mute notifications + Notifications screens.
+    "conversation_mutes": [
+        ("mute_duration", "VARCHAR(10) NULL"),
+        ("muted_until", "DATETIME NULL"),
+        ("mute_shot_sounds", "BOOLEAN NULL"),
+        ("show_notifications", "BOOLEAN NULL"),
+        ("show_on_lock_screen", "BOOLEAN NULL"),
+        ("preview_mode", "VARCHAR(20) NULL"),
+        ("notification_sound", "VARCHAR(30) NULL"),
+        ("vibrate", "BOOLEAN NULL"),
     ],
     # Remix camera metadata (Audio & Remixes hub / Remix Camera screens).
     # NULL on every reel that isn't a remix.
@@ -74,6 +92,7 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         # 1:1 delete-for-me (row kept; history before this id hidden)
         ("deleted_at", "DATETIME NULL"),
         ("cleared_before_message_id", "INTEGER NULL"),
+        ("media_cleared_before_message_id", "INTEGER NULL"),
     ],
     # Chat presence "last seen" (privacy-gated on read).
     "users": [
@@ -88,6 +107,12 @@ _REQUIRED_INDEXES: list[tuple[str, str, str]] = [
 # MySQL native ENUM columns whose value set grew in models.py.
 _REQUIRED_ENUMS: dict[tuple[str, str], tuple[list[str], bool]] = {
     ("shares", "content_type"): (["post", "reel", "video"], False),
+    # Report screen: "Pretending to be someone else".
+    ("reports", "reason"): ([
+        "spam", "nudity_or_sexual_content", "hate_speech_or_symbols", "harassment_or_bullying",
+        "violence_or_dangerous_content", "false_information", "intellectual_property", "self_injury",
+        "impersonation", "other",
+    ], False),
 }
 
 

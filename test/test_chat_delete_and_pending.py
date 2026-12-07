@@ -271,14 +271,15 @@ def test_shot_replay_default_update_and_validation(client, make_user, follow):
     client.login(a)
     r = client.get(f"/api/chat/conversations/{cid}/shot-replay")
     assert r.status_code == 200
-    assert r.json()["replay_allowance"] == 1 and r.json()["is_default"] is True and r.json()["max_allowed"] == 5
+    # Shot Replays screen: No replays / 1 replay / 2 replays
+    assert r.json()["replay_allowance"] == 1 and r.json()["is_default"] is True and r.json()["max_allowed"] == 2
 
-    r = client.put(f"/api/chat/conversations/{cid}/shot-replay", json={"replay_allowance": 3})
-    assert r.status_code == 200 and r.json()["replay_allowance"] == 3 and r.json()["updated_by"] == a.id
+    r = client.put(f"/api/chat/conversations/{cid}/shot-replay", json={"replay_allowance": 2})
+    assert r.status_code == 200 and r.json()["replay_allowance"] == 2 and r.json()["updated_by"] == a.id
 
     client.login(b)  # shared per chat
-    assert client.get(f"/api/chat/conversations/{cid}/shot-replay").json()["replay_allowance"] == 3
-    for bad in (-1, 6, "x"):
+    assert client.get(f"/api/chat/conversations/{cid}/shot-replay").json()["replay_allowance"] == 2
+    for bad in (-1, 3, "x"):
         assert client.put(f"/api/chat/conversations/{cid}/shot-replay", json={"replay_allowance": bad}).status_code == 400
     assert client.put(f"/api/chat/conversations/{cid}/shot-replay", json={}).status_code == 400
 
@@ -291,28 +292,29 @@ def test_wallpaper_presets_select_upload_and_remove(client, make_user, follow, t
     a, b, cid = _friends_dm(client, make_user, follow, "wp")
     client.login(a)
     presets = client.get("/api/chat/wallpapers").json()["items"]
-    assert {"key": "ocean", "name": "Ocean"} in presets
-    assert client.get(f"/api/chat/conversations/{cid}/wallpaper").json()["type"] == "none"
+    # Chat theme screen presets
+    assert [p["key"] for p in presets] == ["aurora", "sage", "mellow", "mist", "sky"]
+    assert client.get(f"/api/chat/conversations/{cid}/wallpaper").json()["type"] == "default"
 
-    r = client.put(f"/api/chat/conversations/{cid}/wallpaper", json={"preset": "Ocean"})
-    assert r.status_code == 200 and r.json()["type"] == "preset" and r.json()["preset"] == "ocean"
+    r = client.put(f"/api/chat/conversations/{cid}/wallpaper", json={"preset": "Sage"})
+    assert r.status_code == 200 and r.json()["type"] == "preset" and r.json()["preset"] == "sage"
     assert client.put(f"/api/chat/conversations/{cid}/wallpaper", json={"preset": "nope"}).status_code == 400
 
     png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
     r = client.post(f"/api/chat/conversations/{cid}/wallpaper", files={"file": ("bg.png", io.BytesIO(png), "image/png")})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert body["type"] == "custom" and "/static/chat_wallpapers/" in body["url"] and body["preset"] is None
+    assert body["type"] == "photo" and "/static/chat_wallpapers/" in body["url"] and body["preset"] is None
     assert (tmp_media / "static" / body["url"].split("/static/")[1]).exists()
 
     r = client.post(f"/api/chat/conversations/{cid}/wallpaper", files={"file": ("a.txt", io.BytesIO(b"hi"), "text/plain")})
     assert r.status_code == 400
 
-    client.login(b)  # per user: B still has none
-    assert client.get(f"/api/chat/conversations/{cid}/wallpaper").json()["type"] == "none"
+    client.login(b)  # per user: B still has the default
+    assert client.get(f"/api/chat/conversations/{cid}/wallpaper").json()["type"] == "default"
     client.login(a)
     r = client.put(f"/api/chat/conversations/{cid}/wallpaper", json={"preset": None})
-    assert r.json()["type"] == "none" and r.json()["message"] == "Wallpaper removed"
+    assert r.json()["type"] == "default" and r.json()["message"] == "Wallpaper removed"
 
 
 def test_media_visibility(client, make_user, follow):
@@ -457,3 +459,430 @@ def test_clear_history_keeps_chat_for_me_only(client, make_user, follow, tmp_med
     assert [m["content"] for m in client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]] == ["three"]
     export = client.post(f"/api/chat/conversations/{cid}/export", json={}).json()
     assert export["message_count"] == 1               # export respects the clear
+
+
+# ==========================================================================
+# Chat Settings screens (Samsung Galaxy Ultra designs): Mute notifications,
+# Notifications, Shot Replays, Disappearing Messages, Chat theme, Text &
+# Font, Chat Lock, Clear Saved Chat History, Restrict, Report.
+# ==========================================================================
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+from app.services import notification_service
+
+
+@pytest.fixture()
+def pushes(monkeypatch, db):
+    """Capture FCM pushes; give every user created later a device token."""
+    sent = []
+    monkeypatch.setattr(notification_service, "send_push",
+                        lambda tokens, title, body, data=None: sent.append({"title": title, "body": body, "data": data or {}}))
+    return sent
+
+
+def _token(db, user):
+    db.add(models.DeviceToken(user_id=user.id, token=f"tok-{user.id}")); db.commit()
+
+
+def _shot(client, user, cid, tmp=None):
+    client.login(user)
+    jpg = b"\xff\xd8\xff" + b"0" * 64
+    r = client.post(f"/api/chat/conversations/{cid}/media", files={"file": ("s.jpg", io.BytesIO(jpg), "image/jpeg")})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _msg_notes(db, user, cid):
+    return db.query(models.Notification).filter_by(user_id=user.id, type=models.NotificationType.message,
+                                                   target_type="conversation", target_id=cid).count()
+
+
+# ---------------------------------------------------------------- Mute notifications
+
+def test_mute_screen_durations_toggles_and_expiry(client, make_user, follow, db):
+    a, b, cid = _friends_dm(client, make_user, follow, "mu")
+    client.login(b)
+    r = client.get(f"/api/chat/conversations/{cid}/mute")
+    assert r.status_code == 200
+    assert r.json() | {} == {"message": "Mute settings", "conversation_id": cid, "muted": False, "duration": "off",
+                             "duration_label": "Don't mute", "muted_until": None, "messages": True, "shot_sounds": True}
+
+    r = client.post(f"/api/chat/conversations/{cid}/mute", json={"duration": "8h", "messages": True, "shot_sounds": False})
+    assert r.status_code == 200 and r.json()["muted"] is True and r.json()["duration_label"] == "8 hours"
+    until = _dt.fromisoformat(r.json()["muted_until"].replace("Z", "+00:00"))
+    assert _td(hours=7, minutes=59) < until - _dt.now(_tz.utc) <= _td(hours=8)
+
+    before = _msg_notes(db, b, cid)
+    _send(client, a, cid, "muted text")
+    assert _msg_notes(db, b, cid) == before                 # messages silenced
+    _shot(client, a, cid)
+    assert _msg_notes(db, b, cid) == before + 1             # Shot sounds not silenced
+
+    # the mute runs out
+    row = db.query(models.ConversationMute).filter_by(user_id=b.id, conversation_id=cid).first()
+    row.muted_until = _dt.now(_tz.utc) - _td(minutes=1); db.commit()
+    client.login(b)
+    assert client.get(f"/api/chat/conversations/{cid}/mute").json()["duration"] == "off"
+    _send(client, a, cid, "after expiry")
+    assert _msg_notes(db, b, cid) == before + 2
+    item, _ = _item(client, b, cid)
+    assert item["is_muted"] is False
+
+
+def test_mute_until_turned_back_on_and_legacy_no_body(client, make_user, follow, db):
+    a, b, cid = _friends_dm(client, make_user, follow, "mu2")
+    client.login(b)
+    r = client.post(f"/api/chat/conversations/{cid}/mute")           # old clients: no body
+    assert r.status_code == 200 and r.json()["duration"] == "always" and r.json()["muted_until"] is None
+    assert r.json()["message"] == "Conversation muted"
+    before = _msg_notes(db, b, cid)
+    _shot(client, a, cid)
+    assert _msg_notes(db, b, cid) == before                 # both silenced
+    client.login(b)
+    r = client.post(f"/api/chat/conversations/{cid}/mute", json={"duration": "off"})
+    assert r.json()["muted"] is False and r.json()["message"] == "Conversation unmuted"
+    assert client.delete(f"/api/chat/conversations/{cid}/mute").json()["duration"] == "off"
+
+
+@pytest.mark.parametrize("body", [{"duration": "2h"}, {"duration": "1h", "messages": False, "shot_sounds": False},
+                                  {"duration": "1w", "messages": "maybe"}])
+def test_mute_validation(client, make_user, follow, body):
+    a, b, cid = _friends_dm(client, make_user, follow, f"mv{len(str(body))}")
+    client.login(b)
+    assert client.post(f"/api/chat/conversations/{cid}/mute", json=body).status_code == 400
+    client.login(make_user(f"mv_out{len(str(body))}"))
+    assert client.get(f"/api/chat/conversations/{cid}/mute").status_code == 403
+
+
+# ---------------------------------------------------------------- Notifications
+
+def test_notifications_screen_settings_and_push(client, make_user, follow, db, pushes):
+    a, b, cid = _friends_dm(client, make_user, follow, "nt")
+    _token(db, b)
+    client.login(b)
+    r = client.get(f"/api/chat/conversations/{cid}/notification-settings")
+    assert r.json() == {"conversation_id": cid, "mute_messages": False, "mute_calls": False,
+                        "hide_message_previews": False, "show_notifications": True, "show_on_lock_screen": True,
+                        "preview": "name_and_message", "preview_label": "Name and message", "sound": "default",
+                        "sound_label": "Default", "vibrate": True}
+    _send(client, a, cid, "see you at 6")
+    assert pushes[-1]["title"] == a.username and pushes[-1]["body"] == "see you at 6"
+
+    client.login(b)
+    r = client.put(f"/api/chat/conversations/{cid}/notification-settings",
+                   json={"show_on_lock_screen": False, "preview": "nothing", "sound": "Chime", "vibrate": False})
+    assert r.status_code == 200
+    assert r.json()["preview"] == "nothing" and r.json()["hide_message_previews"] is True and r.json()["sound"] == "chime"
+    _send(client, a, cid, "secret plans")
+    assert pushes[-1]["title"] == "New message" and pushes[-1]["body"] == ""
+    assert pushes[-1]["data"]["show_on_lock_screen"] == "false" and pushes[-1]["data"]["sound"] == "chime"
+    assert pushes[-1]["data"]["vibrate"] == "false"
+
+    client.login(b)
+    client.put(f"/api/chat/conversations/{cid}/notification-settings", json={"preview": "name_only"})
+    _send(client, a, cid, "hidden text")
+    assert pushes[-1]["title"] == a.username and pushes[-1]["body"] == "New message"
+
+    client.login(b)
+    client.put(f"/api/chat/conversations/{cid}/notification-settings", json={"show_notifications": False})
+    count = len(pushes)
+    _send(client, a, cid, "no banner")
+    assert len(pushes) == count
+
+
+def test_notification_settings_validation_and_legacy_field(client, make_user, follow, db, pushes):
+    a, b, cid = _friends_dm(client, make_user, follow, "nv")
+    client.login(b)
+    url = f"/api/chat/conversations/{cid}/notification-settings"
+    assert client.put(url, json={"preview": "everything"}).status_code == 400
+    assert client.put(url, json={"sound": "airhorn"}).status_code == 400
+    r = client.put(url, json={"hide_message_previews": True})      # older field still works
+    assert r.json()["preview"] == "nothing"
+    _token(db, b)
+    _send(client, a, cid, "legacy")
+    assert pushes[-1]["body"] == "You received a new message"
+    client.login(make_user("nv_out"))
+    assert client.get(url).status_code == 403
+
+
+# ---------------------------------------------------------------- Shot Replays
+
+def test_shot_replays_limit_alerts_and_replay(client, make_user, follow, tmp_media, monkeypatch):
+    a, b, cid = _friends_dm(client, make_user, follow, "rp")
+    events = []
+
+    async def fake_send(user_ids, payload):
+        events.append((list(user_ids), payload))
+    monkeypatch.setattr(chat_settings.manager, "send_to_users", fake_send)
+    from app.routers import chat_routes
+    monkeypatch.setattr(chat_routes.manager, "send_to_users", fake_send)
+
+    client.login(a)
+    r = client.get(f"/api/chat/conversations/{cid}/shot-replay")
+    assert r.json()["replay_alerts"] is True and [o["label"] for o in r.json()["options"]] == ["No replays", "1 replay", "2 replays"]
+    shot = _shot(client, a, cid)
+    assert shot["is_shot"] is True
+
+    client.login(b)
+    r = client.post(f"/api/chat/messages/{shot['id']}/replay")
+    assert r.status_code == 200 and r.json() | {} == {"message": "Shot replayed", "message_id": shot["id"], "conversation_id": cid,
+                                                      "replays_used": 1, "replays_allowed": 1, "replays_left": 0}
+    assert any(p["type"] == "shot_replayed" and uids == [a.id] for uids, p in events)
+    assert client.post(f"/api/chat/messages/{shot['id']}/replay").status_code == 409     # 1 replay only
+    mine = client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]
+    assert next(m for m in mine if m["id"] == shot["id"])["replays_left"] == 0
+
+    client.login(a)                                          # sender sees "Replayed"
+    theirs = client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]
+    assert next(m for m in theirs if m["id"] == shot["id"])["is_replayed"] is True
+    assert client.post(f"/api/chat/messages/{shot['id']}/replay").status_code == 400     # own Shot
+
+    # alerts off: no event, no "Replayed"; 2 replays allowed
+    r = client.put(f"/api/chat/conversations/{cid}/shot-replay", json={"replay_allowance": 2, "replay_alerts": False})
+    assert r.json()["replay_allowance"] == 2 and r.json()["replay_alerts"] is False
+    shot2 = _shot(client, a, cid)
+    events.clear()
+    client.login(b)
+    assert client.post(f"/api/chat/messages/{shot2['id']}/replay").json()["replays_left"] == 1
+    assert not [p for _, p in events if p["type"] == "shot_replayed"]
+    client.login(a)
+    theirs = client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]
+    assert next(m for m in theirs if m["id"] == shot2["id"])["is_replayed"] is False
+
+
+def test_no_replays_and_text_messages(client, make_user, follow, tmp_media):
+    a, b, cid = _friends_dm(client, make_user, follow, "rp0")
+    client.login(a)
+    client.put(f"/api/chat/conversations/{cid}/shot-replay", json={"replay_allowance": 0})
+    shot = _shot(client, a, cid)
+    text = _send(client, a, cid, "not a shot")
+    client.login(b)
+    r = client.post(f"/api/chat/messages/{shot['id']}/replay")
+    assert r.status_code == 409 and r.json()["message"] == "This Shot can only be viewed once"
+    assert client.post(f"/api/chat/messages/{text['id']}/replay").status_code == 400
+    assert client.post("/api/chat/messages/999999/replay").status_code == 404
+    client.login(make_user("rp0_out"))
+    assert client.post(f"/api/chat/messages/{shot['id']}/replay").status_code == 403
+
+
+# ---------------------------------------------------------------- Disappearing Messages
+
+def test_disappearing_messages_screen(client, make_user, follow):
+    a, b, cid = _friends_dm(client, make_user, follow, "dm")
+    client.login(a)
+    r = client.get(f"/api/chat/conversations/{cid}/expiry")
+    assert r.json()["expiry"] == "off" and r.json()["label"] == "Off"
+    assert [o["label"] for o in r.json()["options"]] == ["Off", "24 hours", "7 days", "90 days"]
+    assert r.json()["note"].startswith("New messages sent in this chat will stay until manually deleted")
+    for value, label, seconds in (("24h", "24 hours", 86400), ("7d", "7 days", 604800), ("90d", "90 days", 7776000)):
+        r = client.put(f"/api/chat/conversations/{cid}/expiry", json={"expiry": value})
+        assert r.status_code == 200 and r.json()["label"] == label and r.json()["duration_seconds"] == seconds
+    msg = _send(client, a, cid, "goes away")
+    assert msg["expires_at"] is not None
+    r = client.put(f"/api/chat/conversations/{cid}/expiry", json={"expiry": "off"})      # Reset
+    assert r.json()["is_default"] is True
+    assert client.put(f"/api/chat/conversations/{cid}/expiry", json={"expiry": "30d"}).status_code == 400
+
+
+# ---------------------------------------------------------------- Chat theme
+
+def test_chat_theme_tint_wallpaper_photo_and_reset(client, make_user, follow, tmp_media):
+    a, b, cid = _friends_dm(client, make_user, follow, "th")
+    client.login(a)
+    url = f"/api/chat/conversations/{cid}/theme"
+    r = client.get(url)
+    assert r.json()["tint"] == {"key": "blue", "label": "Blue", "hex": "#29B6F6"} and r.json()["wallpaper"]["type"] == "default"
+    assert r.json()["is_default"] is True
+
+    r = client.put(url, json={"tint": "pink", "wallpaper": {"type": "solid"}})
+    assert r.status_code == 200 and r.json()["tint"]["key"] == "pink"
+    assert r.json()["wallpaper"]["type"] == "solid" and r.json()["wallpaper"]["solid_color"] == "#843550"
+
+    r = client.put(url, json={"wallpaper": {"type": "preset", "preset": "Mist"}})
+    assert r.json()["wallpaper"] | {} == {"type": "preset", "preset": "mist", "preset_name": "Mist", "url": None, "solid_color": None}
+    assert client.put(url, json={"wallpaper": {"type": "photo"}}).status_code == 400   # nothing uploaded yet
+
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    up = client.post(f"/api/chat/conversations/{cid}/wallpaper", files={"file": ("bg.png", io.BytesIO(png), "image/png")})
+    assert up.json()["type"] == "photo"
+    assert client.get(url).json()["wallpaper"]["url"] == up.json()["url"]
+    client.put(url, json={"wallpaper": {"type": "default"}})
+    assert client.put(url, json={"wallpaper": {"type": "photo"}}).json()["wallpaper"]["url"] == up.json()["url"]
+
+    for bad in ({"tint": "purple"}, {"wallpaper": {"type": "preset", "preset": "ocean"}},
+                {"wallpaper": {"type": "gradient"}}, {}):
+        assert client.put(url, json=bad).status_code == 400
+
+    r = client.delete(url)                                    # Reset to default
+    assert r.status_code == 200 and r.json()["is_default"] is True and r.json()["wallpaper"]["type"] == "default"
+    client.login(b)
+    assert client.get(url).json()["is_default"] is True       # per user
+    assert client.put(url, json={"theme": "ocean"}).json()["theme"] == "ocean"   # older field still accepted
+
+
+# ---------------------------------------------------------------- Text & Font
+
+def test_text_and_font(client, make_user, follow):
+    a, b, cid = _friends_dm(client, make_user, follow, "tf")
+    client.login(a)
+    url = f"/api/chat/conversations/{cid}/text-font"
+    r = client.get(url)
+    assert r.json()["font_style"] == {"key": "system", "label": "System", "family": "Sans"}
+    assert r.json()["font_size"] == {"key": "medium", "label": "Medium"} and r.json()["is_default"] is True
+    r = client.put(url, json={"font_style": "Mono", "font_size": "small"})
+    assert r.status_code == 200 and r.json()["font_style"]["key"] == "mono" and r.json()["font_size"]["label"] == "Small"
+    assert client.put(url, json={"font_size": "large"}).json()["font_style"]["key"] == "mono"   # partial update
+    for bad in ({"font_style": "comic"}, {"font_size": "huge"}, {}):
+        assert client.put(url, json=bad).status_code == 400
+    client.login(b)
+    assert client.get(url).json()["is_default"] is True
+    client.login(make_user("tf_out"))
+    assert client.get(url).status_code == 403
+
+
+# ---------------------------------------------------------------- Chat Lock
+
+def test_chat_lock_when_locked_options(client, make_user, follow, db, pushes, monkeypatch):
+    async def fake_send(user_ids, payload):
+        return None
+    monkeypatch.setattr(chat_settings.manager, "send_to_users", fake_send)
+    a, b, cid = _friends_dm(client, make_user, follow, "lo")
+    _token(db, b)
+    client.login(b)
+    url = f"/api/chat/conversations/{cid}/lock"
+    assert client.get(url).json() | {} == {"conversation_id": cid, "locked": False, "hide_from_chat_list": False,
+                                          "hide_notification_content": False, "requires_biometric": False,
+                                          "note": None, "updated_at": None}
+    assert client.put(url, json={"locked": False, "hide_from_chat_list": True}).status_code == 400
+
+    r = client.put(url, json={"locked": True, "hide_from_chat_list": False, "hide_notification_content": True})
+    assert r.json()["locked"] is True and r.json()["note"] == "You'll need your fingerprint or face to open this chat."
+    item, _ = _item(client, b, cid)
+    assert item is not None and item["is_locked"] is True    # locked but still in the list
+    assert _item(client, b, cid, filter="locked")[0] is not None
+    _send(client, a, cid, "top secret")
+    assert pushes[-1]["title"] == "New message" and pushes[-1]["body"] == ""
+    note = db.query(models.Notification).filter_by(user_id=b.id, target_id=cid).order_by(models.Notification.id.desc()).first()
+    assert note.message == "New message"
+
+    client.login(b)
+    client.put(url, json={"locked": True, "hide_from_chat_list": True})
+    assert _item(client, b, cid)[0] is None                    # now only in Locked chats
+    assert client.get(url).json()["hide_notification_content"] is True   # kept
+    r = client.put(url, json={"locked": False})
+    assert r.json()["hide_from_chat_list"] is False and r.json()["hide_notification_content"] is False
+
+
+# ---------------------------------------------------------------- Clear Saved Chat History (+ starred)
+
+def test_clear_saved_messages_only_keeps_media_and_starred(client, make_user, follow, tmp_media):
+    a, b, cid = _friends_dm(client, make_user, follow, "cs")
+    keep = _send(client, a, cid, "star me")
+    _send(client, a, cid, "plain")
+    photo = _shot(client, a, cid)
+    client.login(b)
+    assert client.post(f"/api/chat/messages/{keep['id']}/favorite").status_code == 200
+    r = client.post(f"/api/chat/conversations/{cid}/clear", json={"scope": "messages", "clear_starred": False})
+    assert r.status_code == 200
+    body = r.json()
+    assert body["scope"] == "messages" and body["media_kept_in_media_tab"] is True
+    assert body["starred_kept_count"] == 1 and body["starred_cleared_count"] == 0
+
+    msgs = client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]
+    assert [m["id"] for m in msgs] == [keep["id"]] and msgs[0]["is_starred"] is True   # starred stays
+    media = client.get(f"/api/chat/conversations/{cid}/media").json()["items"]
+    assert [m["id"] for m in media] == [photo["id"]]           # Media tab keeps photos and videos
+    fav = client.get("/api/chat/favorites", params={"conversation_id": cid}).json()
+    assert fav["total"] == 1
+
+    client.login(a)                                             # the other person keeps theirs
+    assert len(client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]) >= 4
+
+
+def test_clear_messages_and_media_and_starred(client, make_user, follow, tmp_media):
+    a, b, cid = _friends_dm(client, make_user, follow, "cs2")
+    keep = _send(client, a, cid, "star me")
+    _shot(client, a, cid)
+    client.login(b)
+    client.post(f"/api/chat/messages/{keep['id']}/favorite")
+    r = client.post(f"/api/chat/conversations/{cid}/clear", json={"scope": "messages_and_media", "clear_starred": True})
+    assert r.json()["starred_cleared_count"] == 1 and r.json()["media_kept_in_media_tab"] is False
+    assert client.get(f"/api/chat/conversations/{cid}/messages").json()["items"] == []
+    assert client.get(f"/api/chat/conversations/{cid}/media").json()["items"] == []
+    assert client.get("/api/chat/favorites", params={"conversation_id": cid}).json()["total"] == 0
+    assert client.post(f"/api/chat/conversations/{cid}/clear", json={"scope": "everything"}).status_code == 400
+    _item(client, b, cid)[0] is not None                         # chat kept
+
+
+# ---------------------------------------------------------------- Restrict
+
+def test_restrict_screen_status_and_chat_effects(client, make_user, follow, db, pushes):
+    me, them, cid = _friends_dm(client, make_user, follow, "rs")
+    _token(db, me)
+    _send(client, them, cid, "hi")
+    client.login(me)
+    url = f"/api/privacy/restrict/{them.id}"
+    assert client.get(url).json() | {} == {"user_id": them.id, "username": them.username, "is_restricted": False,
+                                          "restricted_at": None}
+    assert client.post(url).json()["is_restricted"] is True
+    assert client.get(url).json()["is_restricted"] is True
+
+    # their new messages go to Message requests, with no notification
+    count = len(pushes)
+    _send(client, them, cid, "after restrict")
+    assert len(pushes) == count
+    assert _item(client, me, cid)[0] is None
+    req, _ = _item(client, me, cid, filter="requests")
+    assert req is not None and req["request_direction"] == "incoming"
+
+    # they can't see when I've read their messages
+    client.login(me)
+    client.post(f"/api/chat/conversations/{cid}/read")
+    client.login(them)
+    msgs = client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]
+    assert all(m["status"] != "read" for m in msgs if m["sender_id"] == them.id)
+
+    # I can still message them (that accepts the request again)
+    _send(client, me, cid, "still friends")
+    assert _item(client, me, cid)[0] is not None
+    client.login(me)
+    assert client.delete(url).json()["is_restricted"] is False
+    assert client.post(f"/api/privacy/restrict/{me.id}").status_code == 400
+    assert client.get("/api/privacy/restrict/999999").status_code == 404
+
+
+# ---------------------------------------------------------------- Report
+
+def test_report_account_screen(client, make_user, db):
+    me, them = make_user("rep_me"), make_user("rep_them")
+    client.login(me)
+    r = client.get("/api/reports/reasons", params={"target_type": "user"})
+    assert r.status_code == 200
+    assert [x["label"] for x in r.json()["reasons"]] == ["Spam or scam", "Harassment or bullying", "Hate speech",
+                                                        "Nudity or sexual content", "Pretending to be someone else",
+                                                        "Something else"]
+    assert r.json()["title"] == "Why are you reporting this account?"
+    assert "impersonation" in [x["id"] for x in client.get("/api/reports/reasons").json()["reasons"]]
+
+    r = client.post("/api/reports", json={"target_type": "user", "target_id": them.id, "reason": "impersonation"})
+    assert r.status_code == 201 and r.json()["reason"] == "impersonation" and r.json()["status"] == "pending"
+    r = client.post("/api/reports", json={"target_type": "user", "target_id": them.id, "reason": "other",
+                                          "description": "Keeps sending links"})
+    assert r.status_code == 201 and r.json()["description"] == "Keeps sending links"
+    for bad in ({"target_type": "user", "target_id": them.id},
+                {"target_type": "user", "target_id": them.id, "reason": "rude"},
+                {"target_type": "user", "target_id": me.id, "reason": "spam"}):
+        assert client.post("/api/reports", json=bad).status_code == 400
+    assert client.post("/api/reports", json={"target_type": "user", "target_id": 999999, "reason": "spam"}).status_code == 404
+
+
+def test_settings_options_endpoint(client, make_user):
+    client.login(make_user("opt_user"))
+    r = client.get("/api/chat/settings/options")
+    assert r.status_code == 200
+    body = r.json()
+    assert [o["label"] for o in body["mute_durations"]] == ["Don't mute", "1 hour", "8 hours", "1 week", "Until I turn it back on"]
+    assert [o["label"] for o in body["notification_previews"]] == ["Name and message", "Name only", "Nothing"]
+    assert [o["label"] for o in body["font_sizes"]] == ["Small", "Medium", "Large"]
+    assert [o["value"] for o in body["wallpaper_presets"]] == ["aurora", "sage", "mellow", "mist", "sky"]
+    assert len(body["tints"]) == 6 and body["report_reasons"][4]["id"] == "impersonation"

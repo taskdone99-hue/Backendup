@@ -34,11 +34,19 @@ def link_filter():
 # Presence (online / last seen) — gated by "Show activity status"
 # ---------------------------------------------------------------------------
 
-def activity_status_visible_map(db: Session, user_ids: Iterable[int]) -> dict[int, bool]:
-    """user_id -> whether that user lets others see their activity status."""
+def activity_status_visible_map(db: Session, user_ids: Iterable[int], viewer_id: int | None = None) -> dict[int, bool]:
+    """user_id -> whether that user lets others see their activity status.
+    With viewer_id: people who restricted the viewer show as hidden to them
+    (Restrict: "They can't see when you're online")."""
     ids = {int(u) for u in user_ids}
     if not ids:
         return {}
+    hidden_from_viewer: set[int] = set()
+    if viewer_id is not None:
+        hidden_from_viewer = {
+            r[0] for r in db.query(models.UserRestrict.restricter_id).filter(
+                models.UserRestrict.restricted_id == viewer_id, models.UserRestrict.restricter_id.in_(ids)).all()
+        }
     rows = db.execute(
         select(
             models.UserPrivacySettings.user_id,
@@ -48,6 +56,8 @@ def activity_status_visible_map(db: Session, user_ids: Iterable[int]) -> dict[in
     result = {uid: _DEFAULT_SHOW_ACTIVITY_STATUS for uid in ids}
     for uid, show in rows:
         result[uid] = bool(show)
+    for uid in hidden_from_viewer:
+        result[uid] = False
     return result
 
 
@@ -159,7 +169,8 @@ def role_of(user_id: int, admin_ids: set[int]) -> str:
 # ---------------------------------------------------------------------------
 
 def shared_counts(
-    db: Session, conversation_id: int, sender_id: int | None = None, after_id: int = 0
+    db: Session, conversation_id: int, sender_id: int | None = None, after_id: int = 0,
+    media_after_id: int | None = None,
 ) -> tuple[int, int]:
     """(media_count, links_count) for one conversation, optionally only what
     `sender_id` sent, and only messages newer than `after_id` (history the
@@ -171,8 +182,9 @@ def shared_counts(
     ]
     if sender_id is not None:
         base.append(models.Message.sender_id == sender_id)
+    media_base = base if media_after_id is None else [*base[:2], models.Message.id > media_after_id, *base[3:]]
     media = db.execute(
-        select(func.count(models.Message.id)).where(*base, models.Message.media_url.isnot(None))
+        select(func.count(models.Message.id)).where(*media_base, models.Message.media_url.isnot(None))
     ).scalar_one()
     links = db.execute(
         select(func.count(models.Message.id)).where(*base, link_filter())
@@ -188,6 +200,13 @@ def hidden_before(participant) -> int:
     """Messages with id <= this are hidden for that participant (they
     deleted the chat). 0 = nothing hidden."""
     return int(getattr(participant, "cleared_before_message_id", None) or 0)
+
+
+def media_hidden_before(participant) -> int:
+    """Same for the Media tab / shared-media counts: Clear Saved Chat History
+    with "Saved messages only" keeps older photos and videos there."""
+    value = getattr(participant, "media_cleared_before_message_id", None)
+    return int(value) if value is not None else hidden_before(participant)
 
 
 def missing_direct_partner_ids(db, conversations, viewer_id) -> dict[int, int]:
