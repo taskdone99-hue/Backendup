@@ -4065,12 +4065,25 @@ class ExploreAccountOut(BaseModel):
     is_following: bool = False         # Follow / Following button (false when logged out)
 
 
+class ExploreAudioOut(BaseModel):
+    id: int
+    title: str | None = None
+    artist: str | None = None
+
+
 class ExploreReelOut(BaseModel):
+    content_type: str = "reel"
     id: int
     video_uid: str | None = None
     thumbnail_url: str | None = None
     video_url: str | None = None
     caption: str | None = None
+    title: str | None = None
+    hashtags: list[str] = []
+    location_name: str | None = None
+    language: str | None = None
+    audio: ExploreAudioOut | None = None
+    is_remix: bool = False
     duration_seconds: float | None = None
     created_at: datetime | None = None
     user: UserSummaryOut
@@ -4079,12 +4092,23 @@ class ExploreReelOut(BaseModel):
     comments_count: int = 0
 
 
+class ExploreMediaItemOut(BaseModel):
+    url: str
+    type: str | None = None           # image | video
+    thumbnail_url: str | None = None
+    position: int = 0
+
+
 class ExplorePostOut(BaseModel):
+    content_type: str = "post"
     id: int
-    media_url: str | None = None
+    media_url: str | None = None      # cover (first item)
     media_type: str | None = None
     media_count: int = 1
+    media: list[ExploreMediaItemOut] = []   # every carousel item, in order
     caption: str | None = None
+    hashtags: list[str] = []
+    location_name: str | None = None
     created_at: datetime | None = None
     user: UserSummaryOut
     likes_count: int = 0
@@ -4092,10 +4116,17 @@ class ExplorePostOut(BaseModel):
 
 
 class ExploreVideoOut(BaseModel):
+    content_type: str = "video"
     id: int
     video_uid: str | None = None
     title: str | None = None
+    description: str | None = None
     thumbnail_url: str | None = None
+    video_url: str | None = None
+    tags: list[str] = []
+    category: str | None = None
+    location_name: str | None = None
+    orientation: str | None = None
     duration_seconds: float | None = None
     created_at: datetime | None = None
     user: UserSummaryOut
@@ -4107,6 +4138,9 @@ class ExploreVideoOut(BaseModel):
 class ExploreSection(BaseModel):
     total: int
     has_more: bool
+    page: int = 1
+    total_pages: int = 0
+    next_page: int | None = None
     items: list
 
 

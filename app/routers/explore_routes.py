@@ -17,7 +17,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
 from sqlalchemy import String, case, cast, func, literal, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, selectinload
 
 from app import models, schemas
 from app.auth import get_current_user_optional
@@ -62,6 +62,22 @@ def _page(query, page: int, limit: int):
     return query.offset((page - 1) * limit).limit(limit)
 
 
+def _paging(total: int, page: int, limit: int) -> dict:
+    total_pages = -(-total // limit) if total else 0
+    has_more = page * limit < total
+    return {"total": total, "has_more": has_more, "page": page, "total_pages": total_pages,
+            "next_page": page + 1 if has_more else None}
+
+
+def _tag_pattern(q: str) -> str:
+    """'#Neon' or 'neon' -> pattern for hashtag / tag fields (stored without '#')."""
+    return _pattern(q.lstrip("#").strip() or q)
+
+
+def _str_list(value) -> list[str]:
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
 def _user_summary(user: models.User) -> schemas.UserSummaryOut:
     return schemas.UserSummaryOut.model_validate(user)
 
@@ -73,7 +89,8 @@ def _accounts_query(db: Session, q: str | None, viewer_id: int | None):
     query = db.query(U).filter(U.is_active.is_(True), U.is_suspended.is_(False))
     if q:
         pat = _pattern(q)
-        query = query.filter(or_(U.username.ilike(pat, escape="\\"), U.full_name.ilike(pat, escape="\\")))
+        query = query.filter(or_(U.username.ilike(pat, escape="\\"), U.full_name.ilike(pat, escape="\\"),
+                                 U.business_category.ilike(pat, escape="\\")))
     if viewer_id is not None:
         hidden = blocked_user_ids(db, viewer_id)
         if hidden:
@@ -122,7 +139,7 @@ def _accounts(db, q, sort, page, limit, viewer_id, sort_basis):
             category=category, is_verified=user.id in verified, is_private=bool(user.is_private),
             followers_count=n_followers, is_following=user.id in following,
         ))
-    return schemas.ExploreAccountsSection(total=total, has_more=page * limit < total, items=items)
+    return schemas.ExploreAccountsSection(**_paging(total, page, limit), items=items)
 
 
 # ---------------------------------------------------------------- reels
@@ -136,9 +153,15 @@ def _reels_query(db, q, since, viewer_id):
         .filter(U.is_active.is_(True), U.is_suspended.is_(False))
     )
     if q:
-        pat = _pattern(q)
-        query = query.filter(or_(R.caption.ilike(pat, escape="\\"), R.title.ilike(pat, escape="\\"),
-                                 U.username.ilike(pat, escape="\\"), U.full_name.ilike(pat, escape="\\")))
+        pat, tag = _pattern(q), _tag_pattern(q)
+        audio_match = select(models.Audio.id).where(or_(models.Audio.title.ilike(pat, escape="\\"),
+                                                        models.Audio.artist.ilike(pat, escape="\\")))
+        query = query.filter(or_(
+            R.caption.ilike(pat, escape="\\"), R.title.ilike(pat, escape="\\"),
+            cast(R.hashtags, String).ilike(tag, escape="\\"),          # hashtags
+            R.location_name.ilike(pat, escape="\\"), R.language.ilike(pat, escape="\\"),   # metadata
+            R.audio_id.in_(audio_match),                                  # sound title / artist
+            U.username.ilike(pat, escape="\\"), U.full_name.ilike(pat, escape="\\")))
     if since is not None:
         query = query.filter(R.created_at >= since)
     return query
@@ -160,12 +183,16 @@ def _reels(db, q, since, sort, page, limit, viewer_id):
         "most_liked": [_n(likes).desc(), R.created_at.desc()],
         "top": [(W_VIEW * _n(views) + W_LIKE * _n(likes) + W_COMMENT * _n(comments)).desc(), R.created_at.desc()],
     }[sort]
+    query = query.options(selectinload(R.user), selectinload(R.audio))
     rows = _page(query.order_by(*order, R.id.desc()), page, limit).all()
     items = [schemas.ExploreReelOut(
         id=r.id, video_uid=r.video_uid, thumbnail_url=r.thumbnail_url, video_url=r.video_url, caption=r.caption,
+        title=r.title, hashtags=_str_list(r.hashtags), location_name=r.location_name, language=r.language,
+        audio=schemas.ExploreAudioOut(id=r.audio.id, title=r.audio.title, artist=r.audio.artist) if r.audio else None,
+        is_remix=r.remixed_from_id is not None,
         duration_seconds=r.duration_seconds, created_at=r.created_at, user=_user_summary(r.user),
         views_count=v, likes_count=l, comments_count=c) for r, v, l, c in rows]
-    return schemas.ExploreReelsSection(total=total, has_more=page * limit < total, items=items)
+    return schemas.ExploreReelsSection(**_paging(total, page, limit), items=items)
 
 
 # ---------------------------------------------------------------- posts
@@ -177,9 +204,10 @@ def _posts_query(db, q, since, viewer_id):
     if q:
         pat = _pattern(q)
         tagged = (select(models.PostHashtag.post_id).join(models.Hashtag, models.Hashtag.id == models.PostHashtag.hashtag_id)
-                  .where(models.Hashtag.name.ilike(_pattern(q.lstrip("#")), escape="\\")))
+                  .where(models.Hashtag.name.ilike(_tag_pattern(q), escape="\\")))
         query = query.filter(or_(P.caption.ilike(pat, escape="\\"), U.username.ilike(pat, escape="\\"),
-                                 U.full_name.ilike(pat, escape="\\"), P.id.in_(tagged)))
+                                 U.full_name.ilike(pat, escape="\\"), P.id.in_(tagged),
+                                 P.location_name.ilike(pat, escape="\\")))
     if since is not None:
         query = query.filter(P.created_at >= since)
     return query
@@ -200,12 +228,29 @@ def _posts(db, q, since, sort, page, limit, viewer_id, sort_basis):
         sort_basis["posts"] = "engagement"  # posts have no view tracking
     order = {"latest": [P.created_at.desc()], "most_liked": [_n(likes).desc(), P.created_at.desc()],
              "most_viewed": [engagement, P.created_at.desc()], "top": [engagement, P.created_at.desc()]}[sort]
-    rows = _page(query.order_by(*order, P.id.desc()), page, limit).all()
-    items = [schemas.ExplorePostOut(
-        id=p.id, media_url=p.media_url, media_type=getattr(p.media_type, "value", p.media_type),
-        media_count=max(1, m), caption=p.caption, created_at=p.created_at, user=_user_summary(p.user),
-        likes_count=l, comments_count=c) for p, l, c, m in rows]
-    return schemas.ExplorePostsSection(total=total, has_more=page * limit < total, items=items)
+    rows = _page(query.options(selectinload(P.user)).order_by(*order, P.id.desc()), page, limit).all()
+    ids = [p.id for p, *_ in rows]
+    media: dict[int, list] = {}
+    tags: dict[int, list[str]] = {}
+    if ids:
+        for row in db.query(M).filter(M.post_id.in_(ids)).order_by(M.post_id, M.position, M.id).all():
+            media.setdefault(row.post_id, []).append(schemas.ExploreMediaItemOut(
+                url=row.media_url, type=getattr(row.media_type, "value", row.media_type),
+                thumbnail_url=row.thumbnail_url, position=row.position or 0))
+        for post_id, name in (db.query(models.PostHashtag.post_id, models.Hashtag.name)
+                              .join(models.Hashtag, models.Hashtag.id == models.PostHashtag.hashtag_id)
+                              .filter(models.PostHashtag.post_id.in_(ids)).order_by(models.Hashtag.name).all()):
+            tags.setdefault(post_id, []).append(name)
+    items = []
+    for p, l, c, m in rows:
+        p_type = getattr(p.media_type, "value", p.media_type)
+        # single-media posts keep their file on the post row only
+        p_media = media.get(p.id) or ([schemas.ExploreMediaItemOut(url=p.media_url, type=p_type)] if p.media_url else [])
+        items.append(schemas.ExplorePostOut(
+            id=p.id, media_url=p.media_url, media_type=p_type, media_count=max(1, m), media=p_media,
+            caption=p.caption, hashtags=tags.get(p.id, []), location_name=p.location_name,
+            created_at=p.created_at, user=_user_summary(p.user), likes_count=l, comments_count=c))
+    return schemas.ExplorePostsSection(**_paging(total, page, limit), items=items)
 
 
 # ---------------------------------------------------------------- long videos
@@ -218,8 +263,10 @@ def _videos_query(db, q, since, viewer_id):
     if q:
         pat = _pattern(q)
         query = query.filter(or_(Vd.title.ilike(pat, escape="\\"), Vd.description.ilike(pat, escape="\\"),
-                                 cast(Vd.tags, String).ilike(pat, escape="\\"), U.username.ilike(pat, escape="\\"),
-                                 U.full_name.ilike(pat, escape="\\")))
+                                 cast(Vd.tags, String).ilike(_tag_pattern(q), escape="\\"),
+                                 Vd.category.ilike(pat, escape="\\"), Vd.location_name.ilike(pat, escape="\\"),
+                                 Vd.location.ilike(pat, escape="\\"),
+                                 U.username.ilike(pat, escape="\\"), U.full_name.ilike(pat, escape="\\")))
     if since is not None:
         query = query.filter(Vd.created_at >= since)
     return query
@@ -241,15 +288,39 @@ def _videos(db, q, since, sort, page, limit, viewer_id):
         "most_liked": [_n(likes).desc(), Vd.created_at.desc()],
         "top": [(W_VIEW * _n(views) + W_LIKE * _n(likes) + W_COMMENT * _n(comments)).desc(), Vd.created_at.desc()],
     }[sort]
-    rows = _page(query.order_by(*order, Vd.id.desc()), page, limit).all()
+    rows = _page(query.options(selectinload(Vd.user)).order_by(*order, Vd.id.desc()), page, limit).all()
     items = [schemas.ExploreVideoOut(
-        id=v.id, video_uid=v.video_uid, title=v.title, thumbnail_url=v.thumbnail_url,
+        id=v.id, video_uid=v.video_uid, title=v.title, description=v.description, thumbnail_url=v.thumbnail_url,
+        video_url=v.video_url, tags=_str_list(v.tags), category=v.category,
+        location_name=v.location_name or v.location, orientation=v.orientation,
         duration_seconds=v.duration_seconds, created_at=v.created_at, user=_user_summary(v.user),
         views_count=nv, likes_count=nl, comments_count=nc) for v, nv, nl, nc in rows]
-    return schemas.ExploreVideosSection(total=total, has_more=page * limit < total, items=items)
+    return schemas.ExploreVideosSection(**_paging(total, page, limit), items=items)
 
 
 # ---------------------------------------------------------------- endpoint
+
+FILTER_OPTIONS = {
+    "tabs": [{"value": "all", "label": "All"}, {"value": "accounts", "label": "Accounts"},
+             {"value": "videos", "label": "Videos"}, {"value": "posts", "label": "Posts"},
+             {"value": "reels", "label": "Reels"}],
+    "sort": [{"value": "top", "label": "Top"}, {"value": "most_viewed", "label": "Most Viewed"},
+             {"value": "most_liked", "label": "Most Liked"}, {"value": "latest", "label": "Latest"}],
+    "upload_time": [{"value": "all_time", "label": "All Time"}, {"value": "today", "label": "Today"},
+                    {"value": "week", "label": "Week"}, {"value": "month", "label": "Month"},
+                    {"value": "year", "label": "Year"}],
+    "defaults": {"tab": "all", "sort": "top", "upload_time": "all_time", "limit": 20},
+    "max_limit": 50,
+}
+
+
+@router.get("/filters")
+def explore_filters():
+    """Options for the Explore Filter & Sort sheet (labels as shown in the
+    app). Apply them with GET /api/explore/search?sort=...&upload_time=...;
+    leave q empty to browse Explore with just the filters."""
+    return FILTER_OPTIONS
+
 
 @router.get("/search", response_model=schemas.ExploreSearchResponse)
 def explore_search(
