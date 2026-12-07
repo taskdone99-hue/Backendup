@@ -87,11 +87,20 @@ def _conversation_participant_ids(db: Session, conversation_id: int) -> list[int
 
 
 def _reject_if_blocked_in_conversation(db: Session, conversation_id: int, sender_id: int) -> None:
-    """A block, in either direction, between the sender and any other
-    participant stops the message — same rule as content_routes.is_blocked,
-    applied here rather than at conversation-creation time so it also
-    covers a block that happens *after* a thread already exists (an
-    existing group chat with a later-blocked member, for instance)."""
+    """1:1 chats: a block, in either direction, between the two people stops
+    the message — same rule as content_routes.is_blocked, applied here rather
+    than at conversation-creation time so it also covers a block that
+    happens *after* the thread exists.
+
+    Group chats: a block between two members does NOT stop either of them
+    posting to the group (it used to: one block silenced both members for
+    everyone, while admins - who can't add people blocked with them - were
+    never affected). Being a participant is what allows sending; the block
+    is still respected for notifications (see _create_and_dispatch_message)
+    and everywhere else in the app."""
+    conversation = db.get(models.Conversation, conversation_id)
+    if conversation is not None and conversation.is_group:
+        return
     other_ids = [uid for uid in _conversation_participant_ids(db, conversation_id) if uid != sender_id]
     for uid in other_ids:
         if is_blocked(db, sender_id, uid):
@@ -1698,7 +1707,13 @@ async def _create_and_dispatch_message(
     # (the thread itself is unaffected) — muting only suppresses the
     # Notification row + push below, same as Instagram's "mute
     # notifications for this chat".
-    notify_ids = [uid for uid in offline_ids if not is_conversation_muted(db, uid, conversation_id)]
+    notify_ids = [
+        uid for uid in offline_ids
+        if not is_conversation_muted(db, uid, conversation_id)
+        # group chats: no message notification between two members who have
+        # blocked each other (the message itself still reaches the group)
+        and not is_blocked(db, current_user.id, uid)
+    ]
     for uid in notify_ids:
         await notify_user(
             db,

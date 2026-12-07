@@ -1349,6 +1349,23 @@ def get_reel_by_uid(
     return _to_reel_detail(db, reel, viewer_id)
 
 
+def _validate_collaborator_ids(db: Session, owner: models.User, ids: list[int]) -> list[int]:
+    """Collaborators must exist, not be the creator, and have no block with
+    the creator either way (shown as not found). Returns ids de-duplicated."""
+    ids = list(dict.fromkeys(ids))
+    if len(ids) > MAX_REMIX_COLLABORATORS:
+        raise HTTPException(status_code=400, detail=f"A maximum of {MAX_REMIX_COLLABORATORS} collaborators is allowed")
+    if owner.id in ids:
+        raise HTTPException(status_code=400, detail="The creator doesn't need to be added as a collaborator")
+    if ids:
+        found = {u.id for u in db.query(models.User.id).filter(
+            models.User.id.in_(ids), models.User.is_active.is_(True)).all()}
+        for uid in ids:
+            if uid not in found or is_blocked(db, owner.id, uid):
+                raise HTTPException(status_code=404, detail=f"User not found: {uid}")
+    return ids
+
+
 def _apply_reel_updates(
     db: Session, reel: models.Reel, updates: dict, current_user: models.User
 ) -> list:
@@ -1410,8 +1427,16 @@ def _apply_reel_updates(
     if "editor_state" in updates:
         reel.editor_state = editor_state_service.check_object(updates["editor_state"])
 
-    if "location" in updates:
-        location = updates["location"]
+    if updates.get("location_id") is not None:
+        loc_row = db.get(models.Location, updates["location_id"])
+        if loc_row is None:
+            raise HTTPException(status_code=404, detail=f"Location {updates['location_id']} not found")
+        reel.location_name = loc_row.name
+        reel.location_latitude = loc_row.latitude
+        reel.location_longitude = loc_row.longitude
+        reel.location_id = loc_row.id
+    elif "location" in updates or "location_id" in updates:
+        location = updates.get("location")
         if location is None:
             reel.location_name = None
             reel.location_latitude = None
@@ -1421,8 +1446,13 @@ def _apply_reel_updates(
             loc_row = find_or_create_location(
                 db,
                 name=location["name"],
+                address=location.get("address"),
+                city=location.get("city"),
+                state=location.get("state"),
+                country=location.get("country"),
                 latitude=location.get("latitude"),
                 longitude=location.get("longitude"),
+                place_id=location.get("place_id"),
             )
             reel.location_name = loc_row.name
             reel.location_latitude = loc_row.latitude
@@ -1441,6 +1471,24 @@ def _apply_reel_updates(
         )
         for uid in set(existing) - set(ids):
             db.delete(existing[uid])
+
+    if updates.get("collaborator_user_ids") is not None:
+        ids = _validate_collaborator_ids(db, reel.user or current_user, updates["collaborator_user_ids"])
+        current = {
+            row.user_id: row
+            for row in db.query(models.ReelCollaborator).filter(models.ReelCollaborator.reel_id == reel.id).all()
+        }
+        removed = set(current) - set(ids)
+        if removed and db.query(models.ReelRevenueShare.id).filter(
+            models.ReelRevenueShare.reel_id == reel.id, models.ReelRevenueShare.user_id.in_(removed)
+        ).first() is not None:
+            # revenue shares are never deleted implicitly
+            raise HTTPException(status_code=409, detail="Update the revenue split before removing a collaborator who has a share")
+        for uid in ids:
+            if uid not in current:
+                db.add(models.ReelCollaborator(reel_id=reel.id, user_id=uid))
+        for uid in removed:
+            db.delete(current[uid])
 
     return new_tags
 
@@ -1470,6 +1518,13 @@ async def update_reel(
 
     db.commit()
     await tag_service.notify_new_tags(db, "reel", reel.id, current_user, new_tags)
+    if "caption" in updates and (reel.upload_status or "PUBLISHED").upper() == "PUBLISHED":
+        # @mentions in an edited caption are recorded + notified (newly mentioned only)
+        for user in sync_mentions(db, models.MentionTargetType.reel, reel.id, reel.caption, current_user.id):
+            await notify_user(
+                db, user_id=user.id, actor=current_user, notif_type=models.NotificationType.mention,
+                message=f"{current_user.username} mentioned you in a reel", target_type="reel", target_id=reel.id,
+            )
     db.refresh(reel)
     return _to_reel_detail(db, reel, current_user.id)
 
@@ -1738,19 +1793,8 @@ def _validate_remix_details(
         # The remix doesn't exist yet, so only its owner matters for visibility.
         tag_service.assert_can_tag(db, current_user, "reel", SimpleNamespace(user=current_user), tag_ids)
 
-    collaborator_ids = _form_id_list(raw.get("collaborator_user_ids"), "collaborator_user_ids")
-    if len(collaborator_ids) > MAX_REMIX_COLLABORATORS:
-        raise HTTPException(status_code=400, detail=f"A maximum of {MAX_REMIX_COLLABORATORS} collaborators is allowed")
-    if current_user.id in collaborator_ids:
-        raise HTTPException(status_code=400, detail="The creator doesn't need to be added as a collaborator")
-    if collaborator_ids:
-        found = {u.id for u in db.query(models.User.id).filter(models.User.id.in_(collaborator_ids)).all()}
-        missing = [uid for uid in collaborator_ids if uid not in found]
-        if missing:
-            raise HTTPException(status_code=404, detail=f"User not found: {missing[0]}")
-        for uid in collaborator_ids:
-            if is_blocked(db, current_user.id, uid):
-                raise HTTPException(status_code=404, detail=f"User not found: {uid}")
+    collaborator_ids = _validate_collaborator_ids(
+        db, current_user, _form_id_list(raw.get("collaborator_user_ids"), "collaborator_user_ids"))
 
     location_id = None
     if "location_id" in raw:

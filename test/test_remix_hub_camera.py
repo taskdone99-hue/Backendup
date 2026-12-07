@@ -453,3 +453,77 @@ def test_put_reel_edit_info_unchanged_after_refactor(client, make_user, original
     assert r.status_code == 200, r.text
     assert r.json()["caption"] == "after #new" and r.json()["location_name"] == "Pune"
     assert r.json()["comments_enabled"] is False
+
+
+# ------------------------------------------------------------------ editing the remix later (existing PUT APIs)
+
+def test_put_metadata_replaces_collaborators_and_sets_location_by_id(client, make_user, original, db):
+    me, c1, c2 = make_user("ed_me"), make_user("ed_c1"), make_user("ed_c2")
+    client.login(me)
+    remix = _remix(client, original, caption="v1", collaborator_user_ids=str(c1.id)).json()
+    loc = models.Location(name="Lalbagh", city="Bengaluru", country="India")
+    db.add(loc); db.commit()
+
+    r = client.put(f"/api/reels/uid/{remix['video_uid']}/metadata",
+                   json={"collaborator_user_ids": [c2.id], "location_id": loc.id})
+    assert r.status_code == 200, r.text
+    assert [c["user"]["id"] for c in r.json()["collaborators"]] == [c2.id]
+    assert r.json()["location"]["id"] == loc.id and r.json()["location_name"] == "Lalbagh"
+
+    r = client.put(f"/api/reels/{remix['id']}", json={"collaborator_user_ids": [], "location_id": None})
+    assert r.json()["collaborators"] == [] and r.json()["location"] is None
+    assert r.json()["caption"] == "v1"   # untouched fields stay
+
+
+def test_put_location_with_details(client, make_user, original):
+    client.login(make_user("ed_loc"))
+    remix = _remix(client, original).json()
+    r = client.put(f"/api/reels/{remix['id']}", json={"location": {
+        "name": "Cubbon Park", "city": "Bengaluru", "country": "India", "place_id": "gp_123",
+        "latitude": 12.97, "longitude": 77.59}})
+    assert r.status_code == 200, r.text
+    assert r.json()["location"]["city"] == "Bengaluru" and r.json()["location"]["place_id"] == "gp_123"
+
+
+@pytest.mark.parametrize("payload,status", [
+    ({"collaborator_user_ids": [999999]}, 404),
+    ({"location_id": 999999}, 404),
+    ({"collaborator_user_ids": list(range(1, 13))}, 400),
+    ({"location": {"name": "X", "latitude": 100}}, 400),
+])
+def test_put_metadata_validation(client, make_user, original, payload, status):
+    client.login(make_user(f"ed_bad_{status}_{len(str(payload))}"))
+    remix = _remix(client, original).json()
+    assert client.put(f"/api/reels/{remix['id']}", json=payload).status_code == status
+
+
+def test_put_self_as_collaborator_rejected(client, make_user, original):
+    me = make_user("ed_self")
+    client.login(me)
+    remix = _remix(client, original).json()
+    assert client.put(f"/api/reels/{remix['id']}", json={"collaborator_user_ids": [me.id]}).status_code == 400
+
+
+def test_removing_collaborator_with_revenue_share_is_409(client, make_user, original, db):
+    me, c1 = make_user("ed_rev"), make_user("ed_rev_c")
+    client.login(me)
+    remix = _remix(client, original, collaborator_user_ids=str(c1.id)).json()
+    db.add(models.ReelRevenueShare(reel_id=remix["id"], user_id=c1.id, percentage=30)); db.commit()
+    r = client.put(f"/api/reels/{remix['id']}", json={"collaborator_user_ids": []})
+    assert r.status_code == 409
+    assert db.query(models.ReelCollaborator).filter_by(reel_id=remix["id"]).count() == 1
+
+
+def test_editing_caption_records_and_notifies_mentions(client, make_user, original, db, follow):
+    me, friend = make_user("ed_men"), make_user("ed_men_f")
+    follow(friend, me)
+    client.login(me)
+    remix = _remix(client, original, caption="no mentions yet").json()
+    r = client.put(f"/api/reels/{remix['id']}", json={"caption": "now with @ed_men_f"})
+    assert r.status_code == 200
+    n = db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention,
+                                                target_id=remix["id"]).count()
+    assert n == 1
+    client.put(f"/api/reels/{remix['id']}", json={"caption": "still @ed_men_f"})   # not notified twice
+    assert db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention,
+                                                   target_id=remix["id"]).count() == 1

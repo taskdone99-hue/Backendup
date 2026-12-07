@@ -642,3 +642,76 @@ def test_streak_dashboard_status_all_includes_broken(client, make_user, db, foll
     broken = client.get("/api/chat/streaks", params={"status": "all"}).json()["streaks"]
     assert len(broken) == 1 and broken[0]["is_active"] is False and broken[0]["days"] == 0
     assert broken[0]["longest_days"] == 1
+
+
+# ---------------------------------------------------------------- group send: regular members
+
+def _try_send(client, user, cid, text):
+    client.login(user)
+    return client.post(f"/api/chat/conversations/{cid}/messages", json={"content": text})
+
+
+def test_regular_members_can_send_in_group(client, make_user):
+    admin, m1, m2 = make_user("gs_admin"), make_user("gs_m1", is_private=True), make_user("gs_m2")
+    gid = _group(client, admin, [m1, m2])
+    late = make_user("gs_late", is_private=True)
+    client.login(admin)
+    assert client.post(f"/api/chat/conversations/{gid}/members", json={"user_ids": [late.id]}).status_code == 200
+    for u in (admin, m1, m2, late):
+        r = _try_send(client, u, gid, f"hi from {u.username}")
+        assert r.status_code == 201, (u.username, r.text)
+    client.login(m2)
+    msgs = client.get(f"/api/chat/conversations/{gid}/messages").json()["items"]
+    assert {m["sender_id"] for m in msgs} >= {admin.id, m1.id, m2.id, late.id}
+
+
+def test_block_between_two_members_does_not_silence_them_in_group(client, make_user, db):
+    """Regression: one block between two regular members used to return 403
+    "Can't send messages in this conversation" to both of them."""
+    admin, b, c = make_user("gb_admin"), make_user("gb_b"), make_user("gb_c")
+    gid = _group(client, admin, [b, c])
+    db.add(models.UserBlock(blocker_id=c.id, blocked_id=b.id)); db.commit()
+
+    assert _try_send(client, b, gid, "from b").status_code == 201
+    assert _try_send(client, c, gid, "from c").status_code == 201
+    client.login(b)
+    r = client.post(f"/api/chat/conversations/{gid}/media",
+                    files={"file": ("a.jpg", b"\xff\xd8\xff" + b"0" * 64, "image/jpeg")})
+    assert r.status_code == 201, r.text
+    # no message notification between the blocked pair; the admin still gets one
+    notes = db.query(models.Notification).filter_by(type=models.NotificationType.message,
+                                                    target_type="conversation", target_id=gid)
+    assert notes.filter_by(user_id=c.id, actor_id=b.id).count() == 0
+    assert notes.filter_by(user_id=admin.id, actor_id=b.id).count() >= 1
+
+
+def test_direct_chat_block_still_stops_messages(client, make_user, follow, db):
+    a, b = make_user("gd2_a"), make_user("gd2_b")
+    follow(a, b); follow(b, a)
+    cid = _dm(client, a, b)
+    db.add(models.UserBlock(blocker_id=b.id, blocked_id=a.id)); db.commit()
+    r = _try_send(client, a, cid, "hello?")
+    assert r.status_code == 403 and r.json()["message"] == "Can't send messages in this conversation"
+
+
+def test_removed_or_left_member_and_outsider_cannot_send(client, make_user):
+    admin, m1, m2, outsider = make_user("gr_admin"), make_user("gr_m1"), make_user("gr_m2"), make_user("gr_out")
+    gid = _group(client, admin, [m1, m2])
+    client.login(admin)
+    assert client.delete(f"/api/chat/conversations/{gid}/members/{m1.id}").status_code == 200
+    client.login(m2)
+    assert client.delete(f"/api/chat/conversations/{gid}").status_code == 200   # leaves
+    for u in (m1, m2, outsider):
+        r = _try_send(client, u, gid, "let me in")
+        assert r.status_code == 403 and "not a participant" in r.json()["message"]
+
+
+def test_pending_group_member_send_accepts(client, make_user, db):
+    admin, m1, m2 = make_user("gp_admin"), make_user("gp_m1"), make_user("gp_m2")
+    gid = _group(client, admin, [m1, m2])
+    row = db.query(models.ConversationParticipant).filter_by(conversation_id=gid, user_id=m1.id).first()
+    row.status = models.ParticipantStatus.pending   # e.g. legacy data
+    db.commit()
+    assert _try_send(client, m1, gid, "hi").status_code == 201
+    db.refresh(row)
+    assert row.status == models.ParticipantStatus.accepted

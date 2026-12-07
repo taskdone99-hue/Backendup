@@ -899,6 +899,16 @@ class PostUpdate(BaseModel):
         return v.strip() if v is not None else v
 
 
+class ReelLocationIn(LocationIn):
+    """Reel location: LocationIn plus the optional detail fields the caption
+    screen's location picker has (posts keep using plain LocationIn)."""
+    address: str | None = Field(default=None, max_length=500)
+    city: str | None = Field(default=None, max_length=100)
+    state: str | None = Field(default=None, max_length=100)
+    country: str | None = Field(default=None, max_length=100)
+    place_id: str | None = Field(default=None, max_length=255)
+
+
 class ReelUpdate(BaseModel):
     """Update editable Reel information. Omitted fields remain unchanged."""
     caption: str | None = Field(default=None, max_length=2200)
@@ -906,7 +916,11 @@ class ReelUpdate(BaseModel):
     source: str | None = Field(default=None, pattern="^(gallery|camera)$")
     audio_id: int | None = Field(default=None, ge=1)
     tag_user_ids: list[int] | None = None
-    location: LocationIn | None = None
+    # Full replace of the credited collaborators ([] removes them all).
+    collaborator_user_ids: list[int] | None = Field(default=None, max_length=10)
+    location: ReelLocationIn | None = None
+    # A saved location (from location search / POST /api/locations); null clears.
+    location_id: int | None = Field(default=None, ge=1)
     language: str | None = Field(default=None, max_length=50)
     hashtags: list[str] | None = Field(default=None, max_length=30)
     ai_generated: bool | None = None
