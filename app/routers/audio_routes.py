@@ -308,7 +308,7 @@ def get_reels_using_audio(
     """Reels that use this sound (the Audio & Remixes grid) — respects the
     same blocked/private-account visibility rules as the main reels feed.
     Each item carries plays_count, is_original_audio and the remix layout
-    (side_by_side / pip / top_bottom / sequence) for the tile label.
+    (pip / top_bottom / sequence) for the tile label.
     For the hub grid call ?sort=popular&include_original=true."""
     audio = _get_audio_or_404(db, audio_id)
     viewer_id = current_user.id if current_user else None

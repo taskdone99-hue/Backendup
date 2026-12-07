@@ -787,7 +787,7 @@ class Reel(Base):
     # Remix camera metadata (NULL on reels that aren't remixes). Allowed
     # values live in app/services/remix_service.py (REMIX_LAYOUTS / _SPEEDS /
     # _FILTERS) and are returned to the camera in the audio's remix_options.
-    remix_layout = Column(String(20), nullable=True)   # side_by_side | pip | top_bottom | sequence
+    remix_layout = Column(String(20), nullable=True)   # pip | top_bottom | sequence
     remix_speed = Column(Float, nullable=True)         # 0.5 | 1 | 2
     remix_filter = Column(String(20), nullable=True)   # natural | warm | neon | raw
     audio_start_seconds = Column(Float, nullable=True) # where in the audio the clip starts

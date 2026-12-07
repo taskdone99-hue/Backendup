@@ -4031,3 +4031,105 @@ class CommentDMFlowExecutionList(BaseModel):
     limit: int
     offset: int
     items: list[CommentDMFlowExecutionOut]
+
+
+# ==========================================================================
+# Explore search (Explore screen: tabs All / Accounts / Videos / Posts /
+# Reels, Filter & Sort sheet). GET /api/explore/search
+# ==========================================================================
+
+class ExploreAccountOut(BaseModel):
+    id: int
+    username: str
+    full_name: str | None = None
+    avatar_url: str | None = None
+    category: str | None = None        # "Street & Neon" line (content category / business category)
+    is_verified: bool = False          # approved KPP (creator partner) application
+    is_private: bool = False
+    followers_count: int = 0
+    is_following: bool = False         # Follow / Following button (false when logged out)
+
+
+class ExploreReelOut(BaseModel):
+    id: int
+    video_uid: str | None = None
+    thumbnail_url: str | None = None
+    video_url: str | None = None
+    caption: str | None = None
+    duration_seconds: float | None = None
+    created_at: datetime | None = None
+    user: UserSummaryOut
+    views_count: int = 0
+    likes_count: int = 0
+    comments_count: int = 0
+
+
+class ExplorePostOut(BaseModel):
+    id: int
+    media_url: str | None = None
+    media_type: str | None = None
+    media_count: int = 1
+    caption: str | None = None
+    created_at: datetime | None = None
+    user: UserSummaryOut
+    likes_count: int = 0
+    comments_count: int = 0
+
+
+class ExploreVideoOut(BaseModel):
+    id: int
+    video_uid: str | None = None
+    title: str | None = None
+    thumbnail_url: str | None = None
+    duration_seconds: float | None = None
+    created_at: datetime | None = None
+    user: UserSummaryOut
+    views_count: int = 0
+    likes_count: int = 0
+    comments_count: int = 0
+
+
+class ExploreSection(BaseModel):
+    total: int
+    has_more: bool
+    items: list
+
+
+class ExploreAccountsSection(ExploreSection):
+    items: list[ExploreAccountOut]
+
+
+class ExploreReelsSection(ExploreSection):
+    items: list[ExploreReelOut]
+
+
+class ExplorePostsSection(ExploreSection):
+    items: list[ExplorePostOut]
+
+
+class ExploreVideosSection(ExploreSection):
+    items: list[ExploreVideoOut]
+
+
+class ExploreCounts(BaseModel):
+    accounts: int = 0
+    videos: int = 0
+    posts: int = 0
+    reels: int = 0
+
+
+class ExploreSearchResponse(BaseModel):
+    query: str | None = None
+    tab: str
+    sort: str
+    upload_time: str
+    page: int
+    limit: int
+    counts: ExploreCounts                 # matches per tab, with the same filters
+    # what each section was ordered by, when it differs from `sort`
+    # (e.g. posts have no view tracking, so most_viewed orders posts by engagement)
+    sort_basis: dict[str, str] = {}
+    accounts: ExploreAccountsSection | None = None
+    videos: ExploreVideosSection | None = None
+    posts: ExplorePostsSection | None = None
+    reels: ExploreReelsSection | None = None

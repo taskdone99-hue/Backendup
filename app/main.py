@@ -11,6 +11,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from app.database import Base, engine
 from app.schema_sync import sync_schema
 from app.routers import (
+    explore_routes,
     auth_routes,
     user_routes,
     privacy_routes,
@@ -216,3 +217,4 @@ def health_check():
 
 app.include_router(kpp_analytics_routes.router)
 app.include_router(upload_uid_settings_routes.router)
+app.include_router(explore_routes.router)

@@ -21,10 +21,12 @@ from app.services import media_service
 
 logger = logging.getLogger(__name__)
 
-REMIX_LAYOUTS = ("side_by_side", "pip", "top_bottom", "sequence")
+# Officially supported remix layouts. side_by_side was removed (not approved):
+# new remixes can't use it; reels already stored with it are left unchanged.
+REMIX_LAYOUTS = ("pip", "top_bottom", "sequence")
 REMIX_SPEEDS = (0.5, 1.0, 2.0)
 REMIX_FILTERS = ("natural", "warm", "neon", "raw")
-DEFAULT_LAYOUT, DEFAULT_SPEED, DEFAULT_FILTER = "side_by_side", 1.0, "natural"
+DEFAULT_LAYOUT, DEFAULT_SPEED, DEFAULT_FILTER = "pip", 1.0, "natural"
 WAVEFORM_BARS = 48
 # a recorded clip may run this much past the track (encoder padding)
 DURATION_TOLERANCE_SECONDS = 1.0
