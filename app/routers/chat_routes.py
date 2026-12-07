@@ -471,6 +471,15 @@ def _build_conversation_outs(
     today = chat_streak_service.streak_day()
 
     items: list[schemas.ConversationOut] = []
+    locked_ids: set[int] = set()
+    if viewer_id is not None and conversations:
+        locked_ids = {
+            r[0] for r in db.query(models.ConversationThemePreference.conversation_id).filter(
+                models.ConversationThemePreference.user_id == viewer_id,
+                models.ConversationThemePreference.is_locked.is_(True),
+                models.ConversationThemePreference.conversation_id.in_([c.id for c in conversations]),
+            ).all()
+        }
     for conversation in conversations:
         admin_ids = (
             chat_read_service.effective_admin_ids(conversation.participants)
@@ -559,6 +568,7 @@ def _build_conversation_outs(
             ),
             other_participant=other,
             is_request=request["direction"] == "incoming",
+            is_locked=conversation.id in locked_ids,
             last_message_at=last_message.created_at if last_message is not None else None,
             streak=streak_out,
             other_participant_status=other_status,
@@ -841,7 +851,7 @@ def create_conversation(
     return out
 
 
-ConversationFilter = Literal["all", "unread", "requests", "direct", "groups"]
+ConversationFilter = Literal["all", "unread", "requests", "direct", "groups", "locked"]
 RequestDirection = Literal["incoming", "outgoing", "all"]
 _DIRECTION_HELP = (
     "Only with requests: incoming = requests sent to you (default, the Requests tab); "
@@ -907,7 +917,21 @@ def _chat_list_query(viewer_id: int, filter: str = "all", direction: str = "inco
     # ...and an old broken chat whose person you already have a working chat
     # with (conversation 12 next to 13) is a stale duplicate: leave it out.
     base = base.where(not_(chat_read_service.superseded_lonely_clause(models.Conversation.id, viewer_id)))
-    if filter == "requests":
+    # Chat Lock: chats you locked only show under filter=locked (on every
+    # device - the lock is stored server-side).
+    pref = aliased(models.ConversationThemePreference)
+    locked = (
+        select(pref.id)
+        .where(pref.conversation_id == models.Conversation.id, pref.user_id == viewer_id, pref.is_locked.is_(True))
+        .exists()
+    )
+    if filter == "locked":
+        base = base.where(locked)
+    else:
+        base = base.where(not_(locked))
+    if filter == "locked":
+        pass
+    elif filter == "requests":
         outgoing = _outgoing_request_clause(me)
         base = base.where({"incoming": pending, "outgoing": outgoing, "all": or_(pending, outgoing)}[direction])
     else:

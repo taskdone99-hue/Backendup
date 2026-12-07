@@ -235,3 +235,225 @@ def test_conversations_list_always_returns_counts(client, make_user, follow):
         assert isinstance(body["unread_conversations_count"], int), params
     _, body = _item(client, a, cid)
     assert body["unread_conversations_count"] == 1
+
+
+# ==========================================================================
+# Chat settings: shot replay, wallpaper, media visibility, lock, encryption
+# verify, export, clear history.
+# ==========================================================================
+import base64
+import io
+import json
+import zipfile
+
+import pytest
+
+from app.routers import chat_conversation_settings_routes as chat_settings
+from app.services import media_service
+
+
+def _friends_dm(client, make_user, follow, prefix):
+    a, b = make_user(f"{prefix}_a"), make_user(f"{prefix}_b")
+    follow(a, b); follow(b, a)
+    return a, b, _dm(client, a, b)
+
+
+@pytest.fixture()
+def tmp_media(tmp_path, monkeypatch):
+    """Uploads and exports go to a temp dir, never the project's static folder."""
+    monkeypatch.setattr(media_service, "STATIC_ROOT", tmp_path / "static")
+    monkeypatch.setattr(chat_settings, "CHAT_EXPORT_DIR", tmp_path / "exports")
+    return tmp_path
+
+
+def test_shot_replay_default_update_and_validation(client, make_user, follow):
+    a, b, cid = _friends_dm(client, make_user, follow, "sr")
+    client.login(a)
+    r = client.get(f"/api/chat/conversations/{cid}/shot-replay")
+    assert r.status_code == 200
+    assert r.json()["replay_allowance"] == 1 and r.json()["is_default"] is True and r.json()["max_allowed"] == 5
+
+    r = client.put(f"/api/chat/conversations/{cid}/shot-replay", json={"replay_allowance": 3})
+    assert r.status_code == 200 and r.json()["replay_allowance"] == 3 and r.json()["updated_by"] == a.id
+
+    client.login(b)  # shared per chat
+    assert client.get(f"/api/chat/conversations/{cid}/shot-replay").json()["replay_allowance"] == 3
+    for bad in (-1, 6, "x"):
+        assert client.put(f"/api/chat/conversations/{cid}/shot-replay", json={"replay_allowance": bad}).status_code == 400
+    assert client.put(f"/api/chat/conversations/{cid}/shot-replay", json={}).status_code == 400
+
+    outsider = make_user("sr_out")
+    client.login(outsider)
+    assert client.get(f"/api/chat/conversations/{cid}/shot-replay").status_code == 403
+
+
+def test_wallpaper_presets_select_upload_and_remove(client, make_user, follow, tmp_media):
+    a, b, cid = _friends_dm(client, make_user, follow, "wp")
+    client.login(a)
+    presets = client.get("/api/chat/wallpapers").json()["items"]
+    assert {"key": "ocean", "name": "Ocean"} in presets
+    assert client.get(f"/api/chat/conversations/{cid}/wallpaper").json()["type"] == "none"
+
+    r = client.put(f"/api/chat/conversations/{cid}/wallpaper", json={"preset": "Ocean"})
+    assert r.status_code == 200 and r.json()["type"] == "preset" and r.json()["preset"] == "ocean"
+    assert client.put(f"/api/chat/conversations/{cid}/wallpaper", json={"preset": "nope"}).status_code == 400
+
+    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    r = client.post(f"/api/chat/conversations/{cid}/wallpaper", files={"file": ("bg.png", io.BytesIO(png), "image/png")})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["type"] == "custom" and "/static/chat_wallpapers/" in body["url"] and body["preset"] is None
+    assert (tmp_media / "static" / body["url"].split("/static/")[1]).exists()
+
+    r = client.post(f"/api/chat/conversations/{cid}/wallpaper", files={"file": ("a.txt", io.BytesIO(b"hi"), "text/plain")})
+    assert r.status_code == 400
+
+    client.login(b)  # per user: B still has none
+    assert client.get(f"/api/chat/conversations/{cid}/wallpaper").json()["type"] == "none"
+    client.login(a)
+    r = client.put(f"/api/chat/conversations/{cid}/wallpaper", json={"preset": None})
+    assert r.json()["type"] == "none" and r.json()["message"] == "Wallpaper removed"
+
+
+def test_media_visibility(client, make_user, follow):
+    a, b, cid = _friends_dm(client, make_user, follow, "mv")
+    client.login(a)
+    r = client.get(f"/api/chat/conversations/{cid}/media-visibility")
+    assert r.json()["setting"] == "default" and r.json()["save_to_gallery"] is True
+    r = client.put(f"/api/chat/conversations/{cid}/media-visibility", json={"setting": "off"})
+    assert r.status_code == 200 and r.json()["save_to_gallery"] is False
+    assert client.put(f"/api/chat/conversations/{cid}/media-visibility", json={"setting": "maybe"}).status_code == 400
+    client.login(b)
+    assert client.get(f"/api/chat/conversations/{cid}/media-visibility").json()["setting"] == "default"
+
+
+def test_chat_lock_hides_chat_from_lists_and_syncs(client, make_user, follow, monkeypatch):
+    a, b, cid = _friends_dm(client, make_user, follow, "lk")
+    _send(client, b, cid, "secret")
+    pushed = []
+
+    async def fake_send(user_ids, payload):
+        pushed.append((list(user_ids), payload))
+    monkeypatch.setattr(chat_settings.manager, "send_to_users", fake_send)
+
+    client.login(a)
+    assert client.get(f"/api/chat/conversations/{cid}/lock").json()["locked"] is False
+    r = client.put(f"/api/chat/conversations/{cid}/lock", json={"locked": True})
+    assert r.status_code == 200 and r.json()["locked"] is True
+    assert pushed and pushed[-1][0] == [a.id] and pushed[-1][1]["type"] == "chat_lock_updated"
+
+    mine, body = _item(client, a, cid)
+    assert mine is None                              # hidden from All
+    assert _item(client, a, cid, filter="unread")[0] is None
+    locked, _ = _item(client, a, cid, filter="locked")
+    assert locked is not None and locked["is_locked"] is True
+
+    theirs, _ = _item(client, b, cid)                # only locked for A
+    assert theirs is not None and theirs["is_locked"] is False
+    assert client.put(f"/api/chat/conversations/{cid}/lock", json={"locked": "yes please"}).status_code == 400
+
+    client.login(a)
+    client.put(f"/api/chat/conversations/{cid}/lock", json={"locked": False})
+    assert _item(client, a, cid)[0]["is_locked"] is False
+
+
+def _key(seed: int) -> str:
+    return base64.b64encode(bytes((seed + i) % 256 for i in range(32))).decode()
+
+
+def test_encryption_identity_key_safety_number_and_verify(client, make_user, follow):
+    a, b, cid = _friends_dm(client, make_user, follow, "ek")
+    client.login(a)
+    assert client.get("/api/chat/encryption/identity-key").status_code == 404
+    info = client.get(f"/api/chat/conversations/{cid}/encryption").json()
+    assert info["keys_ready"] is False and set(info["missing_key_user_ids"]) == {a.id, b.id}
+
+    assert client.put("/api/chat/encryption/identity-key", json={"public_key": "not base64!!" * 5}).status_code == 400
+    assert client.put("/api/chat/encryption/identity-key", json={"public_key": _key(1)}).status_code == 200
+    client.login(b)
+    assert client.put("/api/chat/encryption/identity-key", json={"public_key": _key(9)}).status_code == 200
+
+    sa = client.get(f"/api/chat/conversations/{cid}/encryption").json()
+    client.login(a)
+    info = client.get(f"/api/chat/conversations/{cid}/encryption").json()
+    assert info["keys_ready"] is True and info["safety_number"] == sa["safety_number"]   # same for both
+    assert len(info["safety_number"].replace(" ", "")) == 60
+    assert info["my_fingerprint"] == sa["their_fingerprint"]
+
+    bad = "0" * 60
+    assert client.post(f"/api/chat/conversations/{cid}/encryption/verify", json={"safety_number": bad}).status_code == 400
+    r = client.post(f"/api/chat/conversations/{cid}/encryption/verify", json={"safety_number": info["safety_number"]})
+    assert r.status_code == 200 and r.json()["verified"] is True
+
+    client.login(b)  # B rotates their key -> A sees key_changed
+    client.put("/api/chat/encryption/identity-key", json={"public_key": _key(50)})
+    client.login(a)
+    info = client.get(f"/api/chat/conversations/{cid}/encryption").json()
+    assert info["verified"] is False and info["key_changed"] is True
+    r = client.delete(f"/api/chat/conversations/{cid}/encryption/verify")
+    assert r.status_code == 200 and r.json()["key_changed"] is False
+
+
+def test_encryption_not_available_in_groups(client, make_user):
+    a, b, c = make_user("eg_a"), make_user("eg_b"), make_user("eg_c")
+    client.login(a)
+    cid = client.post("/api/chat/conversations", json={"participant_ids": [b.id, c.id], "title": "G"}).json()["id"]
+    assert client.get(f"/api/chat/conversations/{cid}/encryption").status_code == 400
+
+
+def test_export_chat_zip_and_download_permissions(client, make_user, follow, tmp_media):
+    a, b, cid = _friends_dm(client, make_user, follow, "ex")
+    _send(client, a, cid, "hello")
+    _send(client, b, cid, "hi back")
+    client.login(a)
+    r = client.post(f"/api/chat/conversations/{cid}/export", json={"include_media": True})
+    assert r.status_code == 201, r.text
+    out = r.json()
+    # + the automatic greeting every new DM starts with
+    assert out["message_count"] == 3 and out["download_url"] == f"/api/chat/exports/{out['export_id']}/download"
+
+    d = client.get(out["download_url"])
+    assert d.status_code == 200 and d.headers["content-type"] == "application/zip"
+    zf = zipfile.ZipFile(io.BytesIO(d.content))
+    assert {"chat.txt", "messages.json"} <= set(zf.namelist())
+    assert "hi back" in zf.read("chat.txt").decode()
+    assert [m["content"] for m in json.loads(zf.read("messages.json"))["messages"]][-2:] == ["hello", "hi back"]
+
+    client.login(b)                                  # someone else's export
+    assert client.get(out["download_url"]).status_code == 404
+    client.login(make_user("ex_out"))
+    assert client.post(f"/api/chat/conversations/{cid}/export", json={}).status_code == 403
+
+
+def test_export_expired_is_410(client, make_user, follow, tmp_media, db):
+    from datetime import datetime, timedelta, timezone
+    a, b, cid = _friends_dm(client, make_user, follow, "ee")
+    client.login(a)
+    out = client.post(f"/api/chat/conversations/{cid}/export", json={"include_media": False}).json()
+    row = db.query(models.ChatExport).filter_by(export_uid=out["export_id"]).first()
+    row.expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    db.commit()
+    assert client.get(out["download_url"]).status_code == 410
+
+
+def test_clear_history_keeps_chat_for_me_only(client, make_user, follow, tmp_media):
+    a, b, cid = _friends_dm(client, make_user, follow, "cl")
+    _send(client, a, cid, "one")
+    _send(client, b, cid, "two")
+    client.login(a)
+    r = client.post(f"/api/chat/conversations/{cid}/clear")
+    # greeting + 2 messages
+    assert r.status_code == 200 and r.json()["cleared_count"] == 3 and r.json()["conversation_kept"] is True
+
+    mine, _ = _item(client, a, cid)
+    assert mine is not None and mine["unread_count"] == 0       # still listed
+    client.login(a)
+    assert client.get(f"/api/chat/conversations/{cid}/messages").json()["items"] == []
+    client.login(b)
+    assert len(client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]) == 3
+
+    _send(client, b, cid, "three")                   # new messages show again
+    client.login(a)
+    assert [m["content"] for m in client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]] == ["three"]
+    export = client.post(f"/api/chat/conversations/{cid}/export", json={}).json()
+    assert export["message_count"] == 1               # export respects the clear

@@ -181,6 +181,7 @@ app.include_router(share_routes.router)
 app.include_router(snap_routes.router)
 app.include_router(chat_routes.router)
 app.include_router(chat_conversation_settings_routes.router)
+app.include_router(chat_conversation_settings_routes.extra_router)
 app.include_router(chat_option_routes.router)
 app.include_router(chat_group_routes.router)  # group/participant details, group admin, streaks
 app.include_router(comment_automation_routes.router)  # Comment-to-DM automation

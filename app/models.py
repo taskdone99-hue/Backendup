@@ -1766,6 +1766,10 @@ class ConversationDisappearingSetting(Base):
     )
     duration_seconds = Column(Integer, nullable=False, default=0)
     chat_mode = Column(String(20), nullable=False, default="disappearing", server_default="disappearing")
+    # Shot Replay Allowance: how many times a photo / video shot sent in this
+    # chat can be replayed by the receiver (NULL = default, see
+    # chat_conversation_settings_routes.DEFAULT_SHOT_REPLAYS).
+    shot_replay_allowance = Column(Integer, nullable=True)
     updated_by = Column(
         Integer,
         ForeignKey("users.id"),
@@ -1802,11 +1806,57 @@ class ConversationThemePreference(Base):
         index=True,
     )
     theme = Column(String(30), nullable=False, default="default")
+    # ---- other per-user chat preferences (all NULL = not set) ----
+    # Chat Wallpaper: a preset key (WALLPAPER_PRESETS) or an uploaded image.
+    wallpaper_preset = Column(String(40), nullable=True)
+    wallpaper_url = Column(String(500), nullable=True)
+    # Media Visibility: save this chat's media to the phone gallery
+    # ("default" follows the app setting, "on", "off").
+    media_visibility = Column(String(10), nullable=True)
+    # Chat Lock, synced across the user's devices (the PIN / biometric check
+    # itself happens on the device).
+    is_locked = Column(Boolean, nullable=True, default=False)
+    lock_updated_at = Column(DateTime(timezone=True), nullable=True)
+    # Encryption Verify: the safety number this user marked as verified.
+    verified_safety_number = Column(String(80), nullable=True)
+    verified_at = Column(DateTime(timezone=True), nullable=True)
     updated_at = Column(
         DateTime(timezone=True),
         server_default=func.now(),
         onupdate=func.now(),
     )
+
+
+class UserIdentityKey(Base):
+    """A user's public identity key for chat encryption verification (safety
+    numbers / key fingerprints). Only the public key is ever stored."""
+
+    __tablename__ = "user_identity_keys"
+
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
+    public_key = Column(Text, nullable=False)          # base64
+    fingerprint = Column(String(64), nullable=False)   # sha256 hex of the key bytes
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class ChatExport(Base):
+    """A ZIP export of one user's view of a conversation (messages + media),
+    downloadable by that user only until expires_at."""
+
+    __tablename__ = "chat_exports"
+
+    id = Column(Integer, primary_key=True, index=True)
+    export_uid = Column(String(36), nullable=False, unique=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    file_name = Column(String(255), nullable=False)
+    size_bytes = Column(Integer, nullable=False, default=0)
+    message_count = Column(Integer, nullable=False, default=0)
+    media_count = Column(Integer, nullable=False, default=0)
+    include_media = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+    expires_at = Column(DateTime(timezone=True), nullable=False)
 
 
 class Message(Base):

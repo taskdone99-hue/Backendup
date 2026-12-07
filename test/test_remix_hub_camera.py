@@ -357,3 +357,99 @@ def test_existing_side_by_side_remixes_are_kept(client, make_user, original, db)
     items = client.get(f"/api/audio/{audio_id}/reels").json()["items"]
     assert any(i["id"] == legacy.id and i["remix_layout"] == "side_by_side" for i in items)
     assert db.get(models.Reel, legacy.id).remix_layout == "side_by_side"
+
+
+# ------------------------------------------------------------------ caption screen fields on publish
+
+def test_remix_publish_with_all_caption_screen_fields(client, make_user, original, db, follow):
+    me, friend, collab = make_user("cap_me"), make_user("cap_friend"), make_user("cap_collab")
+    follow(friend, me); follow(collab, me)
+    client.login(me)
+    r = _remix(client, original, layout="top_bottom", caption="Pulse remix @cap_friend #oled",
+               title="My OLED take", hashtags="tech, #display", tag_user_ids=str(friend.id),
+               collaborator_user_ids=f"[{collab.id}]", location_name="Bengaluru", location_city="Bengaluru",
+               location_country="India", location_latitude="12.97", location_longitude="77.59",
+               audience="followers", comments_enabled="false", hide_like_count="true",
+               remixing_enabled="false", downloads_enabled="false", language="en", ai_generated="true",
+               editor_state='{"text": [{"value": "hi"}]}')
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["caption"] == "Pulse remix @cap_friend #oled" and body["title"] == "My OLED take"
+    assert body["hashtags"] == ["tech", "display"]
+    assert [t["id"] for t in body["tags"]] == [friend.id]
+    assert [c["user"]["id"] for c in body["collaborators"]] == [collab.id]
+    assert body["location_name"] == "Bengaluru" and body["location"]["name"] == "Bengaluru"
+    assert body["audience"] == "followers" and body["comments_enabled"] is False
+    assert body["hide_like_count"] is True and body["downloads_enabled"] is False
+    assert body["language"] == "en" and body["ai_generated"] is True
+    assert body["editor_state"]["text"][0]["value"] == "hi"
+    assert body["remix_layout"] == "top_bottom"
+
+    remix = db.get(models.Reel, body["id"])
+    assert remix.remixing_enabled is False
+    mention = db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention).first()
+    assert mention is not None and mention.target_id == remix.id
+
+
+def test_remix_caption_fields_are_optional(client, make_user, original):
+    client.login(make_user("cap_plain"))
+    r = _remix(client, original, caption="just a caption")
+    assert r.status_code == 201
+    body = r.json()
+    assert body["tags"] == [] and body["collaborators"] == [] and body["location"] is None
+
+
+@pytest.mark.parametrize("form,status,msg", [
+    ({"title": "x" * 151}, 400, "title"),
+    ({"caption": "x" * 2201}, 400, "caption"),
+    ({"audience": "everyone_on_earth"}, 400, "audience"),
+    ({"comments_enabled": "maybe"}, 400, "comments_enabled"),
+    ({"hashtags": ",".join(f"t{i}" for i in range(31))}, 400, "hashtags"),
+    ({"tag_user_ids": "abc"}, 400, "tag_user_ids"),
+    ({"tag_user_ids": "999999"}, 404, ""),
+    ({"collaborator_user_ids": "999999"}, 404, "User not found"),
+    ({"location_latitude": "123", "location_name": "X"}, 400, "location_latitude"),
+    ({"location_id": "999999"}, 404, ""),
+    ({"editor_state": "{not json"}, 400, "editor_state"),
+])
+def test_remix_caption_validation_creates_nothing(client, make_user, original, db, static_dir, form, status, msg):
+    client.login(make_user("cap_bad"))
+    before = db.query(models.Reel).count()
+    r = _remix(client, original, **form)
+    assert r.status_code == status, r.text
+    assert msg in r.text
+    assert db.query(models.Reel).count() == before
+    assert len(list((static_dir / "reels").iterdir())) == 1   # only the original's video
+
+
+def test_remix_collaborator_self_and_blocked(client, make_user, original, db):
+    me, blocker = make_user("cap_self"), make_user("cap_blocker")
+    db.add(models.UserBlock(blocker_id=blocker.id, blocked_id=me.id)); db.commit()
+    client.login(me)
+    assert _remix(client, original, collaborator_user_ids=str(me.id)).status_code == 400
+    assert _remix(client, original, collaborator_user_ids=str(blocker.id)).status_code == 404
+
+
+@pytest.mark.parametrize("route", ["reel_id", "videos_alias"])
+def test_caption_fields_on_other_remix_routes(client, make_user, original, route):
+    client.login(make_user(f"cap_route_{route}"))
+    url = {"reel_id": f"/api/reels/{original.id}/audio-remix",
+           "videos_alias": f"/api/videos/uid/{original.video_uid}/audio-remix"}[route]
+    r = client.post(url, files=_clip(), data={"caption": "c", "title": "T", "hashtags": '["a","b"]',
+                                               "location_name": "Goa", "comments_enabled": "false"})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["title"] == "T" and body["hashtags"] == ["a", "b"] and body["location_name"] == "Goa"
+    assert body["comments_enabled"] is False
+    bad = client.post(url, files=_clip(), data={"title": "x" * 200})
+    assert bad.status_code == 400
+
+
+def test_put_reel_edit_info_unchanged_after_refactor(client, make_user, original, db):
+    client.login(make_user("cap_put"))
+    remix = _remix(client, original, caption="before").json()
+    r = client.put(f"/api/reels/{remix['id']}", json={"caption": "after #new", "title": "T2",
+                                                       "location": {"name": "Pune"}, "comments_enabled": False})
+    assert r.status_code == 200, r.text
+    assert r.json()["caption"] == "after #new" and r.json()["location_name"] == "Pune"
+    assert r.json()["comments_enabled"] is False

@@ -6,6 +6,9 @@ thumbnail / metadata / collaborators / revenue-split" flow lives in
 video_routes.py (it operates on the same Reel rows created here, since this
 app has a rom asingle video-content type).
 """
+import asyncio
+import functools
+import json
 import uuid
 
 from datetime import datetime, timedelta, timezone
@@ -18,6 +21,8 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
+import anyio.from_thread
+from pydantic import ValidationError
 
 from app.database import get_db
 from app import models, schemas
@@ -1344,28 +1349,12 @@ def get_reel_by_uid(
     return _to_reel_detail(db, reel, viewer_id)
 
 
-@reels_router.put("/{reel_id}", response_model=schemas.ReelDetailOut)
-async def update_reel(
-    reel_id: int,
-    payload: schemas.ReelUpdate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    """Update the editable fields shown on the Reel Edit Info screen.
-
-    Only the owner can edit. Omitted fields are preserved; nullable fields
-    such as audio_id and location can be sent as null to clear them.
-    Video/thumbnail file replacement remains handled by dedicated endpoints.
-    """
-    reel = _get_reel_or_404(db, reel_id)
-    if reel.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You can only update your own reels",
-        )
-
-    updates = payload.model_dump(exclude_unset=True)
-
+def _apply_reel_updates(
+    db: Session, reel: models.Reel, updates: dict, current_user: models.User
+) -> list:
+    """Apply ReelUpdate fields (model_dump(exclude_unset=True)) to a reel.
+    Shared by PUT /api/reels/{id} (Edit Info screen) and the remix publish
+    caption screen. Does not commit; returns the new ReelTag rows to notify."""
     if "audio_id" in updates:
         audio_id = updates["audio_id"]
         if audio_id is not None:
@@ -1452,6 +1441,32 @@ async def update_reel(
         )
         for uid in set(existing) - set(ids):
             db.delete(existing[uid])
+
+    return new_tags
+
+
+@reels_router.put("/{reel_id}", response_model=schemas.ReelDetailOut)
+async def update_reel(
+    reel_id: int,
+    payload: schemas.ReelUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Update the editable fields shown on the Reel Edit Info screen.
+
+    Only the owner can edit. Omitted fields are preserved; nullable fields
+    such as audio_id and location can be sent as null to clear them.
+    Video/thumbnail file replacement remains handled by dedicated endpoints.
+    """
+    reel = _get_reel_or_404(db, reel_id)
+    if reel.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only update your own reels",
+        )
+
+    updates = payload.model_dump(exclude_unset=True)
+    new_tags = _apply_reel_updates(db, reel, updates, current_user)
 
     db.commit()
     await tag_service.notify_new_tags(db, "reel", reel.id, current_user, new_tags)
@@ -1600,6 +1615,201 @@ def delete_reel(
     return schemas.MessageResponse(message="Reel deleted")
 
 
+# ---- Remix caption screen (the "New reel" screen after the Remix Camera):
+# the same fields the normal reel upload / Edit Info screen supports.
+REMIX_DETAIL_FIELDS = (
+    "title", "hashtags", "tag_user_ids", "collaborator_user_ids",
+    "location_id", "location_name", "location_address", "location_city", "location_state",
+    "location_country", "location_latitude", "location_longitude", "location_place_id",
+    "audience", "visibility", "age_restriction", "language", "ai_generated",
+    "comments_enabled", "hide_like_count", "hide_comments", "remixing_enabled", "downloads_enabled",
+    "editor_state",
+)
+MAX_REMIX_COLLABORATORS = 10
+
+
+def _remix_details_form(
+    title: str | None = Form(default=None, description="Max 150 chars"),
+    hashtags: str | None = Form(default=None, description='"travel,food" or JSON ["travel","food"] (max 30)'),
+    tag_user_ids: str | None = Form(default=None, description='People tagged: "12,15" or JSON [12,15]'),
+    collaborator_user_ids: str | None = Form(default=None, description='Collaborators: "12,15" or JSON [12,15] (max 10)'),
+    location_id: str | None = Form(default=None, description="Saved location id (from location search)"),
+    location_name: str | None = Form(default=None, description="Or a new location by name (+ fields below)"),
+    location_address: str | None = Form(default=None),
+    location_city: str | None = Form(default=None),
+    location_state: str | None = Form(default=None),
+    location_country: str | None = Form(default=None),
+    location_latitude: str | None = Form(default=None, description="-90..90"),
+    location_longitude: str | None = Form(default=None, description="-180..180"),
+    location_place_id: str | None = Form(default=None),
+    audience: str | None = Form(default=None, description="Same values as PUT /api/reels/{id}"),
+    visibility: str | None = Form(default=None, description="Same values as PUT /api/reels/{id}"),
+    age_restriction: str | None = Form(default=None, description="Same values as PUT /api/reels/{id}"),
+    language: str | None = Form(default=None, description="Max 50 chars"),
+    ai_generated: str | None = Form(default=None, description="true | false"),
+    comments_enabled: str | None = Form(default=None, description="true | false"),
+    hide_like_count: str | None = Form(default=None, description="true | false"),
+    hide_comments: str | None = Form(default=None, description="true | false"),
+    remixing_enabled: str | None = Form(default=None, description="true | false"),
+    downloads_enabled: str | None = Form(default=None, description="true | false"),
+    editor_state: str | None = Form(default=None, description="JSON object (text overlays, stickers, ...)"),
+) -> dict:
+    """Optional caption-screen fields for the audio-remix publish endpoints."""
+    values = dict(locals())
+    return {k: v for k, v in values.items() if k in REMIX_DETAIL_FIELDS}
+
+
+def _form_id_list(raw: str | None, field_name: str) -> list[int]:
+    """'12,15' or JSON [12, 15] -> [12, 15] (duplicates removed, order kept)."""
+    if raw is not None and raw.strip().startswith("["):
+        try:
+            values = json.loads(raw)
+        except ValueError:
+            values = None
+        if not isinstance(values, list) or any(isinstance(v, bool) or not isinstance(v, int) for v in values):
+            raise HTTPException(status_code=400, detail=f"{field_name} must be a list of user ids, e.g. [12, 15]")
+        ids = values
+    else:
+        ids = _parse_ids(raw, field_name)
+    if any(i < 1 for i in ids):
+        raise HTTPException(status_code=400, detail=f"{field_name} must contain positive user ids")
+    return list(dict.fromkeys(ids))
+
+
+def _form_hashtags(raw: str | None) -> list[str] | None:
+    if raw is None or not raw.strip():
+        return None
+    if raw.strip().startswith("["):
+        try:
+            values = json.loads(raw)
+        except ValueError:
+            values = None
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise HTTPException(status_code=400, detail='hashtags must be a JSON list of strings, e.g. ["travel","food"]')
+        return values
+    return [part for part in raw.replace(" ", ",").split(",") if part.strip()]
+
+
+def _form_float(raw: str | None, field_name: str, low: float, high: float) -> float | None:
+    if raw is None or not str(raw).strip():
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise HTTPException(status_code=400, detail=f"{field_name} must be a number")
+    if not low <= value <= high:
+        raise HTTPException(status_code=400, detail=f"{field_name} must be between {low:g} and {high:g}")
+    return value
+
+
+def _validate_remix_details(
+    db: Session, current_user: models.User, caption: str | None, raw: dict | None
+) -> dict:
+    """Validate every caption-screen field before the video is saved, so a bad
+    field never leaves an orphan reel or file behind. Returns what
+    _apply_remix_details needs after the reel exists."""
+    raw = {k: (v.strip() if isinstance(v, str) else v) for k, v in (raw or {}).items()}
+    raw = {k: v for k, v in raw.items() if v not in (None, "")}
+    data: dict = {}
+    if caption is not None:
+        data["caption"] = caption
+    for key in ("title", "language", "audience", "visibility", "age_restriction", "ai_generated",
+                "comments_enabled", "hide_like_count", "hide_comments", "remixing_enabled", "downloads_enabled"):
+        if key in raw:
+            data[key] = raw[key]
+    hashtags = _form_hashtags(raw.get("hashtags"))
+    if hashtags is not None:
+        data["hashtags"] = hashtags
+    if "editor_state" in raw:
+        data["editor_state"] = editor_state_service.parse_form_value(raw["editor_state"])
+    tag_ids = _form_id_list(raw.get("tag_user_ids"), "tag_user_ids")
+    if tag_ids:
+        data["tag_user_ids"] = tag_ids
+    try:
+        updates = schemas.ReelUpdate(**data).model_dump(exclude_unset=True)
+    except ValidationError as exc:
+        err = exc.errors()[0]
+        field = ".".join(str(part) for part in err.get("loc", ())) or "value"
+        raise HTTPException(status_code=400, detail=f"{field}: {err.get('msg', 'invalid value')}")
+    if "editor_state" in updates:
+        updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
+
+    if tag_ids:
+        # The remix doesn't exist yet, so only its owner matters for visibility.
+        tag_service.assert_can_tag(db, current_user, "reel", SimpleNamespace(user=current_user), tag_ids)
+
+    collaborator_ids = _form_id_list(raw.get("collaborator_user_ids"), "collaborator_user_ids")
+    if len(collaborator_ids) > MAX_REMIX_COLLABORATORS:
+        raise HTTPException(status_code=400, detail=f"A maximum of {MAX_REMIX_COLLABORATORS} collaborators is allowed")
+    if current_user.id in collaborator_ids:
+        raise HTTPException(status_code=400, detail="The creator doesn't need to be added as a collaborator")
+    if collaborator_ids:
+        found = {u.id for u in db.query(models.User.id).filter(models.User.id.in_(collaborator_ids)).all()}
+        missing = [uid for uid in collaborator_ids if uid not in found]
+        if missing:
+            raise HTTPException(status_code=404, detail=f"User not found: {missing[0]}")
+        for uid in collaborator_ids:
+            if is_blocked(db, current_user.id, uid):
+                raise HTTPException(status_code=404, detail=f"User not found: {uid}")
+
+    location_id = None
+    if "location_id" in raw:
+        try:
+            location_id = int(raw["location_id"])
+        except ValueError:
+            raise HTTPException(status_code=400, detail="location_id must be an integer")
+    latitude = _form_float(raw.get("location_latitude"), "location_latitude", -90, 90)
+    longitude = _form_float(raw.get("location_longitude"), "location_longitude", -180, 180)
+    if len(raw.get("location_name", "")) > 255:
+        raise HTTPException(status_code=400, detail="location_name must be at most 255 characters")
+    location = None
+    if location_id is not None or raw.get("location_name"):
+        try:
+            location = resolve_location_from_form(
+                db, location_id=location_id, location_name=raw.get("location_name"),
+                location_address=raw.get("location_address"), location_city=raw.get("location_city"),
+                location_state=raw.get("location_state"), location_country=raw.get("location_country"),
+                location_latitude=latitude, location_longitude=longitude,
+                location_place_id=raw.get("location_place_id"),
+            )
+        except ValueError as e:
+            raise HTTPException(status_code=404, detail=str(e))
+    return {"updates": updates, "collaborator_ids": collaborator_ids, "location": location}
+
+
+def _run_async(fn, *args, **kwargs) -> None:
+    """Await a notification coroutine from the sync remix handlers (they run in
+    FastAPI's worker threads)."""
+    call = functools.partial(fn, *args, **kwargs)
+    try:
+        anyio.from_thread.run(call)
+    except RuntimeError:  # not inside a worker thread (direct call)
+        asyncio.run(call())
+
+
+def _apply_remix_details(db: Session, remix: models.Reel, details: dict, current_user: models.User) -> None:
+    """Store the validated caption-screen fields on the new remix, then send
+    tag / mention notifications."""
+    location = details.get("location")
+    if location is not None:
+        remix.location_id = location.id
+        remix.location_name = location.name
+        remix.location_latitude = location.latitude
+        remix.location_longitude = location.longitude
+    new_tags = _apply_reel_updates(db, remix, details.get("updates") or {}, current_user)
+    for uid in details.get("collaborator_ids") or []:
+        db.add(models.ReelCollaborator(reel_id=remix.id, user_id=uid))
+    db.commit()
+    newly_mentioned = sync_mentions(db, models.MentionTargetType.reel, remix.id, remix.caption, current_user.id)
+    for user in newly_mentioned:
+        _run_async(notify_user, db, user_id=user.id, actor=current_user,
+                   notif_type=models.NotificationType.mention,
+                   message=f"{current_user.username} mentioned you in a reel",
+                   target_type="reel", target_id=remix.id)
+    if new_tags:
+        _run_async(tag_service.notify_new_tags, db, "reel", remix.id, current_user, new_tags)
+
+
 @reels_router.post(
     "/{reel_id}/audio-remix",
     response_model=schemas.ReelDetailOut,
@@ -1614,6 +1824,7 @@ def remix_reel_audio(
     speed: float | None = Form(default=None, description="Recording speed: 0.5 | 1 (default) | 2"),
     filter: str | None = Form(default=None, description="Camera filter: natural (default) | warm | neon | raw"),
     audio_start_seconds: float | None = Form(default=None, description="Where in the track the clip starts (default 0)"),
+    details: dict = Depends(_remix_details_form),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -1625,7 +1836,7 @@ def remix_reel_audio(
     original = _get_reel_or_404(db, reel_id)
     return _create_audio_remix(db, original, file, caption, current_user, thumbnail,
                                layout=layout, speed=speed, filter_name=filter,
-                               audio_start_seconds=audio_start_seconds)
+                               audio_start_seconds=audio_start_seconds, details=details)
 
 
 @reels_router.get("/{reel_id}/remixes", response_model=schemas.PaginatedReelDetailResponse)
@@ -1656,6 +1867,7 @@ def _create_audio_remix(
     speed: float | None = None,
     filter_name: str | None = None,
     audio_start_seconds: float | None = None,
+    details: dict | None = None,
 ) -> schemas.ReelDetailOut:
     """Shared implementation for numeric and UID audio-remix endpoints.
 
@@ -1694,6 +1906,10 @@ def _create_audio_remix(
     layout, speed, filter_name, start = remix_service.validate_remix_params(
         layout, speed, filter_name, audio_start_seconds, audio.duration_seconds
     )
+    # Caption screen fields (title, hashtags, location, tags, collaborators,
+    # settings): all validated before the upload is written.
+    validated = _validate_remix_details(db, current_user, caption, details)
+    caption = validated["updates"].get("caption", caption)
 
     url, kind = save_upload_file(file, "reels", allow_video=True)
     if kind != "video":
@@ -1736,7 +1952,8 @@ def _create_audio_remix(
         audio_start_seconds=start,
     )
     db.add(remix)
-    db.commit()
+    db.flush()
+    _apply_remix_details(db, remix, validated, current_user)  # commits
     db.refresh(remix)
     return _to_reel_detail(db, remix, current_user.id)
 
@@ -1777,6 +1994,7 @@ def remix_reel_audio_by_uid(
     speed: float | None = Form(default=None, description="Recording speed: 0.5 | 1 (default) | 2"),
     filter: str | None = Form(default=None, description="Camera filter: natural (default) | warm | neon | raw"),
     audio_start_seconds: float | None = Form(default=None, description="Where in the track the clip starts (default 0)"),
+    details: dict = Depends(_remix_details_form),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -1784,7 +2002,7 @@ def remix_reel_audio_by_uid(
     original = _get_reel_by_video_uid_or_404(db, reel_uid)
     return _create_audio_remix(db, original, file, caption, current_user, thumbnail,
                                layout=layout, speed=speed, filter_name=filter,
-                               audio_start_seconds=audio_start_seconds)
+                               audio_start_seconds=audio_start_seconds, details=details)
 
 
 @reels_router.get(
@@ -1825,7 +2043,19 @@ _VIDEO_UID_REMIX_DOC = {
             "multipart/form-data": {
                 "schema": {
                     "type": "object", "required": ["file"],
-                    "properties": {"file": {"type": "string", "format": "binary"}, "caption": {"type": "string"}},
+                    "properties": {
+                        "file": {"type": "string", "format": "binary"},
+                        "thumbnail": {"type": "string", "format": "binary"},
+                        "caption": {"type": "string"},
+                        **{name: {"type": "string"} for name in (
+                            "layout", "speed", "filter", "audio_start_seconds", "title", "hashtags",
+                            "tag_user_ids", "collaborator_user_ids", "location_id", "location_name",
+                            "location_address", "location_city", "location_state", "location_country",
+                            "location_latitude", "location_longitude", "location_place_id", "audience",
+                            "visibility", "age_restriction", "language", "ai_generated", "comments_enabled",
+                            "hide_like_count", "hide_comments", "remixing_enabled", "downloads_enabled",
+                            "editor_state")},
+                    },
                 },
             },
         },
@@ -1927,6 +2157,7 @@ async def remix_video_audio_by_uid(
             None if thumb is None or isinstance(thumb, str) else thumb,
             layout=_text("layout"), speed=_number("speed"), filter_name=_text("filter"),
             audio_start_seconds=_number("audio_start_seconds"),
+            details={name: _text(name) for name in REMIX_DETAIL_FIELDS},
         )
     )
     return JSONResponse(status_code=status.HTTP_201_CREATED, content=jsonable_encoder(remix))

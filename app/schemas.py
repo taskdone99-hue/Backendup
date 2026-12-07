@@ -2520,6 +2520,7 @@ class ConversationOut(BaseModel):
     my_role: str | None = None  # "admin" | "member" in groups, null for 1:1
     other_participant: ChatParticipantOut | None = None  # 1:1 only
     is_request: bool = False  # incoming request: show Accept / Decline (= request_direction == "incoming")
+    is_locked: bool = False   # Chat Lock (synced across devices); locked chats show under filter=locked
     last_message_at: datetime | None = None
     streak: "ConversationStreakOut | None" = None  # 1:1 only, null if never started
     # 1:1 only, the other person's row: "pending" = they haven't accepted

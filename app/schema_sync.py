@@ -29,6 +29,21 @@ logger = logging.getLogger("schema_sync")
 
 # table -> [(column, DDL type)]
 _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    # Chat settings: Shot Replay Allowance (shared per chat).
+    "conversation_disappearing_settings": [
+        ("shot_replay_allowance", "INTEGER NULL"),
+    ],
+    # Per-user chat preferences: wallpaper, media visibility, chat lock,
+    # encryption verification.
+    "conversation_theme_preferences": [
+        ("wallpaper_preset", "VARCHAR(40) NULL"),
+        ("wallpaper_url", "VARCHAR(500) NULL"),
+        ("media_visibility", "VARCHAR(10) NULL"),
+        ("is_locked", "BOOLEAN NULL"),
+        ("lock_updated_at", "DATETIME NULL"),
+        ("verified_safety_number", "VARCHAR(80) NULL"),
+        ("verified_at", "DATETIME NULL"),
+    ],
     # Remix camera metadata (Audio & Remixes hub / Remix Camera screens).
     # NULL on every reel that isn't a remix.
     "reels": [
