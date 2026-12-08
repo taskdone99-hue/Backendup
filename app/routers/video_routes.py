@@ -151,7 +151,7 @@ def search_reel_collaborators(
 @router.post("/upload", response_model=schemas.ReelDetailOut, status_code=status.HTTP_201_CREATED)
 def upload_video(
     file: UploadFile,
-    title: str | None = Form(default=None),
+    title: str | None = Form(default=None, description="Required (max 150 characters)"),
     caption: str | None = Form(default=None),
     editor_state: str | None = Form(
         default=None, description=editor_state_service.EDITOR_STATE_FORM_DESCRIPTION
@@ -162,6 +162,8 @@ def upload_video(
 ):
     """Header `Prefer: respond-async` answers 202 with an `upload_id`
     while the thumbnail is generated in the background (see POST /api/reels)."""
+    from app.routers.content_routes import require_title
+    title = require_title(title)   # mandatory, checked before the file is written
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)  # before the file is written
     process_async = request is not None and media_jobs.wants_async(request)
     url, kind = save_upload_file(file, "reels", allow_video=True)
@@ -1010,6 +1012,8 @@ def publish_reel_draft(draft_id: int, db: Session = Depends(get_db), current_use
     draft = _get_owned_draft_or_404(db, draft_id, current_user)
     if not draft.video_url:
         raise HTTPException(status_code=400, detail="A video is required before publishing")
+    if not (draft.title or "").strip():
+        raise HTTPException(status_code=400, detail="Add a title before publishing")
     reel = models.Reel(
         user_id=current_user.id, video_uid=str(uuid.uuid4()), upload_status="PUBLISHED", upload_progress=100,
         video_url=draft.video_url, thumbnail_url=draft.thumbnail_url, title=draft.title, caption=draft.caption,

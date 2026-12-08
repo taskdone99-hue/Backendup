@@ -351,14 +351,8 @@ def get_pending_tags(
         .filter(models.StoryTag.user_id == current_user.id, models.StoryTag.is_approved.is_(False))
         .all()
     )
-    pending_video_tags = (
-        db.query(models.VideoTag)
-        .filter(models.VideoTag.user_id == current_user.id, models.VideoTag.is_approved.is_(False))
-        .all()
-    )
-    if pending_video_tags:
-        video_map = {v.id: v for v in db.query(models.Video).filter(models.Video.id.in_([t.video_id for t in pending_video_tags])).all()}
-        entries.extend((t, "video", video_map[t.video_id]) for t in pending_video_tags if t.video_id in video_map)
+    # (video tags are already covered by the loop above - querying them
+    # again listed every pending video tag twice)
 
     if pending_story_tags:
         active = {

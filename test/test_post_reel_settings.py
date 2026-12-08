@@ -15,6 +15,7 @@ Plus the migration and OpenAPI documentation. File uploads are faked.
 """
 
 import json
+import uuid
 
 import pytest
 from sqlalchemy import create_engine, text
@@ -80,7 +81,7 @@ def _create_post(client, **data):
 
 
 def _create_reel(client, **data):
-    return client.post("/api/reels", files={"file": ("a.mp4", b"x", "video/mp4")}, data=data)
+    return client.post("/api/reels", files={"file": ("a.mp4", b"x", "video/mp4")}, data={"title": "Test title", **data})
 
 
 # ============================================================ 1. global settings API
@@ -539,7 +540,7 @@ def test_video_upload_accepts_editor_state(client, make_user, fake_uploads):
                     data={"title": "T", "editor_state": json.dumps(EDITOR_STATE)})
     assert r.status_code == 201 and r.json()["editor_state"] == EDITOR_STATE
     bad = client.post("/api/videos/upload", files={"file": ("a.mp4", b"x", "video/mp4")},
-                      data={"editor_state": "[1]"})
+                      data={"title": "Test title", "editor_state": "[1]"})
     assert bad.status_code == 400
 
 
@@ -666,3 +667,84 @@ def test_migration_stays_in_step_with_the_models():
         model_columns = {c.name for c in models.Base.metadata.tables[table].columns}
         assert set(columns) <= model_columns, table
     assert set(migration.NEW_COLUMNS["users"]) == {"hide_like_count", "hide_comments"}
+
+
+# ==========================================================================
+# Comment Settings, Block Comments, Hidden Words
+# ==========================================================================
+
+def test_comment_settings_full_get_put_and_validation(client, make_user):
+    user = make_user("cs_full")
+    client.login(user)
+    r = client.get("/api/users/me/comment-settings")
+    assert r.json() == {"allow_comments_from": "everyone", "allow_story_comments_from": "people_you_follow",
+                        "allow_gif_comments": True, "allow_photo_comments": True,
+                        "filter_offensive_comments": False, "manual_filter_enabled": False}
+    r = client.put("/api/users/me/comment-settings", json={"allow_story_comments_from": "off", "allow_gif_comments": False})
+    assert r.status_code == 200 and r.json()["allow_story_comments_from"] == "off" and r.json()["allow_gif_comments"] is False
+    assert r.json()["allow_comments_from"] == "everyone"                       # untouched
+    for bad in ({}, {"allow_comments_from": "aliens"}, {"allow_story_comments_from": "nobody"},
+                {"allow_gif_comments": None}):
+        assert client.put("/api/users/me/comment-settings", json=bad).status_code == 400
+    client.login(None)                                                           # signed out
+    assert client.get("/api/users/me/comment-settings").status_code == 401
+
+
+def test_block_comments_crud_and_enforcement(client, db, make_user, make_post):
+    owner, pest, other = make_user("bc_owner"), make_user("bc_pest"), make_user("bc_other")
+    post = make_post(owner)
+    client.login(owner)
+    r = client.post("/api/users/me/comment-blocks", json={"user_id": pest.id})
+    assert r.status_code == 201 and r.json()["user"]["id"] == pest.id
+    assert client.post("/api/users/me/comment-blocks", json={"user_id": pest.id}).status_code == 409
+    assert client.post("/api/users/me/comment-blocks", json={"user_id": owner.id}).status_code == 400
+    assert client.post("/api/users/me/comment-blocks", json={"user_id": 999999}).status_code == 404
+    listed = client.get("/api/users/me/comment-blocks").json()
+    assert listed["total"] == 1 and listed["items"][0]["user"]["username"] == "bc_pest"
+
+    client.login(pest)
+    assert client.post(f"/api/posts/{post.id}/comments", json={"content": "hi"}).status_code == 403
+    assert client.get("/api/users/me/comment-blocks").json()["total"] == 0     # own list only
+    client.login(other)
+    assert client.post(f"/api/posts/{post.id}/comments", json={"content": "hi"}).status_code == 201
+
+    client.login(owner)
+    assert client.delete(f"/api/users/me/comment-blocks/{pest.id}").status_code == 200
+    assert client.delete(f"/api/users/me/comment-blocks/{pest.id}").status_code == 404
+    client.login(pest)
+    assert client.post(f"/api/posts/{post.id}/comments", json={"content": "back"}).status_code == 201
+
+
+def test_hidden_words_crud_and_filtering(client, db, make_user, make_post, make_reel):
+    owner, troll, fan = make_user("hw_owner"), make_user("hw_troll"), make_user("hw_fan")
+    post, reel = make_post(owner), make_reel(owner, video_uid=str(uuid.uuid4()))
+    client.login(owner)
+    w = client.post("/api/users/me/hidden-words", json={"word": "Spoiler"})
+    assert w.status_code == 201
+    assert client.post("/api/users/me/hidden-words", json={"word": "spoiler"}).status_code == 409
+    upd = client.put(f"/api/users/me/hidden-words/{w.json()['id']}", json={"word": "spoilers"})
+    assert upd.status_code == 200 and upd.json()["word"] == "spoilers"
+    assert client.put("/api/users/me/hidden-words/999999", json={"word": "x"}).status_code == 404
+    assert client.post("/api/users/me/hidden-words", json={"word": "   "}).status_code == 400
+
+    client.login(troll)
+    client.post(f"/api/posts/{post.id}/comments", json={"content": "SPOILERS: he dies"})
+    client.post(f"/api/reels/{reel.id}/comments", json={"content": "huge spoilers here"})
+    client.login(fan)
+    client.post(f"/api/posts/{post.id}/comments", json={"content": "great shot"})
+
+    # filter off: everything shows
+    assert client.get(f"/api/posts/{post.id}/comments").json()["total"] == 2
+    client.login(owner)
+    client.put("/api/users/me/comment-settings", json={"manual_filter_enabled": True})
+    assert client.get("/api/users/me/hidden-words").json()["manual_filter_enabled"] is True
+    for viewer, expected in ((owner, 1), (fan, 1), (troll, 2)):          # the author still sees theirs
+        client.login(viewer)
+        assert client.get(f"/api/posts/{post.id}/comments").json()["total"] == expected, viewer.username
+    client.login(fan)
+    assert client.get(f"/api/reels/{reel.id}/comments").json()["total"] == 0
+
+    client.login(owner)
+    assert client.delete(f"/api/users/me/hidden-words/{w.json()['id']}").status_code == 200
+    client.login(fan)
+    assert client.get(f"/api/posts/{post.id}/comments").json()["total"] == 2

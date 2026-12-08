@@ -221,7 +221,26 @@ def _to_reel_detail(
     detail.tags = [schemas.UserSummaryOut.model_validate(t.user) for t in reel_tags]
     if reel.audio_id and reel.audio is not None:
         detail.audio = schemas.AudioOut.model_validate(reel.audio)
+    detail.remix_of = _remix_original_out(db, reel, viewer_id)
     return detail
+
+
+def _remix_original_out(db: Session, reel: models.Reel, viewer_id: int | None):
+    """Attribution for a remix: the original reel and its creator, if the
+    viewer can still see it (deleted / private / blocked -> None)."""
+    if reel.remixed_from_id is None:
+        return None
+    original = db.get(models.Reel, reel.remixed_from_id)
+    if original is None or original.user is None:
+        return None
+    try:
+        remix_rules.require_author_visible(db, original.user, viewer_id)
+        require_reel_viewable(db, original, viewer_id)
+    except HTTPException:
+        return None
+    return schemas.RemixOriginalOut(
+        id=original.id, video_uid=original.video_uid, title=original.title, caption=original.caption,
+        thumbnail_url=original.thumbnail_url, user=schemas.UserSummaryOut.model_validate(original.user))
 
 
 def _get_post_or_404(db: Session, post_id: int) -> models.Post:
@@ -932,6 +951,7 @@ def unsave_post(
 @reels_router.post("", response_model=schemas.ReelDetailOut, status_code=status.HTTP_201_CREATED)
 async def create_reel(
     file: UploadFile,
+    title: str | None = Form(default=None, description="Required (max 150 characters)"),
     caption: str | None = Form(default=None),
     thumbnail: UploadFile | None = File(default=None),
     source: str = Form(default="gallery", description="gallery or camera; camera means recorded in-app"),
@@ -1021,6 +1041,7 @@ async def create_reel(
     if location_longitude is not None and not (-180 <= location_longitude <= 180):
         raise HTTPException(status_code=400, detail="location_longitude must be between -180 and 180")
 
+    clean_title = require_title(title)   # mandatory, before anything is saved
     tag_ids = _parse_ids(tag_user_ids, "tag_user_ids")
     if tag_ids:
         # Before anything is saved: the reel doesn't exist yet, so only its
@@ -1116,6 +1137,7 @@ async def create_reel(
         upload_status="PROCESSING" if process_async else "PUBLISHED",
         user_id=current_user.id,
         editor_state=parsed_editor_state,
+        title=clean_title,
         caption=caption,
         video_url=url,
         thumbnail_url=thumbnail_url,
@@ -1714,6 +1736,17 @@ def _remix_details_form(
     return {k: v for k, v in values.items() if k in REMIX_DETAIL_FIELDS}
 
 
+def require_title(value: str | None) -> str:
+    """Reel titles are mandatory on every new reel (upload, draft publish,
+    remix publish). Older reels without a title keep working."""
+    title = (value or "").strip()
+    if not title:
+        raise HTTPException(status_code=400, detail="title is required")
+    if len(title) > 150:
+        raise HTTPException(status_code=400, detail="title must be at most 150 characters")
+    return title
+
+
 def _form_id_list(raw: str | None, field_name: str) -> list[int]:
     """'12,15' or JSON [12, 15] -> [12, 15] (duplicates removed, order kept)."""
     if raw is not None and raw.strip().startswith("["):
@@ -1765,6 +1798,7 @@ def _validate_remix_details(
     _apply_remix_details needs after the reel exists."""
     raw = {k: (v.strip() if isinstance(v, str) else v) for k, v in (raw or {}).items()}
     raw = {k: v for k, v in raw.items() if v not in (None, "")}
+    raw["title"] = require_title(raw.get("title"))
     data: dict = {}
     if caption is not None:
         data["caption"] = caption
@@ -2108,9 +2142,18 @@ _VIDEO_UID_REMIX_DOC = {
 }
 
 
-def _long_video_remix_out(row, video) -> dict:
-    return {"id": row.id, "video_id": video.id, "video_uid": video.video_uid, "user_id": row.user_id,
-            "audio_id": row.audio_id, "created_at": row.created_at}
+def _long_video_remix_out(row, video, db: Session | None = None) -> dict:
+    out = {"id": row.id, "video_id": video.id, "video_uid": video.video_uid, "user_id": row.user_id,
+           "audio_id": row.audio_id, "created_at": row.created_at}
+    if db is not None:
+        # attribution: the video stays its owner's; the remix is the remixer's
+        remixer = db.get(models.User, row.user_id)
+        owner = db.get(models.User, video.user_id)
+        out["user"] = schemas.UserSummaryOut.model_validate(remixer).model_dump() if remixer else None
+        out["original"] = {"video_id": video.id, "video_uid": video.video_uid, "title": video.title,
+                           "thumbnail_url": video.thumbnail_url,
+                           "user": schemas.UserSummaryOut.model_validate(owner).model_dump() if owner else None}
+    return out
 
 
 def _visible_long_video_by_uid(db: Session, video_uid: str, viewer_id: int | None):
@@ -2162,6 +2205,8 @@ async def remix_video_audio_by_uid(
         audio = db.query(models.Audio).filter(models.Audio.id == audio_id).first()
         if audio is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio not found")
+        if is_blocked(db, current_user.id, video.user_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
         remix_rules.require_audio_reusable(db, audio, current_user.id)
         row = db.query(models.VideoAudioRemix).filter_by(video_id=video.id, user_id=current_user.id).first()
         if row is None:
@@ -2172,7 +2217,7 @@ async def remix_video_audio_by_uid(
         db.commit()
         db.refresh(row)
         return JSONResponse(status_code=status.HTTP_201_CREATED,
-                            content=jsonable_encoder(_long_video_remix_out(row, video)))
+                            content=jsonable_encoder(_long_video_remix_out(row, video, db)))
 
     original = _reel_for_video_uid_path_or_404(db, video_uid)
     form = await request.form()
@@ -2207,6 +2252,28 @@ async def remix_video_audio_by_uid(
     return JSONResponse(status_code=status.HTTP_201_CREATED, content=jsonable_encoder(remix))
 
 
+@video_uid_remix_router.delete(
+    "/{video_uid}/audio-remix",
+    summary="Long video: remove your audio remix",
+)
+def delete_video_audio_remix_by_uid(
+    video_uid: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Removes YOUR audio remix of this long video. Only the person who made
+    a remix can remove it; the original video is never changed."""
+    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    if video is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    row = db.query(models.VideoAudioRemix).filter_by(video_id=video.id, user_id=current_user.id).first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="You haven't remixed this video")
+    db.delete(row)
+    db.commit()
+    return {"message": "Remix removed", "video_uid": video_uid}
+
+
 @video_uid_remix_router.get(
     "/{video_uid}/remixes",
     summary="Long video: audio remixes. Reel UID: reels remixed from it",
@@ -2231,7 +2298,7 @@ def get_video_remixes_by_uid(
         rows = q.order_by(models.VideoAudioRemix.created_at.desc(), models.VideoAudioRemix.id.desc()) \
             .offset(offset).limit(limit).all()
         return {"total": total, "limit": limit, "offset": offset,
-                "items": [_long_video_remix_out(r, video) for r in rows]}
+                "items": [_long_video_remix_out(r, video, db) for r in rows]}
     original = _reel_for_video_uid_path_or_404(db, video_uid)
     return _get_remixes_for_original(db, original, limit, offset, viewer_id)
 

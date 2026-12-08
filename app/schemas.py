@@ -936,6 +936,17 @@ class ReelUpdate(BaseModel):
     remixing_enabled: bool | None = None
     downloads_enabled: bool | None = None
 
+    @field_validator("title")
+    @classmethod
+    def title_not_blank(cls, value):
+        # Reel titles are mandatory: an edit can change the title, not remove it.
+        if value is None:
+            raise ValueError("title can't be removed")
+        value = value.strip()
+        if not value:
+            raise ValueError("title can't be blank")
+        return value
+
     @field_validator("hashtags")
     @classmethod
     def normalize_hashtags(cls, values):
@@ -1271,6 +1282,15 @@ class CollaboratorOut(BaseModel):
         from_attributes = True
 
 
+class RemixOriginalOut(BaseModel):
+    id: int
+    video_uid: str | None = None
+    title: str | None = None
+    caption: str | None = None
+    thumbnail_url: str | None = None
+    user: UserSummaryOut
+
+
 class ReelDetailOut(ReelOut):
     title: str | None = None
     hashtags: list[str] = Field(default_factory=list)
@@ -1282,6 +1302,10 @@ class ReelDetailOut(ReelOut):
         # it) hold NULL; that used to make every list endpoint return 500.
         return [] if value is None else value
     remixed_from_id: int | None = None
+    # Remix attribution: the original reel and its creator. The remix itself
+    # belongs to `user` (who made it); the original stays its creator's.
+    # null when the original was deleted or you can't see it.
+    remix_of: "RemixOriginalOut | None" = None
     user: UserSummaryOut | None = None
     likes_count: int | None = Field(
         default=0,
@@ -3618,6 +3642,7 @@ class NotificationPreferencesOut(BaseModel):
 
 
 class NotificationPreferencesUpdate(BaseModel):
+    """Partial update; send true / false for the toggles you change."""
     likes_enabled: bool | None = None
     comments_enabled: bool | None = None
     follows_enabled: bool | None = None
@@ -3625,6 +3650,14 @@ class NotificationPreferencesUpdate(BaseModel):
     messages_enabled: bool | None = None
     collaboration_requests_enabled: bool | None = None
     push_enabled: bool | None = None
+
+    @model_validator(mode="after")
+    def _no_nulls(self):
+        # null used to reach the NOT NULL columns and fail with a 500
+        nulls = [key for key in self.model_fields_set if getattr(self, key) is None]
+        if nulls:
+            raise ValueError(f"{nulls[0]} must be true or false")
+        return self
 
 
 # ==========================================================================

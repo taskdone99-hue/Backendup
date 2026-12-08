@@ -20,7 +20,7 @@ def test_reel_can_be_created_with_existing_audio(client, db, make_user, make_ree
     client.login(owner)
     resp = client.post(
         "/api/reels",
-        data={"caption": "test", "audio_id": str(audio.id)},
+        data={"title": "Test title", "caption": "test", "audio_id": str(audio.id)},
         files={"file": ("clip.mp4", b"fake video bytes", "video/mp4")},
     )
     assert resp.status_code == 201, resp.text
@@ -76,7 +76,7 @@ def test_remix_backfills_audio_and_lists_under_remixes(client, db, make_user, ma
     client.login(remixer)
     resp = client.post(
         f"/api/reels/{original.id}/audio-remix",
-        data={"caption": "my remix"},
+        data={"title": "Test title", "caption": "my remix"},
         files={"file": ("remix.mp4", b"fake video bytes", "video/mp4")},
     )
     assert resp.status_code == 201, resp.text

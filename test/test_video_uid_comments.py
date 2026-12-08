@@ -151,3 +151,30 @@ def test_restricted_commenter_hidden_from_others(client, db, make_user, make_vid
     assert client.get(url).json()["total"] == 0
     client.login(owner)
     assert client.get(url).json()["total"] == 1
+
+
+# ---------------------------------------------------------------- numeric routes: same access rules
+
+def test_numeric_video_comment_routes_respect_visibility_and_settings(client, db, make_user, make_video):
+    owner, other, pest = make_user("nv_owner"), make_user("nv_other"), make_user("nv_pest")
+    private = make_video(owner, uid="nv-private", visibility="private")
+    public = make_video(owner, uid="nv-public")
+    client.login(other)
+    assert client.post(f"/api/videos/{private.id}/comments", json={"content": "sneaky"}).status_code == 404
+    assert client.get(f"/api/videos/{private.id}/comments").status_code == 404
+    r = client.post(f"/api/videos/{public.id}/comments", json={"content": "nice"})
+    assert r.status_code == 201
+    assert client.get(f"/api/videos/{public.id}/comments").json()["total"] == 1
+
+    db.add(models.UserCommentBlock(owner_id=owner.id, blocked_user_id=pest.id)); db.commit()
+    client.login(pest)
+    assert client.post(f"/api/videos/{public.id}/comments", json={"content": "x"}).status_code == 403
+
+    # Hidden Words apply to video comments too
+    db.add(models.UserHiddenWord(user_id=owner.id, word="scam"))
+    db.add(models.UserCommentSettings(user_id=owner.id, manual_filter_enabled=True)); db.commit()
+    client.login(other)
+    client.post(f"/api/videos/uid/{public.video_uid}/comments", json={"content": "total SCAM"})
+    assert client.get(f"/api/videos/uid/{public.video_uid}/comments").json()["total"] == 2   # author sees it
+    client.login(owner)
+    assert client.get(f"/api/videos/{public.id}/comments").json()["total"] == 1

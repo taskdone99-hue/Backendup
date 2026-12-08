@@ -91,5 +91,5 @@ def test_new_reels_get_a_uid_and_old_ones_are_backfilled(client, db, make_user, 
     monkeypatch.setattr("app.routers.content_routes.get_video_duration", lambda url: 3.0)
     monkeypatch.setattr("app.routers.content_routes.generate_video_thumbnail", lambda url, **k: None)
     client.login(make_user("u"))
-    r = client.post("/api/reels", files={"file": ("r.mp4", b"x", "video/mp4")})
+    r = client.post("/api/reels", files={"file": ("r.mp4", b"x", "video/mp4")}, data={"title": "Test title"})
     assert r.status_code == 201 and len(r.json()["video_uid"]) == 36

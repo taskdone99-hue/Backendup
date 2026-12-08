@@ -6,6 +6,8 @@ who can tag me, hide from profile), story tags, and tag search.
 
 from datetime import datetime, timedelta, timezone
 
+import uuid
+
 import pytest
 
 from app import models
@@ -638,7 +640,7 @@ def upload_reel(client, monkeypatch):
 
     def _upload(**data):
         return client.post(
-            "/api/reels", data=data, files={"file": ("clip.mp4", b"video", "video/mp4")}
+            "/api/reels", data={"title": "Test title", **data}, files={"file": ("clip.mp4", b"video", "video/mp4")}
         )
     return _upload
 
@@ -694,3 +696,25 @@ def test_create_reel_respects_manual_approval(client, db, make_user, set_tag_set
     assert len(notifs(db, careful, models.NotificationType.tag_request)) == 1
     client.login(careful)
     assert client.get("/api/tags/pending").json()["total"] == 1
+
+
+# ---------------------------------------------------------------- manual approval / review
+
+def test_pending_video_tag_listed_once_and_review_actions(client, db, make_user):
+    owner, me = make_user("rv_owner"), make_user("rv_me")
+    client.login(me)
+    client.put("/api/tags/settings", json={"approve_tags_manually": True})
+    video = models.Video(user_id=owner.id, video_uid=str(uuid.uuid4()), title="Tour", video_url="/static/v.mp4",
+                         upload_status="PUBLISHED", visibility="public", orientation="horizontal", file_size=1,
+                         tags=[], tag_user_ids=[])
+    db.add(video); db.flush()
+    db.add(models.VideoTag(video_id=video.id, user_id=me.id, is_approved=False)); db.commit()
+    pending = client.get("/api/tags/pending").json()
+    assert pending["total"] == 1 and [i["content_type"] for i in pending["items"]] == ["video"]   # was listed twice
+    assert client.post(f"/api/tags/video/{video.id}/approve").status_code == 200
+    assert client.get("/api/tags/pending").json()["total"] == 0
+    assert client.post(f"/api/tags/video/{video.id}/hide").status_code == 200
+    assert client.delete(f"/api/tags/video/{video.id}/hide").status_code == 200
+    assert client.post(f"/api/tags/video/{video.id}/decline").status_code == 200
+    assert client.post(f"/api/tags/video/{video.id}/approve").status_code == 404
+    assert client.post(f"/api/tags/podcast/{video.id}/approve").status_code == 400

@@ -13,11 +13,16 @@ def attach_mentions(db: Session, story: models.Story, mentioned_user_ids: list[i
     exist (bad ids are silently dropped by the FK... no — SQLite/MySQL
     would raise on a truly invalid id, so callers should pass already-
     validated ids). Caller commits."""
+    from app.services.privacy_service import can_mention
     seen: set[int] = set()
     for uid in mentioned_user_ids:
         if uid == story.user_id or uid in seen:
             continue
         seen.add(uid)
+        target = db.get(models.User, uid)
+        # "Allow @mentions from" / blocks: people who don't allow it are skipped
+        if target is not None and not can_mention(db, story.user_id, target):
+            continue
         db.add(models.StoryMention(story_id=story.id, user_id=uid))
 
 

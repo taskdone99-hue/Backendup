@@ -67,7 +67,7 @@ def test_reel_async_upload_returns_202_then_publishes(client, db, make_user, cli
     owner, viewer = make_user("owner"), make_user("viewer")
     client.login(owner)
     r = client.post("/api/reels", files={"file": ("r.mp4", clips["portrait"], "video/mp4")},
-                    data={"caption": "hello"}, headers=ASYNC)
+                    data={"title": "Test title", "caption": "hello"}, headers=ASYNC)
     assert r.status_code == 202, r.text
     body = r.json()
     assert body["status"] == "queued" and body["progress"] == 0
@@ -96,7 +96,7 @@ def test_reel_async_upload_returns_202_then_publishes(client, db, make_user, cli
 
 def test_sync_default_is_unchanged(client, make_user, clips, media_root):
     client.login(make_user("u"))
-    r = client.post("/api/reels", files={"file": ("r.mp4", clips["portrait"], "video/mp4")})
+    r = client.post("/api/reels", files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"})
     assert r.status_code == 201
     assert r.json()["thumbnail_url"] is not None
 
@@ -104,16 +104,16 @@ def test_sync_default_is_unchanged(client, make_user, clips, media_root):
 def test_env_flag_makes_async_the_default(client, make_user, clips, media_root, monkeypatch):
     monkeypatch.setenv("MEDIA_ASYNC_PROCESSING", "1")
     client.login(make_user("u"))
-    assert client.post("/api/reels", files={"file": ("r.mp4", clips["portrait"], "video/mp4")}).status_code == 202
+    assert client.post("/api/reels", files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"}).status_code == 202
     assert client.post("/api/reels?processing=sync",
-                       files={"file": ("r.mp4", clips["portrait"], "video/mp4")}).status_code == 201
+                       files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"}).status_code == 201
 
 
 def test_custom_thumbnail_is_kept(client, make_user, clips, media_root, run_jobs):
     client.login(make_user("u"))
     r = client.post("/api/reels", headers=ASYNC, files={
         "file": ("r.mp4", clips["portrait"], "video/mp4"),
-        "thumbnail": ("t.png", b"\x89PNG\r\n\x1a\nxx", "image/png")})
+        "thumbnail": ("t.png", b"\x89PNG\r\n\x1a\nxx", "image/png")}, data={"title": "Test title"})
     custom = r.json()["media"]["thumbnail_url"]
     assert custom and "/thumbnails/" in custom
     run_jobs()
@@ -148,7 +148,7 @@ def test_long_video_async_valid_and_invalid(client, db, make_user, clips, media_
 def test_transient_failures_retry_with_backoff_then_manual_retry(client, db, make_user, clips, media_root,
                                                                  run_jobs, monkeypatch):
     client.login(make_user("u"))
-    r = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")})
+    r = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"})
     upload_id = r.json()["upload_id"]
     real = media_service.generate_video_thumbnail
     monkeypatch.setattr(media_service, "generate_video_thumbnail", lambda *a, **k: (_ for _ in ()).throw(OSError("disk hiccup")))
@@ -180,7 +180,7 @@ def test_transient_failures_retry_with_backoff_then_manual_retry(client, db, mak
 
 def test_stale_jobs_are_requeued_and_old_failures_cleaned(client, db, make_user, clips, media_root, run_jobs):
     client.login(make_user("u"))
-    r = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")})
+    r = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"})
     job = db.query(models.MediaProcessingJob).filter_by(upload_id=r.json()["upload_id"]).one()
     job.status, job.attempts = "processing", 1
     job.locked_at = datetime.now(timezone.utc) - timedelta(hours=2)
@@ -193,7 +193,7 @@ def test_stale_jobs_are_requeued_and_old_failures_cleaned(client, db, make_user,
     assert job.status == "completed"
 
     # A long-failed job's original is purged, abandoned chunk parts too.
-    r2 = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")})
+    r2 = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"})
     j2 = db.query(models.MediaProcessingJob).filter_by(upload_id=r2.json()["upload_id"]).one()
     reel = db.query(models.Reel).get(j2.target_id)
     j2.status, reel.upload_status = "failed", "FAILED"
@@ -210,7 +210,7 @@ def test_stale_jobs_are_requeued_and_old_failures_cleaned(client, db, make_user,
 
 def test_deleted_reel_while_queued_fails_cleanly(client, db, make_user, clips, media_root, run_jobs):
     client.login(make_user("u"))
-    r = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")})
+    r = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"})
     reel = db.query(models.Reel).get(r.json()["record_id"])
     db.delete(reel)
     db.commit()
@@ -306,7 +306,7 @@ def test_job_status_is_owner_only(client, make_user, clips, media_root):
     owner, other = make_user("o"), make_user("x")
     client.login(owner)
     upload_id = client.post("/api/reels", headers=ASYNC,
-                            files={"file": ("r.mp4", clips["portrait"], "video/mp4")}).json()["upload_id"]
+                            files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"}).json()["upload_id"]
     client.login(other)
     assert client.get(f"/api/media/jobs/{upload_id}").status_code == 404
     assert client.post(f"/api/media/jobs/{upload_id}/retry").status_code == 404

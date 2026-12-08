@@ -60,19 +60,16 @@ def delete_notification(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
+    # Someone else's notification looks like it doesn't exist (same as
+    # PUT /{id}/read) instead of revealing it with a 403.
     notification = (
         db.query(models.Notification)
-        .filter(models.Notification.id == notification_id)
+        .filter(models.Notification.id == notification_id, models.Notification.user_id == current_user.id)
         .first()
     )
     if notification is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found"
-        )
-    if notification.user_id != current_user.id:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail="You can only delete your own notifications",
         )
 
     db.delete(notification)

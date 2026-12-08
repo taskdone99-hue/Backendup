@@ -84,7 +84,7 @@ def test_reel_uid_on_video_path_keeps_old_reel_remix_behaviour(client, make_user
     creator, remixer = make_user("rr_creator"), make_user("rr_remixer")
     reel = make_reel(creator, video_uid=str(uuid.uuid4()))
     client.login(remixer)
-    r = client.post(f"/api/videos/uid/{reel.video_uid}/audio-remix", data={"caption": "my take"},
+    r = client.post(f"/api/videos/uid/{reel.video_uid}/audio-remix", data={"title": "Test title", "caption": "my take"},
                     files={"file": ("r.mp4", b"x", "video/mp4")})
     assert r.status_code == 201, r.text
     assert r.json()["remixed_from_id"] == reel.id and r.json()["caption"] == "my take"
@@ -92,5 +92,5 @@ def test_reel_uid_on_video_path_keeps_old_reel_remix_behaviour(client, make_user
     assert listing["total"] == 1 and listing["items"][0]["remixed_from_id"] == reel.id
     # same as the reel route
     assert client.get(f"/api/reels/uid/{reel.video_uid}/remixes").json()["total"] == 1
-    missing = client.post(f"/api/videos/uid/{reel.video_uid}/audio-remix", data={"caption": "no file"})
+    missing = client.post(f"/api/videos/uid/{reel.video_uid}/audio-remix", data={"title": "Test title", "caption": "no file"})
     assert missing.status_code == 400

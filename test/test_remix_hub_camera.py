@@ -49,6 +49,7 @@ def _clip():
 
 
 def _remix(client, reel, **form):
+    form.setdefault("title", "Test title")   # titles are mandatory on new reels
     return client.post(f"/api/reels/uid/{reel.video_uid}/audio-remix", files=_clip(),
                        data={k: str(v) for k, v in form.items()})
 
@@ -113,10 +114,10 @@ def test_clip_longer_than_the_rest_of_the_track_is_rejected(client, make_user, o
 def test_video_uid_alias_accepts_camera_settings(client, make_user, original):
     client.login(make_user("alias_user"))
     r = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(),
-                    data={"layout": "top_bottom", "speed": "2", "filter": "warm"})
+                    data={"title": "Test title", "layout": "top_bottom", "speed": "2", "filter": "warm"})
     assert r.status_code == 201, r.text
     assert (r.json()["remix_layout"], r.json()["remix_speed"], r.json()["remix_filter"]) == ("top_bottom", 2.0, "warm")
-    bad = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(), data={"speed": "fast"})
+    bad = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(), data={"title": "Test title", "speed": "fast"})
     assert bad.status_code == 400 and "speed must be a number" in bad.json()["message"]
 
 
@@ -280,11 +281,11 @@ def test_D1_non_follower_cannot_remix_a_private_accounts_reel(client, make_user,
     client.login(stranger)
     r = _remix(client, original, layout="pip")
     assert r.status_code == 403 and r.json()["message"] == "This account is private"
-    alias = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip())
+    alias = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(), data={"title": "Test title"})
     assert alias.status_code == 403
-    assert client.post(f"/api/reels/{original.id}/audio-remix", files=_clip()).status_code == 403
+    assert client.post(f"/api/reels/{original.id}/audio-remix", files=_clip(), data={"title": "Test title"}).status_code == 403
     # its sound can't be reused either
-    assert client.post("/api/reels", data={"audio_id": str(audio_id)}, files=_clip()).status_code == 403
+    assert client.post("/api/reels", data={"title": "Test title", "audio_id": str(audio_id)}, files=_clip()).status_code == 403
     assert client.get(f"/api/reels/uid/{original.video_uid}/remixes").status_code == 403
     assert db.query(models.Reel).count() == before           # nothing published
 
@@ -336,7 +337,7 @@ def test_side_by_side_rejected_on_every_remix_route(client, make_user, original,
         assert r.status_code == 400, r.text
         assert r.json()["message"] == "layout must be one of: pip, top_bottom, sequence"
     assert db.query(models.Reel).count() == before          # nothing published
-    ok = client.post(url, files=_clip(), data={"layout": "top_bottom"})
+    ok = client.post(url, files=_clip(), data={"layout": "top_bottom", "title": "Test title"})
     assert ok.status_code == 201 and ok.json()["remix_layout"] == "top_bottom"
 
 
@@ -527,3 +528,76 @@ def test_editing_caption_records_and_notifies_mentions(client, make_user, origin
     client.put(f"/api/reels/{remix['id']}", json={"caption": "still @ed_men_f"})   # not notified twice
     assert db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention,
                                                    target_id=remix["id"]).count() == 1
+
+
+# ------------------------------------------------------------------ mandatory titles + remix ownership
+
+@pytest.mark.parametrize("title", [None, "", "   "])
+def test_title_required_on_new_reels(client, make_user, original, static_dir, title):
+    client.login(make_user(f"tt_{len(title or 'n')}_{title is None}"))
+    data = {} if title is None else {"title": title}
+    for url in ("/api/reels", "/api/videos/upload", f"/api/reels/uid/{original.video_uid}/audio-remix"):
+        r = client.post(url, files=_clip(), data={**data, "caption": "c"})
+        assert r.status_code == 400 and r.json()["message"] == "title is required", (url, r.text)
+    assert len(list((static_dir / "reels").iterdir())) == 1        # nothing saved
+
+
+def test_title_cant_be_cleared_but_old_untitled_reels_still_edit(client, make_user, original, db, make_reel):
+    me = make_user("tt_edit")
+    client.login(me)
+    remix = _remix(client, original, title="First").json()
+    assert remix["title"] == "First"
+    assert client.put(f"/api/reels/{remix['id']}", json={"title": "Second"}).json()["title"] == "Second"
+    for bad in ({"title": None}, {"title": "  "}):
+        assert client.put(f"/api/reels/{remix['id']}", json=bad).status_code == 400
+    old = make_reel(me, video_uid=str(uuid.uuid4()))                 # created before titles were required
+    assert client.put(f"/api/reels/{old.id}", json={"caption": "still editable"}).status_code == 200
+
+
+def test_draft_publish_needs_title(client, db, make_user):
+    me = make_user("tt_draft")
+    draft = models.ReelDraft(user_id=me.id, video_url="/static/reels/d.mp4", caption="no title yet")
+    db.add(draft); db.commit()
+    client.login(me)
+    r = client.post(f"/api/videos/drafts/{draft.id}/publish")
+    assert r.status_code == 400 and r.json()["message"] == "Add a title before publishing"
+
+
+def test_remix_ownership_and_attribution(client, make_user, original, db):
+    a = original.user
+    b = make_user("own_b")
+    client.login(b)
+    remix = _remix(client, original, title="B's take").json()
+    assert remix["user"]["id"] == b.id and remix["remixed_from_id"] == original.id
+    assert remix["remix_of"]["id"] == original.id and remix["remix_of"]["user"]["id"] == a.id
+    db.refresh(original)
+    assert original.user_id == a.id and original.remixed_from_id is None
+    client.login(a)
+    assert client.put(f"/api/reels/{remix['id']}", json={"caption": "mine now"}).status_code == 403
+    assert client.delete(f"/api/reels/{remix['id']}").status_code == 403
+    assert client.get(f"/api/reels/{original.id}").json()["remix_of"] is None
+    client.login(b)
+    assert client.put(f"/api/reels/{original.id}", json={"caption": "x"}).status_code == 403
+    assert client.put(f"/api/reels/{remix['id']}", json={"caption": "edited by me"}).status_code == 200
+
+
+def test_long_video_remix_attribution_block_and_remove(client, make_user, db):
+    a, b, blocked = make_user("lv_a"), make_user("lv_b"), make_user("lv_blocked")
+    video = models.Video(user_id=a.id, video_uid=str(uuid.uuid4()), title="Studio tour", video_url="/static/v.mp4",
+                         upload_status="PUBLISHED", visibility="public", orientation="horizontal", file_size=1,
+                         tags=[], tag_user_ids=[])
+    audio = models.Audio(title="Beat", audio_url="/static/a.mp3", created_by_user_id=a.id)
+    db.add_all([video, audio]); db.add(models.UserBlock(blocker_id=a.id, blocked_id=blocked.id)); db.commit()
+    url = f"/api/videos/uid/{video.video_uid}/audio-remix"
+    client.login(b)
+    r = client.post(url, json={"audio_id": audio.id})
+    assert r.status_code == 201 and r.json()["user"]["id"] == b.id and r.json()["original"]["user"]["id"] == a.id
+    db.refresh(video)
+    assert video.user_id == a.id
+    client.login(blocked)
+    assert client.post(url, json={"audio_id": audio.id}).status_code == 404
+    client.login(a)
+    assert client.delete(url).status_code == 404                      # A can't remove B's remix
+    client.login(b)
+    assert client.delete(url).json()["message"] == "Remix removed"
+    assert client.delete(url).status_code == 404

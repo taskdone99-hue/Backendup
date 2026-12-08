@@ -13,7 +13,7 @@ from app.database import get_db
 from app.routers.comment_routes import _enforce_owner_comment_settings
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services import comment_automation_service
-from app.services.privacy_service import is_blocked, restricted_user_ids
+from app.services.privacy_service import hidden_words_clause, is_blocked, restricted_user_ids
 
 router = APIRouter(tags=["Video Engagement", "Content Interactions"])
 
@@ -49,9 +49,11 @@ def _comment_dict(row: models.VideoComment, user: models.User | None = None, vid
 
 @router.post("/api/videos/{video_id}/comments", status_code=201)
 async def create_video_comment(video_id: int, payload: VideoCommentIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    video = _video(db, video_id)
-    if not video.allow_comments:
-        raise HTTPException(403, "Comments are disabled for this video")
+    # Same access rules as the uid route: hidden / private / blocked -> 404,
+    # and the owner's comment audience + blocked commenters apply.
+    video = _check_video_for_comments(db, db.get(models.Video, video_id), user.id)
+    _require_video_comments_open(video)
+    _enforce_owner_comment_settings(db, video.user_id, user.id)
     row = models.VideoComment(video_id=video_id, user_id=user.id, content=payload.content.strip())
     if not row.content:
         raise HTTPException(400, "Comment cannot be empty")
@@ -62,8 +64,8 @@ async def create_video_comment(video_id: int, payload: VideoCommentIn, db: Sessi
 
 @router.get("/api/videos/{video_id}/comments")
 def list_video_comments(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    _video(db, video_id)
-    q = db.query(models.VideoComment).filter_by(video_id=video_id)
+    video = _check_video_for_comments(db, db.get(models.Video, video_id), user.id)
+    q = _visible_video_comments(db, video, user.id)
     total = q.count()
     rows = q.order_by(models.VideoComment.created_at.desc(), models.VideoComment.id.desc()).offset(offset).limit(limit).all()
     return {"total": total, "limit": limit, "offset": offset, "items": [_comment_dict(r) for r in rows]}
@@ -93,6 +95,11 @@ def _video_for_comments(db: Session, video_uid: str, viewer_id: int | None) -> m
     viewer may not see it: unknown UID, an unpublished draft, a non-public video
     that is not theirs, or the owner blocked them."""
     video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    return _check_video_for_comments(db, video, viewer_id)
+
+
+def _check_video_for_comments(db: Session, video: models.Video | None, viewer_id: int | None) -> models.Video:
+    """Same visibility rules for the id- and uid-based comment routes."""
     if video is None or video.upload_status != "PUBLISHED":
         raise HTTPException(404, "Video not found")
     if viewer_id != video.user_id:
@@ -146,6 +153,20 @@ def delete_video_comment_by_uid(
     return {"message": "Comment deleted", "comment_id": comment_id, "video_uid": video_uid}
 
 
+def _visible_video_comments(db: Session, video: models.Video, viewer_id: int | None):
+    q = db.query(models.VideoComment).filter(models.VideoComment.video_id == video.id)
+    # Hidden Words: hidden from everyone but the comment's author.
+    hidden = hidden_words_clause(db, video.user_id, viewer_id, models.VideoComment.content, models.VideoComment.user_id)
+    if hidden is not None:
+        q = q.filter(hidden)
+    # Restricted commenters are only visible to the owner and to themselves.
+    if viewer_id != video.user_id:
+        restricted = restricted_user_ids(db, video.user_id)
+        if restricted:
+            q = q.filter(or_(models.VideoComment.user_id.notin_(restricted), models.VideoComment.user_id == viewer_id))
+    return q
+
+
 @router.get("/api/videos/uid/{video_uid}/comments")
 def list_video_comments_by_uid(
     video_uid: str,
@@ -160,12 +181,7 @@ def list_video_comments_by_uid(
     if owner is not None and owner.hide_comments and viewer_id != video.user_id:
         raise HTTPException(403, "Comments are hidden on this video")
 
-    q = db.query(models.VideoComment).filter(models.VideoComment.video_id == video.id)
-    # Restricted commenters are only visible to the owner and to themselves.
-    if viewer_id != video.user_id:
-        restricted = restricted_user_ids(db, video.user_id)
-        if restricted:
-            q = q.filter(or_(models.VideoComment.user_id.notin_(restricted), models.VideoComment.user_id == viewer_id))
+    q = _visible_video_comments(db, video, viewer_id)
     total = q.count()
     rows = (
         q.order_by(models.VideoComment.created_at.desc(), models.VideoComment.id.desc())

@@ -16,7 +16,7 @@ from app.services.media_service import save_upload_file
 from app.services import engagement
 from app.services.mention_service import sync_mentions
 from app.services.notification_service import notify_user
-from app.services.privacy_service import restricted_user_ids, is_blocked
+from app.services.privacy_service import hidden_words_clause, restricted_user_ids, is_blocked
 from app.services.video_settings_service import (
     likes_hidden_from,
     require_comments_open,
@@ -35,6 +35,9 @@ def _restrict_filtered(query, owner_id: int, viewer_id: int | None, db: Session)
     still sees their own comment) — real Instagram Restrict semantics: the
     restricted user never finds out their comment is only visible to them
     and the post/reel owner."""
+    hidden = hidden_words_clause(db, owner_id, viewer_id, models.Comment.content, models.Comment.user_id)
+    if hidden is not None:
+        query = query.filter(hidden)
     if viewer_id == owner_id:
         return query
     restricted_ids = restricted_user_ids(db, owner_id)
@@ -368,9 +371,14 @@ def get_comment_replies(
     query = db.query(models.Comment).options(joinedload(models.Comment.user)).filter(
         models.Comment.parent_id == comment_id
     )
+    viewer_id = current_user.id if current_user else None
+    # same restrict / Hidden Words rules as the top-level list
+    parent_content = (db.get(models.Post, comment.post_id) if comment.post_id
+                      else db.get(models.Reel, comment.reel_id) if comment.reel_id else None)
+    if parent_content is not None:
+        query = _restrict_filtered(query, parent_content.user_id, viewer_id, db)
     total = query.count()
     replies = query.order_by(models.Comment.created_at.asc()).offset(offset).limit(limit).all()
-    viewer_id = current_user.id if current_user else None
     items = [_to_comment_out(db, c, viewer_id) for c in replies]
     return schemas.PaginatedCommentsResponse(total=total, limit=limit, offset=offset, items=items)
 

@@ -1030,7 +1030,7 @@ def test_upload_then_configure_then_other_users_see_it_only_when_allowed(client,
     monkeypatch.setattr(video_routes, "save_upload_file", lambda f, folder, allow_video=False: ("/static/reels/u.mp4", "video"))
     monkeypatch.setattr(video_routes, "generate_video_thumbnail", lambda url: None)
     client.login(owner)
-    vid = client.post("/api/videos/upload", files={"file": ("a.mp4", b"x", "video/mp4")}).json()["id"]
+    vid = client.post("/api/videos/upload", files={"file": ("a.mp4", b"x", "video/mp4")}, data={"title": "Test title"}).json()["id"]
     assert _set(client, vid, "language", {"language": "Hindi"}).status_code == 200
     assert _set(client, vid, "visibility", {"visibility": "private"}).status_code == 200
     client.login(fan)
@@ -1044,7 +1044,7 @@ def test_upload_then_configure_then_other_users_see_it_only_when_allowed(client,
 def test_video_upload_rejects_non_video_still(client, make_user, monkeypatch):
     monkeypatch.setattr(video_routes, "save_upload_file", lambda f, folder, allow_video=False: ("/static/x.jpg", "image"))
     client.login(make_user("owner"))
-    r = client.post("/api/videos/upload", files={"file": ("a.jpg", b"x", "image/jpeg")})
+    r = client.post("/api/videos/upload", files={"file": ("a.jpg", b"x", "image/jpeg")}, data={"title": "Test title"})
     assert r.status_code == 400
 
 
@@ -1080,7 +1080,7 @@ def test_reels_api_still_works(client, make_user, monkeypatch):
     monkeypatch.setattr(content_routes, "get_video_duration", lambda url: 12.5)
     monkeypatch.setattr(content_routes, "generate_video_thumbnail", lambda url: "/static/thumbnails/r.jpg")
     client.login(owner)
-    created = client.post("/api/reels", files={"file": ("r.mp4", b"x", "video/mp4")}, data={"caption": "hello"})
+    created = client.post("/api/reels", files={"file": ("r.mp4", b"x", "video/mp4")}, data={"title": "Test title", "caption": "hello"})
     assert created.status_code == 201
     rid = created.json()["id"]
     assert created.json()["visibility"] == "public"

@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import models
+from app.schemas import UserSummaryOut
 from app.auth import get_current_user
 from app.database import get_db
 
@@ -24,7 +25,12 @@ router = APIRouter(tags=["Account Settings"])
 
 class CommentSettingsUpdate(BaseModel):
     allow_comments_from: Literal["everyone", "followers", "following", "off"] | None = None
+    allow_story_comments_from: Literal["everyone", "people_you_follow", "your_followers",
+                                       "people_you_follow_and_your_followers", "off"] | None = None
+    allow_gif_comments: bool | None = None
+    allow_photo_comments: bool | None = None
     filter_offensive_comments: bool | None = None
+    # Hidden Words "custom words": hide comments containing your hidden words
     manual_filter_enabled: bool | None = None
 
     @model_validator(mode="after")
@@ -38,6 +44,10 @@ class CommentSettingsUpdate(BaseModel):
 
 class MentionSettingsUpdate(BaseModel):
     allow_mentions_from: Literal["everyone", "people_you_follow", "no_one"]
+
+
+class CommentBlockCreate(BaseModel):
+    user_id: int = Field(gt=0)
 
 
 class HiddenWordCreate(BaseModel):
@@ -59,28 +69,95 @@ class ScreenTimeSessionCreate(BaseModel):
     started_at: datetime | None = None
 
 
+_COMMENT_SETTING_DEFAULTS = {
+    "allow_comments_from": "everyone",
+    "allow_story_comments_from": "people_you_follow",
+    "allow_gif_comments": True,
+    "allow_photo_comments": True,
+    "filter_offensive_comments": False,
+    "manual_filter_enabled": False,
+}
+
+
+def _comment_settings_out(row) -> dict:
+    out = {key: (getattr(row, key) if row is not None else default) for key, default in _COMMENT_SETTING_DEFAULTS.items()}
+    return out
+
+
 @router.get("/api/users/me/comment-settings")
 def get_comment_settings(db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """Who can comment on your posts / reels / videos and reply to your
+    stories, GIF / photo comments, and the Hidden Words filters."""
     row = db.query(models.UserCommentSettings).filter_by(user_id=user.id).first()
-    return {
-        "allow_comments_from": row.allow_comments_from if row else "everyone",
-        "filter_offensive_comments": row.filter_offensive_comments if row else False,
-        "manual_filter_enabled": row.manual_filter_enabled if row else False,
-    }
+    return _comment_settings_out(row)
 
 
 @router.put("/api/users/me/comment-settings")
 def update_comment_settings(payload: CommentSettingsUpdate, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     row = db.query(models.UserCommentSettings).filter_by(user_id=user.id).first()
     if row is None:
-        row = models.UserCommentSettings(user_id=user.id)
+        row = models.UserCommentSettings(user_id=user.id, **_COMMENT_SETTING_DEFAULTS)
         db.add(row)
     for key, value in payload.model_dump(exclude_unset=True).items():
         setattr(row, key, value)
     db.commit()
     db.refresh(row)
-    return {"message": "Comment settings updated", "allow_comments_from": row.allow_comments_from,
-            "filter_offensive_comments": row.filter_offensive_comments, "manual_filter_enabled": row.manual_filter_enabled}
+    return {"message": "Comment settings updated", **_comment_settings_out(row)}
+
+
+# ---- Block Comments: people who can't comment on your content (they aren't
+# told and can still see it). Separate from blocking an account.
+
+def _comment_block_out(row: models.UserCommentBlock, blocked: models.User) -> dict:
+    return {"id": row.id, "user": UserSummaryOut.model_validate(blocked).model_dump(), "created_at": row.created_at}
+
+
+@router.get("/api/users/me/comment-blocks")
+def list_comment_blocks(
+    limit: int = Query(50, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    query = (
+        db.query(models.UserCommentBlock, models.User)
+        .join(models.User, models.User.id == models.UserCommentBlock.blocked_user_id)
+        .filter(models.UserCommentBlock.owner_id == user.id)
+    )
+    total = query.count()
+    rows = query.order_by(models.UserCommentBlock.id.desc()).offset(offset).limit(limit).all()
+    return {"total": total, "limit": limit, "offset": offset, "items": [_comment_block_out(r, u) for r, u in rows]}
+
+
+@router.post("/api/users/me/comment-blocks", status_code=status.HTTP_201_CREATED)
+def add_comment_block(payload: CommentBlockCreate, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    if payload.user_id == user.id:
+        raise HTTPException(status_code=400, detail="You can't block comments from yourself")
+    target = db.query(models.User).filter(models.User.id == payload.user_id, models.User.is_active.is_(True)).first()
+    if target is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    row = db.query(models.UserCommentBlock).filter_by(owner_id=user.id, blocked_user_id=target.id).first()
+    if row is not None:
+        raise HTTPException(status_code=409, detail="Comments from this account are already blocked")
+    row = models.UserCommentBlock(owner_id=user.id, blocked_user_id=target.id)
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(status_code=409, detail="Comments from this account are already blocked")
+    db.refresh(row)
+    return {"message": "Comments blocked", **_comment_block_out(row, target)}
+
+
+@router.delete("/api/users/me/comment-blocks/{user_id}")
+def remove_comment_block(user_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    row = db.query(models.UserCommentBlock).filter_by(owner_id=user.id, blocked_user_id=user_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Comments from this account aren't blocked")
+    db.delete(row)
+    db.commit()
+    return {"message": "Comments unblocked", "user_id": user_id}
 
 
 @router.get("/api/users/me/mention-settings")
@@ -104,7 +181,11 @@ def update_mention_settings(payload: MentionSettingsUpdate, db: Session = Depend
 @router.get("/api/users/me/hidden-words")
 def list_hidden_words(db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     rows = db.query(models.UserHiddenWord).filter_by(user_id=user.id).order_by(models.UserHiddenWord.id.desc()).all()
-    return {"total": len(rows), "items": [{"id": r.id, "word": r.word, "created_at": r.created_at} for r in rows]}
+    settings = db.query(models.UserCommentSettings).filter_by(user_id=user.id).first()
+    # Comments containing these words are hidden from others while
+    # manual_filter_enabled is on (PUT /api/users/me/comment-settings).
+    return {"total": len(rows), "manual_filter_enabled": bool(settings.manual_filter_enabled) if settings else False,
+            "items": [{"id": r.id, "word": r.word, "created_at": r.created_at} for r in rows]}
 
 
 @router.post("/api/users/me/hidden-words", status_code=status.HTTP_201_CREATED)
@@ -124,6 +205,24 @@ def add_hidden_word(payload: HiddenWordCreate, db: Session = Depends(get_db), us
         raise HTTPException(status_code=409, detail="This hidden word already exists")
     db.refresh(row)
     return {"message": "Hidden word added", "id": row.id, "word": row.word, "created_at": row.created_at}
+
+
+@router.put("/api/users/me/hidden-words/{word_id}")
+def update_hidden_word(word_id: int, payload: HiddenWordCreate, db: Session = Depends(get_db),
+                       user: models.User = Depends(get_current_user)):
+    row = db.query(models.UserHiddenWord).filter_by(id=word_id, user_id=user.id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Hidden word not found")
+    clash = db.query(models.UserHiddenWord).filter(
+        models.UserHiddenWord.user_id == user.id, models.UserHiddenWord.id != word_id,
+        func.lower(models.UserHiddenWord.word) == payload.word.lower(),
+    ).first()
+    if clash:
+        raise HTTPException(status_code=409, detail="This hidden word already exists")
+    row.word = payload.word
+    db.commit()
+    db.refresh(row)
+    return {"message": "Hidden word updated", "id": row.id, "word": row.word, "created_at": row.created_at}
 
 
 @router.delete("/api/users/me/hidden-words/{word_id}")

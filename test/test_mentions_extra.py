@@ -10,6 +10,8 @@ that doesn't assert on notifications or the StoryMention table).
 - story self-mention: no row, no notification
 """
 
+import pytest
+
 from app import models
 
 
@@ -152,3 +154,59 @@ def test_story_mention_unknown_user_404(client, make_user):
         files={"file": ("s.jpg", b"fake image bytes", "image/jpeg")},
     )
     assert resp.status_code == 404
+
+# ---------------------------------------------------------------- "Allow @mentions from"
+
+@pytest.mark.parametrize("setting,follows,expected", [
+    ("everyone", False, True), ("people_you_follow", False, False),
+    ("people_you_follow", True, True), ("no_one", True, False),
+])
+def test_mention_settings_are_enforced(client, db, make_user, setting, follows, expected):
+    author, target = make_user(f"ma_{setting}_{follows}".lower()), make_user(f"mt_{setting}_{follows}".lower())
+    if follows:
+        db.add(models.Follow(follower_id=target.id, following_id=author.id)); db.commit()
+    client.login(target)
+    assert client.put("/api/users/me/mention-settings", json={"allow_mentions_from": setting}).status_code == 200
+    client.login(author)
+    post_id = _make_post(client, caption=f"look @{target.username}")
+    mentioned = db.query(models.Mention).filter_by(target_id=post_id, user_id=target.id).count()
+    notified = db.query(models.Notification).filter_by(user_id=target.id, type=models.NotificationType.mention).count()
+    assert (mentioned == 1) is expected and (notified == 1) is expected
+
+
+def test_mention_settings_validation_and_blocked(client, db, make_user):
+    author, target = make_user("mb_author"), make_user("mb_target")
+    client.login(target)
+    assert client.put("/api/users/me/mention-settings", json={"allow_mentions_from": "aliens"}).status_code == 400
+    db.add(models.UserBlock(blocker_id=target.id, blocked_id=author.id)); db.commit()
+    client.login(author)
+    post_id = _make_post(client, caption="hey @mb_target")
+    assert db.query(models.Mention).filter_by(target_id=post_id, user_id=target.id).count() == 0
+
+
+# ---------------------------------------------------------------- notifications CRUD
+
+def test_notifications_crud(client, db, make_user):
+    me, other = make_user("nc_me"), make_user("nc_other")
+    mine = models.Notification(user_id=me.id, actor_id=other.id, type=models.NotificationType.like, message="liked")
+    theirs = models.Notification(user_id=other.id, actor_id=me.id, type=models.NotificationType.like, message="liked")
+    db.add_all([mine, theirs]); db.commit()
+    client.login(me)
+    listed = client.get("/api/notifications").json()
+    assert listed["total"] == 1 and listed["unread_count"] == 1
+    assert client.put(f"/api/notifications/{theirs.id}/read").status_code == 404
+    assert client.delete(f"/api/notifications/{theirs.id}").status_code == 404          # was 403
+    assert client.put(f"/api/notifications/{mine.id}/read").json()["notification"]["is_read"] is True
+    assert client.put("/api/notifications/read-all").status_code == 200
+    assert client.delete(f"/api/notifications/{mine.id}").status_code == 200
+    assert client.get("/api/notifications").json()["total"] == 0
+
+
+def test_notification_preferences(client, make_user):
+    client.login(make_user("np_me"))
+    assert client.get("/api/notifications/preferences").json()["likes_enabled"] is True
+    r = client.put("/api/notifications/preferences", json={"likes_enabled": False, "push_enabled": False})
+    assert r.status_code == 200 and r.json()["likes_enabled"] is False and r.json()["push_enabled"] is False
+    r = client.put("/api/notifications/preferences", json={"likes_enabled": None})           # was a 500
+    assert r.status_code == 400 and "likes_enabled" in r.json()["message"]
+    assert client.put("/api/notifications/preferences", json={"likes_enabled": "maybe"}).status_code == 400

@@ -125,7 +125,7 @@ def test_create_reel_with_flat_location_fields(seeded_user):
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={
+        data={"title": "Test title", 
             "caption": "at the beach",
             "location_name": "Marina Beach",
             "location_latitude": 13.0500,
@@ -144,7 +144,7 @@ def test_create_reel_without_location_leaves_it_null(seeded_user):
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"caption": "no place tagged"},
+        data={"title": "Test title", "caption": "no place tagged"},
         files={"file": _fake_video()},
     )
     assert resp.status_code == 201
@@ -155,7 +155,7 @@ def test_create_reel_invalid_latitude_rejected(seeded_user):
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"location_name": "Nowhere", "location_latitude": 999},
+        data={"title": "Test title", "location_name": "Nowhere", "location_latitude": 999},
         files={"file": _fake_video()},
     )
     assert resp.status_code == 400
@@ -165,7 +165,7 @@ def test_create_reel_with_existing_location_id_reuses_it(seeded_user):
     first = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"location_name": "Charminar", "location_latitude": 17.3616, "location_longitude": 78.4747},
+        data={"title": "Test title", "location_name": "Charminar", "location_latitude": 17.3616, "location_longitude": 78.4747},
         files={"file": _fake_video()},
     ).json()
     loc_id = first["location"]["id"]
@@ -173,7 +173,7 @@ def test_create_reel_with_existing_location_id_reuses_it(seeded_user):
     second = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"location_id": loc_id},
+        data={"title": "Test title", "location_id": loc_id},
         files={"file": _fake_video()},
     )
     assert second.status_code == 201
@@ -184,7 +184,7 @@ def test_update_video_metadata_sets_and_clears_location(seeded_user):
     created = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"caption": "will set location later"},
+        data={"title": "Test title", "caption": "will set location later"},
         files={"file": _fake_video()},
     ).json()
     assert created["location"] is None
@@ -210,7 +210,7 @@ def test_location_reels_endpoint_lists_tagged_reels(seeded_user):
     created = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"location_name": "Hussain Sagar", "location_latitude": 17.4239, "location_longitude": 78.4738},
+        data={"title": "Test title", "location_name": "Hussain Sagar", "location_latitude": 17.4239, "location_longitude": 78.4738},
         files={"file": _fake_video()},
     ).json()
     loc_id = created["location"]["id"]
@@ -240,7 +240,7 @@ def test_create_reel_without_location(seeded_user):
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"caption": "just a clip, no place"},
+        data={"title": "Test title", "caption": "just a clip, no place"},
         files={"file": _fake_video()},
     )
     assert resp.status_code == 201
@@ -254,7 +254,7 @@ def test_create_reel_with_location_id(seeded_user):
     seed = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={
+        data={"title": "Test title", 
             "location_name": "Golkonda Fort",
             "location_latitude": 17.3833,
             "location_longitude": 78.4011,
@@ -266,7 +266,7 @@ def test_create_reel_with_location_id(seeded_user):
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"caption": "back again", "location_id": loc_id},
+        data={"title": "Test title", "caption": "back again", "location_id": loc_id},
         files={"file": _fake_video()},
     )
     assert resp.status_code == 201
@@ -281,7 +281,7 @@ def test_create_reel_with_new_location_details(seeded_user):
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={
+        data={"title": "Test title", 
             "caption": "new spot",
             "location_name": "Ramoji Film City",
             "location_address": "Anaspur Village",
@@ -309,7 +309,7 @@ def test_create_reel_empty_optional_location_fields_not_rejected(seeded_user):
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={
+        data={"title": "Test title", 
             "caption": "swagger blank fields",
             "location_id": "",
             "location_name": "",
@@ -333,7 +333,7 @@ def test_create_reel_blank_coordinates_with_location_name_still_creates_location
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={
+        data={"title": "Test title", 
             "location_name": "Some Unnamed Spot",
             "location_latitude": "",
             "location_longitude": "",
@@ -354,7 +354,7 @@ def test_create_reel_invalid_latitude_still_rejected_with_real_value(seeded_user
     resp = client.post(
         "/api/reels",
         headers=_auth_headers(seeded_user),
-        data={"location_name": "Nowhere", "location_latitude": "999"},
+        data={"title": "Test title", "location_name": "Nowhere", "location_latitude": "999"},
         files={"file": _fake_video()},
     )
     assert resp.status_code == 400

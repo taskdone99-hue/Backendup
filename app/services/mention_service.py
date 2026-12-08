@@ -77,8 +77,12 @@ def sync_mentions(
         .all()
     )
     existing_user_ids = {row.user_id for row in existing_rows}
+    # "Allow @mentions from" (and blocks) decide new mentions; ones already
+    # recorded stay while the text still has them.
+    from app.services.privacy_service import can_mention
     wanted_users = {
-        u.id: u for name, u in matched_by_username.items() if name != author_username
+        u.id: u for name, u in matched_by_username.items()
+        if name != author_username and (u.id in existing_user_ids or can_mention(db, author_id, u))
     }
 
     for row in existing_rows:

@@ -49,6 +49,11 @@ from app.auth import get_current_user, get_current_user_optional  # noqa: E402
 from app.database import Base, get_db  # noqa: E402
 from app.main import app  # noqa: E402
 from app.services import notification_service  # noqa: E402
+from app.services import email_service  # noqa: E402
+
+# Tests never send real email: use the explicit development backend (the
+# email tests switch back to "auto" / MSG91 with the API mocked).
+email_service.EMAIL_BACKEND = "console"
 
 
 class _NullWebSocketManager:

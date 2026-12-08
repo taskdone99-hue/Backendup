@@ -1,5 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from app import models
 
 
@@ -85,3 +87,64 @@ def test_analytics_dashboard_returns_metrics_and_revenue_unavailable(client, db,
     assert data["metrics"]["estimated_revenue"]["value"] is None
     assert data["realtime_views"]["window_hours"] == 48
     assert len(data["realtime_views"]["timeline"]) >= 48
+
+
+# ---------------------------------------------------------------- analytics content search
+
+def _seed_analytics(db, make_user, make_reel, make_post):
+    import uuid
+    me, fan1, fan2 = make_user("an_me"), make_user("an_fan1"), make_user("an_fan2")
+    reel = make_reel(me, video_uid=str(uuid.uuid4()), title="Sunset timelapse", caption="golden hour",
+                     hashtags=["travel", "goa"])
+    reel2 = make_reel(me, video_uid=str(uuid.uuid4()), title="Kitchen hacks", caption="quick tips")
+    post = make_post(me, caption="weekend dump")
+    tag = models.Hashtag(name="foodie"); db.add(tag); db.flush()
+    db.add(models.PostHashtag(post_id=post.id, hashtag_id=tag.id))
+    video = models.Video(user_id=me.id, video_uid=str(uuid.uuid4()), title="Studio tour", description="behind the scenes",
+                         video_url="/static/v.mp4", upload_status="PUBLISHED", visibility="public",
+                         orientation="horizontal", file_size=1, tags=["studio"], tag_user_ids=[])
+    db.add(video); db.flush()
+    for f in (fan1, fan2):
+        db.add(models.ReelInsightEvent(reel_id=reel2.id, viewer_id=f.id, event_type="view", audience_type="follower",
+                                       client_event_id=uuid.uuid4().hex))
+    db.add(models.Like(user_id=fan1.id, target_type=models.LikeTargetType.reel, target_id=reel.id))
+    db.add(models.Comment(post_id=post.id, user_id=fan1.id, content="nice"))
+    db.add(models.VideoLike(video_id=video.id, user_id=fan2.id))
+    other = make_user("an_other")
+    make_reel(other, video_uid=str(uuid.uuid4()), title="Sunset somewhere else")      # not mine
+    db.commit()
+    return me, reel, reel2, post, video
+
+
+@pytest.mark.parametrize("q,expected_type", [
+    ("sunset", "reel"), ("#travel", "reel"), ("goa", "reel"), ("Kitchen", "reel"),
+    ("foodie", "post"), ("weekend", "post"), ("studio", "video"), ("scenes", "video"),
+])
+def test_analytics_search_title_caption_hashtags(client, db, make_user, make_reel, make_post, q, expected_type):
+    me, *_ = _seed_analytics(db, make_user, make_reel, make_post)
+    client.login(me)
+    r = client.get("/api/analytics/content", params={"q": q})
+    assert r.status_code == 200
+    items = r.json()["items"]
+    assert [i["content_type"] for i in items] == [expected_type], items
+
+
+def test_analytics_metrics_sort_and_filters(client, db, make_user, make_reel, make_post):
+    me, reel, reel2, post, video = _seed_analytics(db, make_user, make_reel, make_post)
+    client.login(me)
+    body = client.get("/api/analytics/content").json()
+    assert body["pagination"]["total"] == 4 and body["filters"]["sort"] == "latest"
+    by = {(i["content_type"], i["id"]): i for i in body["items"]}
+    assert by[("reel", reel.id)]["title"] == "Sunset timelapse" and by[("reel", reel.id)]["likes_count"] == 1
+    assert by[("reel", reel2.id)]["views_count"] == 2
+    assert by[("post", post.id)]["comments_count"] == 1 and by[("post", post.id)]["views_count"] is None
+    assert by[("video", video.id)]["likes_count"] == 1 and by[("video", video.id)]["uid"] == video.video_uid
+    top = client.get("/api/analytics/content", params={"sort": "most_viewed"}).json()["items"][0]
+    assert (top["content_type"], top["id"]) == ("reel", reel2.id)
+    reels = client.get("/api/analytics/content", params={"content_type": "reel", "sort": "most_liked"}).json()
+    assert [i["id"] for i in reels["items"]] == [reel.id, reel2.id]
+    assert client.get("/api/analytics/content", params={"q": "%"}).json()["pagination"]["total"] == 0
+    assert client.get("/api/analytics/content", params={"sort": "popular"}).status_code == 400
+    assert client.get("/api/analytics/content", params={"content_type": "story"}).status_code == 400
+    page2 = client.get("/api/analytics/content", params={"limit": 3, "page": 2}).json()
+    assert len(page2["items"]) == 1 and page2["pagination"]["has_previous"] is True

@@ -7,86 +7,156 @@ pretend that post/video playback analytics exist where no event source is stored
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import func, or_
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.orm import Session
 
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
+from app.routers.explore_routes import _count_sq, _n, _pattern, _tag_pattern
 
 router = APIRouter(prefix="/api/analytics", tags=["Creator Analytics"])
 ContentType = Literal["all", "post", "reel", "video"]
+SortKey = Literal["latest", "most_viewed", "most_liked", "most_commented"]
 
 
-def _post_item(row: models.Post) -> dict:
+def _hashtag_list(value) -> list[str]:
+    return [str(v) for v in value] if isinstance(value, list) else []
+
+
+def _post_item(row: models.Post, likes: int, comments: int, hashtags: list[str]) -> dict:
     return {
-        "content_type": "post", "id": row.id, "title": None,
-        "caption": row.caption, "media_url": row.media_url,
+        "content_type": "post", "id": row.id, "uid": None, "title": None,
+        "caption": row.caption, "hashtags": hashtags, "media_url": row.media_url,
         "thumbnail_url": row.media_url, "created_at": row.created_at,
+        # posts have no view tracking
+        "views_count": None, "likes_count": likes, "comments_count": comments,
     }
 
 
-def _reel_item(row: models.Reel) -> dict:
+def _reel_item(row: models.Reel, views: int, likes: int, comments: int) -> dict:
     return {
-        "content_type": "reel", "id": row.id, "title": None,
-        "caption": row.caption, "media_url": row.video_url,
+        "content_type": "reel", "id": row.id, "uid": row.video_uid, "title": row.title,
+        "caption": row.caption, "hashtags": _hashtag_list(row.hashtags), "media_url": row.video_url,
         "thumbnail_url": row.thumbnail_url, "created_at": row.created_at,
+        "views_count": views, "likes_count": likes, "comments_count": comments,
     }
 
 
-def _video_item(row: models.Video) -> dict:
+def _video_item(row: models.Video, views: int, likes: int, comments: int) -> dict:
     return {
-        "content_type": "video", "id": row.id, "title": row.title,
-        "caption": row.description, "media_url": row.video_url,
+        "content_type": "video", "id": row.id, "uid": row.video_uid, "title": row.title,
+        "caption": row.description, "hashtags": _hashtag_list(row.tags), "media_url": row.video_url,
         "thumbnail_url": row.thumbnail_url, "created_at": row.created_at,
+        "views_count": views, "likes_count": likes, "comments_count": comments,
     }
+
+
+def _order(sort: str, created, views, likes, comments, ident):
+    return {
+        "latest": [created.desc()],
+        "most_viewed": [views.desc(), created.desc()],
+        "most_liked": [likes.desc(), created.desc()],
+        "most_commented": [comments.desc(), created.desc()],
+    }[sort] + [ident.desc()]
+
+
+def _merge_key(sort: str):
+    field = {"most_viewed": "views_count", "most_liked": "likes_count", "most_commented": "comments_count"}.get(sort)
+    def key(item):
+        created = (item["created_at"] is not None, item["created_at"], item["id"])
+        return ((item[field] or 0), *created) if field else created
+    return key
 
 
 @router.get("/content", summary="Search my posts, reels and videos for analytics")
 def search_analytics_content(
-    q: str | None = Query(default=None, max_length=150, description="Search title or caption"),
+    q: str | None = Query(default=None, max_length=150,
+                          description="Search title, caption and hashtags ('#tag' or 'tag')"),
     content_type: ContentType = Query(default="all"),
+    sort: SortKey = Query(default="latest"),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    """Return the authenticated creator's content, newest first, with search.
+    """The signed-in creator's own posts, reels and videos with their views,
+    likes and comments; search and sort. Only your own content is listed.
+    Detailed reel analytics: GET /api/reels/{id}/insights.
 
     Pagination is applied after merging the per-type result sets so mixed
-    content has one consistent newest-first ordering.
+    content has one consistent ordering.
     """
     needle = (q or "").strip()
-    pattern = f"%{needle}%" if needle else None
+    pat = _pattern(needle) if needle else None
+    tag = _tag_pattern(needle) if needle else None
     items: list[dict] = []
     total = 0
     start = (page - 1) * limit
     # Fetch only enough rows from each content type to construct the requested
     # merged page; this avoids loading a creator's entire library into memory.
     fetch_limit = start + limit
+    L = models.Like
 
     if content_type in ("all", "post"):
-        query = db.query(models.Post).filter(models.Post.user_id == user.id)
-        if pattern:
-            query = query.filter(models.Post.caption.ilike(pattern))
-        total += query.with_entities(func.count(models.Post.id)).scalar() or 0
-        items.extend(_post_item(row) for row in query.order_by(models.Post.created_at.desc(), models.Post.id.desc()).limit(fetch_limit).all())
+        P, C = models.Post, models.Comment
+        query = db.query(P).filter(P.user_id == user.id)
+        if pat:
+            tagged = (select(models.PostHashtag.post_id)
+                      .join(models.Hashtag, models.Hashtag.id == models.PostHashtag.hashtag_id)
+                      .where(models.Hashtag.name.ilike(tag, escape="\\")))
+            query = query.filter(or_(P.caption.ilike(pat, escape="\\"), P.id.in_(tagged)))
+        total += query.with_entities(func.count(P.id)).scalar() or 0
+        likes = _count_sq(L.id, L.target_id, L.target_type == models.LikeTargetType.post)
+        comments = _count_sq(C.id, C.post_id, C.post_id.isnot(None))
+        zero = func.coalesce(None, 0)
+        rows = (query.outerjoin(likes, likes.c.key == P.id).outerjoin(comments, comments.c.key == P.id)
+                .add_columns(_n(likes), _n(comments))
+                .order_by(*_order(sort, P.created_at, zero, _n(likes), _n(comments), P.id))
+                .limit(fetch_limit).all())
+        names: dict[int, list[str]] = {}
+        if rows:
+            for post_id, name in (db.query(models.PostHashtag.post_id, models.Hashtag.name)
+                                  .join(models.Hashtag, models.Hashtag.id == models.PostHashtag.hashtag_id)
+                                  .filter(models.PostHashtag.post_id.in_([r[0].id for r in rows])).all()):
+                names.setdefault(post_id, []).append(name)
+        items.extend(_post_item(r, l, c, sorted(names.get(r.id, []))) for r, l, c in rows)
 
     if content_type in ("all", "reel"):
-        query = db.query(models.Reel).filter(models.Reel.user_id == user.id)
-        if pattern:
-            query = query.filter(models.Reel.caption.ilike(pattern))
-        total += query.with_entities(func.count(models.Reel.id)).scalar() or 0
-        items.extend(_reel_item(row) for row in query.order_by(models.Reel.created_at.desc(), models.Reel.id.desc()).limit(fetch_limit).all())
+        R, E, C = models.Reel, models.ReelInsightEvent, models.Comment
+        query = db.query(R).filter(R.user_id == user.id)
+        if pat:
+            query = query.filter(or_(R.caption.ilike(pat, escape="\\"), R.title.ilike(pat, escape="\\"),
+                                     cast(R.hashtags, String).ilike(tag, escape="\\")))
+        total += query.with_entities(func.count(R.id)).scalar() or 0
+        views = _count_sq(E.id, E.reel_id, E.event_type == "view")
+        likes = _count_sq(L.id, L.target_id, L.target_type == models.LikeTargetType.reel)
+        comments = _count_sq(C.id, C.reel_id, C.reel_id.isnot(None))
+        rows = (query.outerjoin(views, views.c.key == R.id).outerjoin(likes, likes.c.key == R.id)
+                .outerjoin(comments, comments.c.key == R.id)
+                .add_columns(_n(views), _n(likes), _n(comments))
+                .order_by(*_order(sort, R.created_at, _n(views), _n(likes), _n(comments), R.id))
+                .limit(fetch_limit).all())
+        items.extend(_reel_item(r, v, l, c) for r, v, l, c in rows)
 
     if content_type in ("all", "video"):
-        query = db.query(models.Video).filter(models.Video.user_id == user.id)
-        if pattern:
-            query = query.filter(or_(models.Video.title.ilike(pattern), models.Video.description.ilike(pattern)))
-        total += query.with_entities(func.count(models.Video.id)).scalar() or 0
-        items.extend(_video_item(row) for row in query.order_by(models.Video.created_at.desc(), models.Video.id.desc()).limit(fetch_limit).all())
+        V, E, VL, VC = models.Video, models.VideoInsightEvent, models.VideoLike, models.VideoComment
+        query = db.query(V).filter(V.user_id == user.id)
+        if pat:
+            query = query.filter(or_(V.title.ilike(pat, escape="\\"), V.description.ilike(pat, escape="\\"),
+                                     cast(V.tags, String).ilike(tag, escape="\\")))
+        total += query.with_entities(func.count(V.id)).scalar() or 0
+        views = _count_sq(E.id, E.video_id, E.event_type == "view")
+        likes = _count_sq(VL.id, VL.video_id)
+        comments = _count_sq(VC.id, VC.video_id)
+        rows = (query.outerjoin(views, views.c.key == V.id).outerjoin(likes, likes.c.key == V.id)
+                .outerjoin(comments, comments.c.key == V.id)
+                .add_columns(_n(views), _n(likes), _n(comments))
+                .order_by(*_order(sort, V.created_at, _n(views), _n(likes), _n(comments), V.id))
+                .limit(fetch_limit).all())
+        items.extend(_video_item(r, v, l, c) for r, v, l, c in rows)
 
-    items.sort(key=lambda item: (item["created_at"] is not None, item["created_at"], item["id"]), reverse=True)
+    items.sort(key=_merge_key(sort), reverse=True)
     selected = items[start:start + limit]
     return {
         "items": selected,
@@ -96,6 +166,7 @@ def search_analytics_content(
             "has_next": start + limit < total,
             "has_previous": page > 1,
         },
-        "filters": {"query": needle or None, "content_type": content_type},
+        "filters": {"query": needle or None, "content_type": content_type, "sort": sort},
         "supported_content_types": ["post", "reel", "video"],
+        "supported_sorts": ["latest", "most_viewed", "most_liked", "most_commented"],
     }

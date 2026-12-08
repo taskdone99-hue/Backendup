@@ -29,7 +29,8 @@ from app.auth import (
     OTP_MAX_ATTEMPTS,
 )
 from app.services.sms_service import send_otp_sms
-from app.services.email_service import send_otp_email, send_password_reset_email
+from app.services import email_service
+from app.services.email_service import EmailDeliveryError, send_otp_email, send_password_reset_email
 from app.services.msg91_service import (
     verify_msg91_access_token,
     MSG91ConfigError,
@@ -40,6 +41,17 @@ from app.services.msg91_service import (
 router = APIRouter(prefix="/api/auth", tags=["auth"])
 
 DEBUG_RETURN_OTP = os.getenv("DEBUG_RETURN_OTP", "false").lower() == "true"
+
+
+def _debug_otp(otp: str | None, channel: OTPChannel) -> str | None:
+    """The code in the API response is a local-development aid only: never
+    returned once real email delivery (MSG91 / SMTP) is configured, so a
+    server can't hand out password-reset codes to whoever asks."""
+    if not (DEBUG_RETURN_OTP and otp):
+        return None
+    if channel == OTPChannel.email and email_service.delivery_configured():
+        return None
+    return otp
 
 
 # ---- internal helpers ----
@@ -99,24 +111,34 @@ def _issue_otp(db: Session, identifier: str, channel: OTPChannel, purpose: OTPPu
     ).update({"is_used": True})
 
     otp = generate_otp()
-    db.add(
-        models.OTP(
-            identifier=identifier,
-            channel=channel,
-            purpose=purpose,
-            otp_hash=hash_otp(otp),
-            expires_at=otp_expiry_time(),
-        )
+    record = models.OTP(
+        identifier=identifier,
+        channel=channel,
+        purpose=purpose,
+        otp_hash=hash_otp(otp),
+        expires_at=otp_expiry_time(),
     )
+    db.add(record)
     db.commit()
 
-    if channel == OTPChannel.email:
-        if purpose == OTPPurpose.reset_password:
-            send_password_reset_email(identifier, otp)
+    try:
+        if channel == OTPChannel.email:
+            if purpose == OTPPurpose.reset_password:
+                send_password_reset_email(identifier, otp)
+            else:
+                send_otp_email(identifier, otp)
         else:
-            send_otp_email(identifier, otp)
-    else:
-        send_otp_sms(identifier, otp)
+            send_otp_sms(identifier, otp)
+    except EmailDeliveryError:
+        # The code never reached the user: drop it (so the resend cooldown
+        # doesn't block a retry) and say so. email_service logged why,
+        # without the code.
+        db.delete(record)
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="We couldn't send the code right now. Please try again in a moment.",
+        )
 
     return otp
 
@@ -343,7 +365,7 @@ def register(payload: schemas.RegisterRequest, db: Session = Depends(get_db)):
         message="Enter the code we sent to finish creating your account",
         identifier=identifier,
         expires_in_seconds=OTP_EXPIRE_MINUTES * 60,
-        debug_otp=otp if DEBUG_RETURN_OTP else None,
+        debug_otp=_debug_otp(otp, channel),
     )
 
 
@@ -439,7 +461,7 @@ def forgot_password(payload: schemas.ForgotPasswordRequest, db: Session = Depend
             otp = _issue_otp(db, identifier, channel, OTPPurpose.reset_password)
         except HTTPException:
             pass
-        debug_otp = otp if (DEBUG_RETURN_OTP and otp) else None
+        debug_otp = _debug_otp(otp, channel)
     else:
         debug_otp = None
 
@@ -492,7 +514,7 @@ def request_otp(payload: schemas.RequestOTPRequest, db: Session = Depends(get_db
         message="OTP sent successfully",
         identifier=identifier,
         expires_in_seconds=OTP_EXPIRE_MINUTES * 60,
-        debug_otp=otp if DEBUG_RETURN_OTP else None,
+        debug_otp=_debug_otp(otp, channel),
     )
 
 
@@ -645,7 +667,7 @@ def request_change_email(
         message="Verification code sent to the new email address",
         identifier=payload.email,
         expires_in_seconds=OTP_EXPIRE_MINUTES * 60,
-        debug_otp=otp if DEBUG_RETURN_OTP else None,
+        debug_otp=_debug_otp(otp, OTPChannel.email),
     )
 
 
@@ -683,7 +705,7 @@ def request_change_phone(
         message="Verification code sent to the new phone number",
         identifier=payload.phone_number,
         expires_in_seconds=OTP_EXPIRE_MINUTES * 60,
-        debug_otp=otp if DEBUG_RETURN_OTP else None,
+        debug_otp=_debug_otp(otp, OTPChannel.phone),
     )
 
 
@@ -735,7 +757,7 @@ def request_delete_account(
         message="Account deletion verification code sent",
         identifier=identifier,
         expires_in_seconds=OTP_EXPIRE_MINUTES * 60,
-        debug_otp=otp if DEBUG_RETURN_OTP else None,
+        debug_otp=_debug_otp(otp, payload.channel),
     )
 
 
