@@ -2565,6 +2565,58 @@ class ConversationMuteOut(BaseModel):
     shot_sounds: bool
 
 
+SKIP_SECONDS = 10
+# A player can report a position a little past the end (rounding / last frame).
+SKIP_END_TOLERANCE_SECONDS = 1.0
+
+
+class VideoSkipRequest(BaseModel):
+    """Long-video 10-second skip (double-tap). Send direction OR side."""
+
+    current_position_seconds: float = Field(..., ge=0, le=172800, description="Where the player is now, in seconds")
+    direction: Literal["forward", "backward"] | None = Field(default=None, description="forward = +10 s, backward = -10 s")
+    side: Literal["right", "left"] | None = Field(default=None, description="Double-tap side: right = forward, left = backward")
+    quality: str | None = Field(default=None, description="Rendition being played (e.g. 720p), 'original' or 'auto' (default)")
+
+    @model_validator(mode="after")
+    def _direction_or_side(self):
+        if self.direction is None and self.side is None:
+            raise ValueError("Send direction (forward | backward) or side (right | left)")
+        implied = {"right": "forward", "left": "backward"}.get(self.side) if self.side else None
+        if self.direction and implied and self.direction != implied:
+            raise ValueError(f"side '{self.side}' means {implied}, but direction is '{self.direction}'")
+        if self.direction is None:
+            self.direction = implied
+        if self.side is None:
+            self.side = "right" if self.direction == "forward" else "left"
+        return self
+
+
+class VideoPlaybackQualityOut(BaseModel):
+    quality: str
+    url: str
+    width: int | None = None
+    height: int | None = None
+
+
+class VideoSkipResponse(BaseModel):
+    message: str
+    video_id: int
+    video_uid: str | None = None
+    direction: str
+    side: str
+    skip_seconds: int = SKIP_SECONDS
+    previous_position_seconds: float
+    position_seconds: float           # the updated playback position - seek the player here
+    skipped_seconds: float            # actually moved (negative when going back; less than 10 at an edge)
+    duration_seconds: float
+    remaining_seconds: float
+    at_start: bool
+    at_end: bool
+    clamped: bool                     # hit 0 or the end, so the full 10 s couldn't be skipped
+    playback: VideoPlaybackQualityOut | None = None   # the rendition to keep playing (null for auto)
+
+
 class ShotReplayResponse(BaseModel):
     message: str
     message_id: int

@@ -14,7 +14,7 @@ is listed under `processing_qualities`, never as a URL.
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
-from app import models
+from app import models, schemas
 from app.auth import get_current_user_optional
 from app.database import get_db
 from app.routers.chat_routes import _video_visible_to
@@ -124,3 +124,83 @@ def get_video_qualities(
 ):
     video = db.query(models.Video).filter(models.Video.id == video_id).first()
     return _video_response(db, background, video, viewer, quality)
+
+
+# ---------------------------------------------------------------- 10-second skip (double-tap)
+#
+#   POST /api/videos/uid/{video_uid}/playback/skip
+#   POST /api/videos/{video_id}/playback/skip
+#
+# Double-tap right = forward 10 s, left = back 10 s. The new position is
+# kept between 0 and the video's duration. All renditions are transcodes of
+# the same source with the same duration, so the position is valid for every
+# quality; the response names the rendition to keep playing.
+
+def _playback_quality(db: Session, video: models.Video, quality: str | None):
+    """The rendition being played: read-only (never starts a transcode)."""
+    if quality is None or quality.lower() == "auto":
+        return None
+    quality = quality.lower()
+    if quality == "original":
+        if not video.video_url:
+            raise HTTPException(404, "This video has no playable file")
+        return schemas.VideoPlaybackQualityOut(quality="original", url=video.video_url)
+    if quality not in vqs.SUPPORTED_QUALITIES:
+        raise HTTPException(400, "quality must be auto, original or one of: " + ", ".join(vqs.SUPPORTED_QUALITIES))
+    row = db.query(models.MediaVariant).filter_by(content_type="video", content_id=video.id, quality=quality).first()
+    if row is None or row.status != "ready" or not row.url or row.source_url != video.video_url:
+        detail = (f"{quality} is still being generated" if row is not None and row.status == "processing"
+                  else f"{quality} is not available for this video")
+        raise HTTPException(404, detail)
+    return schemas.VideoPlaybackQualityOut(quality=quality, url=row.url, width=row.width, height=row.height)
+
+
+def _skip(db: Session, video: models.Video | None, viewer, payload: schemas.VideoSkipRequest) -> schemas.VideoSkipResponse:
+    viewer_id = viewer.id if viewer else None
+    if video is None or not _video_visible_to(db, video, viewer_id):
+        raise HTTPException(404, "Video not found")
+    duration = float(video.duration_seconds or 0)
+    if duration <= 0:
+        raise HTTPException(409, "This video's duration isn't known yet (it may still be processing)")
+    current = payload.current_position_seconds
+    if current > duration + schemas.SKIP_END_TOLERANCE_SECONDS:
+        raise HTTPException(400, f"current_position_seconds is past the end of the video ({duration:g} s)")
+    current = min(current, duration)
+    playback = _playback_quality(db, video, payload.quality)
+    step = schemas.SKIP_SECONDS if payload.direction == "forward" else -schemas.SKIP_SECONDS
+    position = round(max(0.0, min(duration, current + step)), 3)
+    moved = round(position - current, 3)
+    return schemas.VideoSkipResponse(
+        message=f"Skipped {'forward' if step > 0 else 'back'} {abs(moved):g} seconds",
+        video_id=video.id, video_uid=video.video_uid, direction=payload.direction, side=payload.side,
+        previous_position_seconds=round(current, 3), position_seconds=position, skipped_seconds=moved,
+        duration_seconds=duration, remaining_seconds=round(duration - position, 3),
+        at_start=position <= 0, at_end=position >= duration, clamped=abs(moved) < schemas.SKIP_SECONDS,
+        playback=playback,
+    )
+
+
+@router.post("/api/videos/uid/{video_uid}/playback/skip", response_model=schemas.VideoSkipResponse,
+             summary="Long video: skip 10 seconds forward / back (double-tap)")
+def skip_video_by_uid(
+    video_uid: str,
+    payload: schemas.VideoSkipRequest,
+    db: Session = Depends(get_db),
+    viewer: models.User | None = Depends(get_current_user_optional),
+):
+    """Double-tap right (`direction: forward` / `side: right`) = +10 s, left = -10 s.
+    Returns the updated position, never below 0 or past the duration."""
+    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    return _skip(db, video, viewer, payload)
+
+
+@router.post("/api/videos/{video_id}/playback/skip", response_model=schemas.VideoSkipResponse,
+             summary="Long video: skip 10 seconds forward / back (double-tap)")
+def skip_video(
+    video_id: int,
+    payload: schemas.VideoSkipRequest,
+    db: Session = Depends(get_db),
+    viewer: models.User | None = Depends(get_current_user_optional),
+):
+    video = db.query(models.Video).filter(models.Video.id == video_id).first()
+    return _skip(db, video, viewer, payload)
