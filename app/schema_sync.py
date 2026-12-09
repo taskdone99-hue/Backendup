@@ -29,6 +29,10 @@ logger = logging.getLogger("schema_sync")
 
 # table -> [(column, DDL type)]
 _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    # Notification settings: Stories toggle.
+    "notification_preferences": [
+        ("stories_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+    ],
     # Chat settings: Shot Replay Allowance (shared per chat).
     "conversation_disappearing_settings": [
         ("shot_replay_allowance", "INTEGER NULL"),

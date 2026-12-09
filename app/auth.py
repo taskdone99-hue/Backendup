@@ -43,10 +43,11 @@ bearer_scheme_optional = HTTPBearer(auto_error=False)
 # passlib/bcrypt version incompatibilities that don't matter for this
 # use case, while still keeping the raw OTP out of the database.
 
-def generate_otp() -> str:
-    """Cryptographically random numeric OTP, zero-padded to OTP_LENGTH digits."""
-    upper_bound = 10**OTP_LENGTH
-    return str(secrets.randbelow(upper_bound)).zfill(OTP_LENGTH)
+def generate_otp(length: int | None = None) -> str:
+    """Cryptographically random numeric OTP, zero-padded to `length` digits
+    (OTP_LENGTH by default)."""
+    length = length or OTP_LENGTH
+    return str(secrets.randbelow(10**length)).zfill(length)
 
 
 def hash_otp(otp: str) -> str:

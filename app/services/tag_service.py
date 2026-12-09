@@ -207,6 +207,54 @@ def replace_post_tags(
     return created
 
 
+def replace_tags(
+    db: Session, content_type: str, content, tagger: models.User, user_ids: list[int]
+) -> list:
+    """Full replace of the people tagged on `content` (any content type):
+    tags anyone new through add_tags (block / allow_tags_from / visibility
+    checks, 403 when not allowed; pending when the person approves tags
+    manually) and untags anyone left off. Returns the new tags to notify."""
+    Tag = TAG_MODEL[content_type]
+    ids = list(dict.fromkeys(user_ids))
+    existing = {t.user_id: t for t in db.query(Tag).filter(fk_column(content_type) == content.id).all()}
+    created = add_tags(db, content_type, content, tagger, [(uid, None, None) for uid in ids])
+    for uid in set(existing) - set(ids):
+        db.delete(existing[uid])
+    db.flush()
+    return created
+
+
+def video_tag_ids(db: Session, video, viewer_id: int | None) -> list[int]:
+    """`tag_user_ids` as a given viewer may see it on a long video: approved
+    tags for everyone, pending ones only for the owner and the tagged person.
+    Videos from before VideoTag rows were kept fall back to the stored list."""
+    rows = (
+        db.query(models.VideoTag)
+        .filter(models.VideoTag.video_id == video.id)
+        .order_by(models.VideoTag.tagged_at, models.VideoTag.id)
+        .all()
+    )
+    if not rows:
+        return list(video.tag_user_ids or [])
+    if viewer_id is not None and viewer_id == video.user_id:
+        return [t.user_id for t in rows]
+    return [t.user_id for t in rows if t.is_approved or (viewer_id is not None and t.user_id == viewer_id)]
+
+
+def notify_new_tags_sync(db: Session, content_type: str, content_id: int, actor: models.User, new_tags: list) -> None:
+    """notify_new_tags for sync (threadpool) route handlers."""
+    if not any(t.user_id != actor.id for t in new_tags):
+        return
+    import asyncio
+    import functools
+    import anyio.from_thread
+    call = functools.partial(notify_new_tags, db, content_type, content_id, actor, new_tags)
+    try:
+        anyio.from_thread.run(call)
+    except RuntimeError:          # not inside a worker thread (direct call)
+        asyncio.run(call())
+
+
 async def notify_new_tags(
     db: Session, content_type: str, content_id: int, actor: models.User, new_tags: list
 ) -> None:

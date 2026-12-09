@@ -718,3 +718,144 @@ def test_pending_video_tag_listed_once_and_review_actions(client, db, make_user)
     assert client.post(f"/api/tags/video/{video.id}/decline").status_code == 200
     assert client.post(f"/api/tags/video/{video.id}/approve").status_code == 404
     assert client.post(f"/api/tags/podcast/{video.id}/approve").status_code == 400
+
+
+# ---------------------------------------------------------------- following-only + manual approval on every upload path
+
+@pytest.fixture()
+def strict(make_user, follow, set_tag_settings):
+    """friend: allow_tags_from=following + approve_tags_manually=true.
+    fan follows the friend's tagger? No: `ok_tagger` is followed by friend, `stranger` is not."""
+    friend, ok_tagger, stranger, viewer = (make_user("st_friend"), make_user("st_ok"),
+                                           make_user("st_stranger"), make_user("st_viewer"))
+    set_tag_settings(friend, allow_tags_from=models.TagPermission.following, approve_tags_manually=True)
+    follow(friend, ok_tagger)                 # friend follows ok_tagger -> ok_tagger may tag them
+    return dict(friend=friend, ok=ok_tagger, stranger=stranger, viewer=viewer)
+
+
+def test_settings_api_following_and_manual(client, strict):
+    client.login(strict["friend"])
+    s = client.get("/api/tags/settings").json()
+    assert s["allow_tags_from"] == "following" and s["approve_tags_manually"] is True
+
+
+def test_post_create_with_tags_following_and_pending(client, db, strict):
+    jpg = ("a.jpg", b"\xff\xd8\xff\xe0" + b"0" * 64, "image/jpeg")
+    client.login(strict["stranger"])
+    r = client.post("/api/posts", files={"file": jpg}, data={"caption": "x", "tag_user_ids": str(strict["friend"].id)})
+    assert r.status_code == 403 and "tag" in r.json()["message"].lower()
+    assert db.query(models.Post).filter_by(user_id=strict["stranger"].id).count() == 0     # nothing saved
+
+    client.login(strict["ok"])
+    r = client.post("/api/posts", files={"file": jpg}, data={"caption": "x", "tag_user_ids": str(strict["friend"].id)})
+    assert r.status_code == 201, r.text
+    post_id = r.json()["id"]
+    assert r.json()["tags_count"] == 0                                  # pending: not on the post
+    tag = db.query(models.PostTag).filter_by(post_id=post_id, user_id=strict["friend"].id).one()
+    assert tag.is_approved is False
+    client.login(strict["viewer"])
+    assert client.get(f"/api/posts/{post_id}").json()["tags"] == []
+    assert client.get(f"/api/posts/{post_id}/tags").json()["tags"] == []
+    client.login(strict["friend"])
+    assert client.post(f"/api/tags/post/{post_id}/approve").status_code == 200
+    client.login(strict["viewer"])
+    assert [u["id"] for u in client.get(f"/api/posts/{post_id}").json()["tags"]] == [strict["friend"].id]
+
+
+def test_reel_tags_following_and_pending(client, db, make_reel, strict):
+    stranger_reel, ok_reel = make_reel(strict["stranger"]), make_reel(strict["ok"])
+    client.login(strict["stranger"])
+    r = client.post(f"/api/reels/{stranger_reel.id}/tags", json=tag_body(strict["friend"]))
+    assert r.status_code == 403
+    client.login(strict["ok"])
+    r = client.post(f"/api/reels/{ok_reel.id}/tags", json=tag_body(strict["friend"]))
+    assert r.status_code == 201 and r.json()["tags"][0]["is_approved"] is False
+    client.login(strict["viewer"])
+    assert client.get(f"/api/reels/{ok_reel.id}/tags").json()["tags"] == []
+
+
+def test_upload_lifecycle_initiate_enforces_tag_rules(client, db, strict):
+    """Was the bypass: initiate saved ReelTag rows as approved with no checks."""
+    friend = strict["friend"]
+    for path in ("/api/reels/initiate", "/api/videos/initiate"):
+        client.login(strict["stranger"])
+        r = client.post(path, data={"title": "t", "tagged_people": f"[{friend.id}]"})
+        assert r.status_code == 403, (path, r.text)
+        client.login(strict["ok"])
+        r = client.post(path, data={"title": "t", "tagged_people": f"[{friend.id}]"})
+        assert r.status_code == 201, (path, r.text)
+    assert db.query(models.Reel).filter_by(user_id=strict["stranger"].id).count() == 0
+    assert db.query(models.Video).filter_by(user_id=strict["stranger"].id).count() == 0
+    reel_tag = db.query(models.ReelTag).filter_by(user_id=friend.id).one()
+    video_tag = db.query(models.VideoTag).filter_by(user_id=friend.id).one()
+    assert reel_tag.is_approved is False and video_tag.is_approved is False      # pending
+    assert len(notifs(db, friend, models.NotificationType.tag_request)) == 2
+    client.login(friend)
+    assert client.get("/api/tags/pending").json()["total"] >= 1
+
+
+def _video_row(db, owner, **kw):
+    import uuid as _u
+    v = models.Video(user_id=owner.id, video_uid=str(_u.uuid4()), title="v", video_url="/static/videos/v.mp4",
+                     upload_status="PUBLISHED", visibility="public", orientation="horizontal", file_size=1,
+                     tags=[], tag_user_ids=[], **kw)
+    db.add(v); db.commit()
+    return v
+
+
+def test_long_video_update_tags_following_pending_and_hidden(client, db, strict):
+    friend = strict["friend"]
+    mine = _video_row(db, strict["stranger"])
+    client.login(strict["stranger"])
+    r = client.put(f"/api/videos/uid/{mine.video_uid}", json={"tag_user_ids": [friend.id]})
+    assert r.status_code == 403
+    db.refresh(mine)
+    assert mine.tag_user_ids == [] and db.query(models.VideoTag).filter_by(video_id=mine.id).count() == 0
+
+    video = _video_row(db, strict["ok"])
+    client.login(strict["ok"])
+    r = client.put(f"/api/videos/uid/{video.video_uid}", json={"tag_user_ids": [friend.id]})
+    assert r.status_code == 200 and r.json()["tag_user_ids"] == [friend.id]      # owner sees the pending tag
+    assert db.query(models.VideoTag).filter_by(video_id=video.id, user_id=friend.id).one().is_approved is False
+    client.login(strict["viewer"])
+    assert client.get(f"/api/videos/{video.id}").json()["tag_user_ids"] == []      # hidden from the public
+    client.login(friend)
+    assert client.get(f"/api/videos/{video.id}").json()["tag_user_ids"] == [friend.id]   # tagged user sees it
+    assert client.post(f"/api/tags/video/{video.id}/approve").status_code == 200
+    client.login(strict["viewer"])
+    assert client.get(f"/api/videos/{video.id}").json()["tag_user_ids"] == [friend.id]
+    client.login(strict["ok"])                                                   # numeric route, full replace
+    assert client.put(f"/api/videos/{video.id}", json={"tag_user_ids": []}).json()["tag_user_ids"] == []
+    assert client.put(f"/api/videos/{video.id}", json={"tag_user_ids": [999999]}).status_code == 404
+
+
+def test_long_video_create_rejects_unauthorized_tags_before_saving(client, db, strict, tmp_path, monkeypatch):
+    from test_media_async_processing import ASYNC, _clip
+    from app.services import media_service, video_quality_service as vqs
+    root = tmp_path / "static"; root.mkdir()
+    for mod in (media_service, vqs):
+        monkeypatch.setattr(mod, "STATIC_ROOT", root)
+    monkeypatch.setattr(media_service, "PUBLIC_BASE_URL", "")
+    clip = _clip(tmp_path / "l.mp4", 320, 180)
+    client.login(strict["stranger"])
+    r = client.post("/api/videos", headers=ASYNC, data={"title": "t", "tag_user_ids": f"[{strict['friend'].id}]"},
+                    files={"file": ("v.mp4", clip, "video/mp4")})
+    assert r.status_code == 403
+    assert not list((root / "videos").glob("*")) if (root / "videos").exists() else True   # file not kept
+    client.login(strict["ok"])
+    r = client.post("/api/videos", headers=ASYNC, data={"title": "t", "tag_user_ids": f"[{strict['friend'].id}]"},
+                    files={"file": ("v.mp4", clip, "video/mp4")})
+    assert r.status_code == 202, r.text
+    vid = r.json()["record_id"]
+    assert db.query(models.VideoTag).filter_by(video_id=vid, user_id=strict["friend"].id).one().is_approved is False
+    assert len(notifs(db, strict["friend"], models.NotificationType.tag_request)) == 1
+
+
+def test_following_only_without_manual_goes_live(client, db, make_user, make_post, follow, set_tag_settings):
+    owner, friend = make_user("fo_owner"), make_user("fo_friend")
+    set_tag_settings(friend, allow_tags_from=models.TagPermission.following)
+    follow(friend, owner)
+    post = make_post(owner)
+    client.login(owner)
+    r = client.post(f"/api/posts/{post.id}/tags", json=tag_body(friend))
+    assert r.status_code == 201 and r.json()["tags"][0]["is_approved"] is True

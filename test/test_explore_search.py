@@ -366,3 +366,79 @@ def test_filters_endpoint(client):
     assert [o["label"] for o in body["sort"]] == ["Top", "Most Viewed", "Most Liked", "Latest"]
     assert [o["label"] for o in body["upload_time"]] == ["All Time", "Today", "Week", "Month", "Year"]
     assert [o["value"] for o in body["tabs"]] == ["all", "accounts", "videos", "posts", "reels"]
+
+
+# ------------------------------------------------------------------ videos alongside posts and reels (tab=all)
+
+def _content(body):
+    return [(i["content_type"], i["id"]) for i in body["content"]["items"]]
+
+
+def test_all_tab_mixes_videos_with_posts_and_reels(client, world):
+    client.login(world["viewer"])
+    body = _search(client, q="neon", sort="latest")
+    w = world
+    assert _content(body) == [("reel", w["r_today"].id), ("post", w["p_hashtag"].id), ("reel", w["r_week_liked"].id),
+                              ("video", w["v_views"].id), ("post", w["p_liked"].id), ("reel", w["r_old_popular"].id),
+                              ("video", w["v_likes"].id)]
+    assert body["content"]["total"] == 7 == body["counts"]["videos"] + body["counts"]["posts"] + body["counts"]["reels"]
+    video = next(i for i in body["content"]["items"] if i["content_type"] == "video")
+    assert video["video_uid"] == w["v_views"].video_uid and video["title"] == "Neon motion breakdown"
+    # the per-type sections are unchanged
+    assert body["videos"]["total"] == 2 and body["posts"]["total"] == 2 and body["reels"]["total"] == 3
+
+
+def test_all_tab_content_sort_and_pagination(client, world):
+    client.login(world["viewer"])
+    w = world
+    liked = _content(_search(client, q="neon", sort="most_liked"))
+    assert liked[:3] == [("reel", w["r_week_liked"].id), ("post", w["p_liked"].id), ("video", w["v_likes"].id)]
+    pages = [_search(client, q="neon", sort="latest", limit=3, page=p)["content"] for p in (1, 2, 3)]
+    assert [len(p["items"]) for p in pages] == [3, 3, 1] and pages[0]["has_more"] and not pages[2]["has_more"]
+    flat = [(i["content_type"], i["id"]) for p in pages for i in p["items"]]
+    assert flat == _content(_search(client, q="neon", sort="latest"))      # no gaps, no repeats
+    viewed = _search(client, q="neon", sort="most_viewed")
+    assert _content(viewed)[0] == ("reel", w["r_old_popular"].id) and "content" in viewed["sort_basis"]
+
+
+def test_all_tab_content_respects_visibility(client, world, db):
+    w = world
+    client.login(w["viewer"])
+    ids = _content(_search(client, q="neon"))
+    assert ("video", w["v_private"].id) not in ids and ("video", w["v_processing"].id) not in ids
+    client.login(w["maya"])                                                # owner sees her own private video
+    assert ("video", w["v_private"].id) in _content(_search(client, q="neon"))
+    client.login(None)                                                     # logged out: public + published only
+    assert ("video", w["v_views"].id) in _content(_search(client, q="neon"))
+    db.add(models.UserBlock(blocker_id=w["kaito"].id, blocked_id=w["viewer"].id)); db.commit()
+    client.login(w["viewer"])                                              # blocked by kaito: none of his content
+    assert all(i["user"]["id"] != w["kaito"].id for i in _search(client, q="neon")["content"]["items"])
+    w["maya"].is_private = True; db.commit()                              # private account, viewer not a follower
+    assert all(i["user"]["id"] != w["maya"].id for i in _search(client, q="neon")["content"]["items"])
+    assert _search(client, q="neon", tab="videos").get("content") is None   # only on tab=all
+
+
+def test_uploaded_long_video_shows_in_explore(client, db, make_user, tmp_path, monkeypatch):
+    """End to end through the real upload endpoints (async path, then the worker)."""
+    from test_media_async_processing import ASYNC, _clip
+    from app.services import media_jobs, media_service, video_quality_service as vqs
+    from sqlalchemy.orm import sessionmaker
+    root = tmp_path / "static"; root.mkdir()
+    for mod in (media_service, vqs):
+        monkeypatch.setattr(mod, "STATIC_ROOT", root)
+    monkeypatch.setattr(media_service, "PUBLIC_BASE_URL", "")
+    monkeypatch.setenv("MEDIA_PREGENERATE_QUALITIES", "0")
+    clip = _clip(tmp_path / "l.mp4", 320, 180)
+    owner, viewer = make_user("lv_owner"), make_user("lv_viewer")
+    client.login(owner)
+    up = client.post("/api/videos", headers=ASYNC, data={"title": "Harbor timelapse"},
+                     files={"file": ("v.mp4", clip, "video/mp4")})
+    hidden = client.post("/api/videos", headers=ASYNC, data={"title": "Harbor private", "visibility": "private"},
+                         files={"file": ("v.mp4", clip, "video/mp4")})
+    client.login(viewer)
+    assert _search(client, q="harbor")["counts"]["videos"] == 0            # still processing: hidden
+    media_jobs.run_pending(sessionmaker(bind=db.get_bind())); db.expire_all()
+    body = _search(client, q="harbor")
+    assert [i["id"] for i in body["videos"]["items"]] == [up.json()["record_id"]]
+    assert [(i["content_type"], i["id"]) for i in body["content"]["items"]] == [("video", up.json()["record_id"])]
+    assert hidden.json()["record_id"] not in [i["id"] for i in body["content"]["items"]]

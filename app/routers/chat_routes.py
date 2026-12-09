@@ -2333,6 +2333,9 @@ async def delete_message(
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own messages"
         )
+    if message.is_deleted:
+        # already deleted: keep the original deleted_at, don't re-broadcast
+        return schemas.MessageResponse(message="Message deleted")
 
     message.is_deleted = True
     message.deleted_at = datetime.now(timezone.utc)

@@ -886,3 +886,65 @@ def test_settings_options_endpoint(client, make_user):
     assert [o["label"] for o in body["font_sizes"]] == ["Small", "Medium", "Large"]
     assert [o["value"] for o in body["wallpaper_presets"]] == ["aurora", "sage", "mellow", "mist", "sky"]
     assert len(body["tints"]) == 6 and body["report_reasons"][4]["id"] == "impersonation"
+
+
+# ---------------------------------------------------------------- delete only your own messages
+
+def test_delete_message_only_your_own(client, make_user, follow, db, monkeypatch):
+    from app.routers import chat_routes
+    events = []
+
+    async def _capture(user_ids, payload):
+        events.append((list(user_ids), payload))
+    monkeypatch.setattr(chat_routes.manager, "send_to_users", _capture)
+    a, b, outsider = make_user("own_a"), make_user("own_b"), make_user("own_out")
+    follow(a, b); follow(b, a)
+    cid = _dm(client, a, b)
+    mine = _send(client, a, cid, "from a")
+    theirs = _send(client, b, cid, "from b")
+
+    client.login(b)                                                   # another participant
+    r = client.delete(f"/api/chat/messages/{mine['id']}")
+    assert r.status_code == 403 and r.json() == {"message": "You can only delete your own messages"}
+    client.login(outsider)                                            # not in the chat at all
+    assert client.delete(f"/api/chat/messages/{mine['id']}").status_code == 403
+    db.expire_all()
+    assert db.get(models.Message, mine["id"]).is_deleted is False     # untouched
+
+    client.login(a)
+    assert client.delete(f"/api/chat/messages/{mine['id']}").json() == {"message": "Message deleted"}
+    first_deleted_at = db.get(models.Message, mine["id"]).deleted_at
+    n_events = len([e for e in events if e[1]["type"] == "message_deleted"])
+    assert client.delete(f"/api/chat/messages/{mine['id']}").status_code == 200        # idempotent
+    db.expire_all()
+    assert db.get(models.Message, mine["id"]).deleted_at == first_deleted_at
+    assert len([e for e in events if e[1]["type"] == "message_deleted"]) == n_events  # no second broadcast
+    assert client.delete(f"/api/chat/messages/{theirs['id']}").status_code == 403
+    assert client.delete("/api/chat/messages/999999").status_code == 404
+    client.login(None)
+    assert client.delete(f"/api/chat/messages/{theirs['id']}").status_code == 401
+    client.login(b)
+    items = {i["id"]: i for i in client.get(f"/api/chat/conversations/{cid}/messages").json()["items"]}
+    assert items[mine["id"]]["is_deleted"] is True and items[theirs["id"]]["content"] == "from b"
+
+
+def test_bulk_delete_only_your_own(client, make_user, follow, db):
+    a, b, outsider = make_user("bulk_a"), make_user("bulk_b"), make_user("bulk_out")
+    follow(a, b); follow(b, a)
+    cid = _dm(client, a, b)
+    m1, m2 = _send(client, a, cid, "a1"), _send(client, a, cid, "a2")
+    other = _send(client, b, cid, "b1")
+    client.login(a)
+    r = client.post("/api/chat/messages/bulk-delete", json={"chat_id": cid, "message_ids": [m1["id"], other["id"]]})
+    assert r.status_code == 403 and "your own messages" in r.json()["message"]
+    db.expire_all()
+    assert db.get(models.Message, m1["id"]).is_deleted is False       # all-or-nothing
+    client.login(outsider)
+    assert client.post("/api/chat/messages/bulk-delete",
+                       json={"chat_id": cid, "message_ids": [m1["id"]]}).status_code == 403
+    client.login(a)
+    r = client.post("/api/chat/messages/bulk-delete", json={"chat_id": cid, "message_ids": [m1["id"], m2["id"]]})
+    assert r.status_code == 200 and r.json()["deleted_count"] == 2
+    assert client.post("/api/chat/messages/bulk-delete",
+                       json={"chat_id": cid, "message_ids": [999999]}).status_code == 404
+    assert client.post("/api/chat/messages/bulk-delete", json={"chat_id": cid, "message_ids": []}).status_code == 400

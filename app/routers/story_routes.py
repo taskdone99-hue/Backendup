@@ -290,6 +290,12 @@ def _notify_story_owner(
 
     if actor.id == owner_id:
         return
+    # Respect the recipient's notification settings (Stories toggle plus the
+    # per-type toggle), same rule as notification_service.notify_user.
+    from app.services.notification_service import get_preferences, notification_allowed
+    prefs = get_preferences(db, owner_id)
+    if not notification_allowed(prefs, notif_type, "story"):
+        return
 
     db.add(
         models.Notification(
@@ -312,7 +318,7 @@ def _notify_story_owner(
         .all()
     )
 
-    token_list = [t[0] for t in tokens]
+    token_list = [t[0] for t in tokens] if (prefs is None or prefs.push_enabled) else []
 
     if token_list:
         send_push(

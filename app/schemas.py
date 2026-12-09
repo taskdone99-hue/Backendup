@@ -275,9 +275,45 @@ class ForgotPasswordRequest(BaseModel):
         return normalized
 
 
-class ResetPasswordRequest(BaseModel):
+def _six_digit_code(v: str | None) -> str | None:
+    if v is None:
+        return None
+    v = v.strip().replace(" ", "")
+    if len(v) != 6 or not v.isdigit():
+        raise ValueError("otp must be the 6-digit code")
+    return v
+
+
+class VerifyResetCodeRequest(BaseModel):
+    """POST /api/auth/forgot-password/verify"""
     identifier: str
-    otp: str = Field(min_length=4, max_length=8)
+    otp: str
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_identifier(cls, v: str) -> str:
+        normalized, _ = normalize_identifier(v)
+        return normalized
+
+    @field_validator("otp")
+    @classmethod
+    def validate_otp(cls, v: str) -> str:
+        return _six_digit_code(v)
+
+
+class ResetCodeVerifiedResponse(BaseModel):
+    message: str
+    identifier: str
+    reset_token: str
+    expires_in_seconds: int
+
+
+class ResetPasswordRequest(BaseModel):
+    """Send the 6-digit `otp`, or the `reset_token` from
+    /forgot-password/verify."""
+    identifier: str
+    otp: str | None = None
+    reset_token: str | None = Field(default=None, min_length=20, max_length=100)
     new_password: str
 
     @field_validator("identifier")
@@ -285,6 +321,19 @@ class ResetPasswordRequest(BaseModel):
     def validate_identifier(cls, v: str) -> str:
         normalized, _ = normalize_identifier(v)
         return normalized
+
+    @field_validator("otp")
+    @classmethod
+    def validate_otp(cls, v: str | None) -> str | None:
+        return _six_digit_code(v)
+
+    @model_validator(mode="after")
+    def _otp_or_token(self):
+        if not self.otp and not self.reset_token:
+            raise ValueError("otp or reset_token is required")
+        if self.otp and self.reset_token:
+            raise ValueError("send otp or reset_token, not both")
+        return self
 
     @field_validator("new_password")
     @classmethod
@@ -3688,6 +3737,7 @@ class NotificationPreferencesOut(BaseModel):
     messages_enabled: bool
     collaboration_requests_enabled: bool
     push_enabled: bool
+    stories_enabled: bool = True
 
     class Config:
         from_attributes = True
@@ -3702,6 +3752,7 @@ class NotificationPreferencesUpdate(BaseModel):
     messages_enabled: bool | None = None
     collaboration_requests_enabled: bool | None = None
     push_enabled: bool | None = None
+    stories_enabled: bool | None = None
 
     @model_validator(mode="after")
     def _no_nulls(self):
@@ -4312,6 +4363,12 @@ class ExploreVideosSection(ExploreSection):
     items: list[ExploreVideoOut]
 
 
+class ExploreContentSection(ExploreSection):
+    """tab=all: videos, posts and reels in one ranked list (each item carries
+    content_type "video" | "post" | "reel"), ordered by the same sort."""
+    items: list[ExploreVideoOut | ExplorePostOut | ExploreReelOut]
+
+
 class ExploreCounts(BaseModel):
     accounts: int = 0
     videos: int = 0
@@ -4334,3 +4391,5 @@ class ExploreSearchResponse(BaseModel):
     videos: ExploreVideosSection | None = None
     posts: ExplorePostsSection | None = None
     reels: ExploreReelsSection | None = None
+    # tab=all only: videos + posts + reels merged into one ranked list
+    content: ExploreContentSection | None = None

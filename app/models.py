@@ -2706,6 +2706,9 @@ class NotificationPreference(Base):
     messages_enabled = Column(Boolean, default=True, nullable=False)
     collaboration_requests_enabled = Column(Boolean, default=True, nullable=False)
     push_enabled = Column(Boolean, default=True, nullable=False)
+    # Story notifications (story likes / replies / mentions / tags / question
+    # answers — anything with target_type "story").
+    stories_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
 
     user = relationship("User", foreign_keys=[user_id])
 

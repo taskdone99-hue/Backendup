@@ -290,7 +290,8 @@ def test_msg91_rejection_is_logged_without_the_code(client, db, make_user, msg91
     msg91_email["reply"] = (401, {"status": "fail", "hasError": True, "errors": {"authkey": ["Invalid authkey"]}})
     with caplog.at_level(logging.INFO):
         r = client.post("/api/auth/forgot-password", json={"identifier": "fp.reject@example.test"})
-        assert r.status_code == 200                                          # generic: no account enumeration
+        # requirement change: a code MSG91 refused was never sent, so say so (was a silent 200)
+        assert r.status_code == 503 and "couldn't send the code" in r.json()["message"]
         signup = client.post("/api/auth/request-otp", json={"identifier": "new.person@example.test", "purpose": "signup"})
         assert signup.status_code == 503 and "couldn't send the code" in signup.json()["message"]
     otps = [_otp_from(c) for c in msg91_email["calls"]]
@@ -321,3 +322,166 @@ def test_msg91_from_address_must_match_domain(monkeypatch):
     monkeypatch.setattr(email_service, "MSG91_EMAIL_FROM", "no-reply@gmail.com")
     monkeypatch.setattr(email_service, "MSG91_EMAIL_OTP_TEMPLATE_ID", "t")
     assert any("MSG91_EMAIL_FROM" in m for m in email_service.msg91_missing_settings())
+
+
+# ==========================================================================
+# Forgot password: 6-digit code by email or SMS (MSG91), verify step,
+# expiry, attempts, reset
+# ==========================================================================
+from app.services import sms_service
+
+
+@pytest.fixture()
+def msg91_sms(monkeypatch):
+    """MSG91 SMS (Send OTP API) configured; requests.post captured."""
+    monkeypatch.setattr(sms_service, "SMS_BACKEND", "auto")
+    monkeypatch.setattr(sms_service, "MSG91_AUTHKEY", "test-authkey")
+    monkeypatch.setattr(sms_service, "MSG91_SMS_OTP_TEMPLATE_ID", "sms_otp_template")
+    monkeypatch.setattr(sms_service, "MSG91_SMS_RESET_TEMPLATE_ID", "sms_reset_template")
+    monkeypatch.setattr(auth_routes, "DEBUG_RETURN_OTP", True)      # must not leak once MSG91 SMS is set
+    sent = {"calls": [], "reply": (200, {"type": "success", "request_id": "r-1"})}
+
+    def fake_post(url, params=None, headers=None, timeout=None, **kw):
+        sent["calls"].append({"url": url, "params": params, "headers": headers})
+        return _FakeResponse(*sent["reply"])
+    monkeypatch.setattr(sms_service.requests, "post", fake_post)
+    return sent
+
+
+def _email_user(db, make_user, name, email, password="OldPass#123"):
+    user = make_user(name)
+    user.email = email; user.is_email_verified = True
+    user.hashed_password = auth.hash_password(password); db.commit()
+    return user
+
+
+def test_forgot_password_by_phone_sends_msg91_sms(client, db, make_user, msg91_sms):
+    user = make_user("fp_phone")
+    user.phone_number = "+919876543210"; user.hashed_password = auth.hash_password("OldPass#123"); db.commit()
+    r = client.post("/api/auth/forgot-password", json={"identifier": "+919876543210"})
+    assert r.status_code == 200 and r.json()["debug_otp"] is None and r.json()["expires_in_seconds"] == 300
+    call = msg91_sms["calls"][-1]
+    assert call["url"] == "https://control.msg91.com/api/v5/otp" and call["headers"]["authkey"] == "test-authkey"
+    p = call["params"]
+    assert p["template_id"] == "sms_reset_template" and p["mobile"] == "919876543210"
+    assert re.fullmatch(r"\d{6}", p["otp"]) and p["otp_length"] == 6 and p["otp_expiry"] == 5
+    r = client.post("/api/auth/reset-password", json={"identifier": "+919876543210", "otp": p["otp"],
+                                                      "new_password": "NewPass#456"})
+    assert r.status_code == 200
+    db.refresh(user)
+    assert auth.verify_password("NewPass#456", user.hashed_password)
+
+
+def test_forgot_password_sms_rejected_is_503_and_code_dropped(client, db, make_user, msg91_sms, caplog):
+    user = make_user("fp_phone_bad"); user.phone_number = "+919876500000"; db.commit()
+    msg91_sms["reply"] = (200, {"type": "error", "message": "The provided flow ID or template ID is invalid."})
+    with caplog.at_level(logging.INFO):
+        r = client.post("/api/auth/forgot-password", json={"identifier": "+919876500000"})
+    assert r.status_code == 503 and "couldn't send the code" in r.json()["message"]
+    assert "template ID is invalid" in caplog.text
+    assert msg91_sms["calls"][-1]["params"]["otp"] not in caplog.text          # code never logged
+    assert db.query(models.OTP).filter_by(identifier="+919876500000").count() == 0
+
+
+def test_forgot_password_sms_forced_but_not_configured_is_503(client, db, make_user, monkeypatch):
+    monkeypatch.setattr(sms_service, "SMS_BACKEND", "msg91")
+    monkeypatch.setattr(sms_service, "MSG91_SMS_OTP_TEMPLATE_ID", None)
+    monkeypatch.setattr(sms_service, "MSG91_SMS_RESET_TEMPLATE_ID", None)
+    # 503 whether or not the account exists (no enumeration)
+    assert client.post("/api/auth/forgot-password", json={"identifier": "+919800000001"}).status_code == 503
+
+
+def test_forgot_password_verify_step_then_reset_with_token(client, db, make_user, msg91_email):
+    user = _email_user(db, make_user, "fp_verify", "fp.verify@example.test")
+    client.post("/api/auth/forgot-password", json={"identifier": "fp.verify@example.test"})
+    otp = _otp_from(msg91_email["calls"][-1])
+
+    bad = client.post("/api/auth/forgot-password/verify", json={"identifier": "fp.verify@example.test",
+                                                                "otp": "000000" if otp != "000000" else "111111"})
+    assert bad.status_code == 400 and bad.json()["message"] == "Incorrect code"
+    ok = client.post("/api/auth/forgot-password/verify", json={"identifier": "FP.Verify@example.test", "otp": otp})
+    assert ok.status_code == 200, ok.text
+    body = ok.json()
+    assert body["message"] == "Code verified" and body["identifier"] == "fp.verify@example.test"
+    assert body["expires_in_seconds"] == 600 and len(body["reset_token"]) >= 40
+    # the code itself is used up
+    assert client.post("/api/auth/forgot-password/verify", json={"identifier": "fp.verify@example.test",
+                                                                 "otp": otp}).status_code == 400
+    r = client.post("/api/auth/reset-password", json={"identifier": "fp.verify@example.test",
+                                                      "reset_token": body["reset_token"], "new_password": "NewPass#456"})
+    assert r.status_code == 200 and r.json() == {"message": "Password reset successfully"}
+    assert client.post("/api/auth/reset-password", json={"identifier": "fp.verify@example.test",
+                                                         "reset_token": body["reset_token"],
+                                                         "new_password": "Again#789"}).status_code == 400   # single use
+    db.refresh(user)
+    assert auth.verify_password("NewPass#456", user.hashed_password)
+
+
+def test_forgot_password_code_expiry(client, db, make_user, msg91_email):
+    _email_user(db, make_user, "fp_exp", "fp.exp@example.test")
+    client.post("/api/auth/forgot-password", json={"identifier": "fp.exp@example.test"})
+    otp = _otp_from(msg91_email["calls"][-1])
+    row = db.query(models.OTP).filter_by(identifier="fp.exp@example.test", is_used=False).one()
+    assert 290 <= (row.expires_at.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)).total_seconds() <= 300
+    row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1); db.commit()
+    r = client.post("/api/auth/reset-password", json={"identifier": "fp.exp@example.test", "otp": otp,
+                                                      "new_password": "NewPass#456"})
+    assert r.status_code == 400 and r.json()["message"] == "Code has expired. Request a new one."
+
+
+def test_forgot_password_token_expiry(client, db, make_user, msg91_email):
+    _email_user(db, make_user, "fp_texp", "fp.texp@example.test")
+    client.post("/api/auth/forgot-password", json={"identifier": "fp.texp@example.test"})
+    token = client.post("/api/auth/forgot-password/verify", json={
+        "identifier": "fp.texp@example.test", "otp": _otp_from(msg91_email["calls"][-1])}).json()["reset_token"]
+    row = db.query(models.OTP).filter_by(identifier="fp.texp@example.test", is_used=False).one()
+    row.expires_at = datetime.now(timezone.utc) - timedelta(seconds=1); db.commit()
+    r = client.post("/api/auth/reset-password", json={"identifier": "fp.texp@example.test", "reset_token": token,
+                                                      "new_password": "NewPass#456"})
+    assert r.status_code == 400 and "expired" in r.json()["message"]
+
+
+def test_forgot_password_attempt_limit_and_resend(client, db, make_user, msg91_email):
+    _email_user(db, make_user, "fp_att", "fp.att@example.test")
+    client.post("/api/auth/forgot-password", json={"identifier": "fp.att@example.test"})
+    first = _otp_from(msg91_email["calls"][-1])
+    wrong = "000000" if first != "000000" else "111111"
+    # within the cooldown: no new code is sent, the first one stays valid
+    r = client.post("/api/auth/forgot-password", json={"identifier": "fp.att@example.test"})
+    assert r.status_code == 200 and len(msg91_email["calls"]) == 1
+    for _ in range(auth_routes.OTP_MAX_ATTEMPTS):
+        assert client.post("/api/auth/forgot-password/verify", json={"identifier": "fp.att@example.test",
+                                                                     "otp": wrong}).status_code == 400
+    r = client.post("/api/auth/forgot-password/verify", json={"identifier": "fp.att@example.test", "otp": first})
+    assert r.status_code == 429 and "Too many incorrect attempts" in r.json()["message"]
+    # after the cooldown a new code replaces the old one
+    db.query(models.OTP).filter_by(identifier="fp.att@example.test").update(
+        {"created_at": datetime.now(timezone.utc) - timedelta(minutes=2)}); db.commit()
+    client.post("/api/auth/forgot-password", json={"identifier": "fp.att@example.test"})
+    second = _otp_from(msg91_email["calls"][-1])
+    assert len(msg91_email["calls"]) == 2
+    r = client.post("/api/auth/reset-password", json={"identifier": "fp.att@example.test", "otp": second,
+                                                      "new_password": "NewPass#456"})
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize("body,fragment", [
+    ({"identifier": "x@example.test", "otp": "12345", "new_password": "NewPass#456"}, "6-digit"),
+    ({"identifier": "x@example.test", "otp": "12ab56", "new_password": "NewPass#456"}, "6-digit"),
+    ({"identifier": "x@example.test", "new_password": "NewPass#456"}, "otp or reset_token"),
+    ({"identifier": "x@example.test", "otp": "123456", "reset_token": "t" * 43, "new_password": "NewPass#456"}, "not both"),
+    ({"identifier": "x@example.test", "otp": "123456", "new_password": "weak"}, "assword"),
+    ({"identifier": "not-an-email", "otp": "123456", "new_password": "NewPass#456"}, ""),
+])
+def test_reset_password_validation(client, body, fragment):
+    r = client.post("/api/auth/reset-password", json=body)
+    assert r.status_code == 400 and fragment in r.json()["message"], r.text
+
+
+def test_reset_code_is_six_digits_even_if_otp_length_differs(client, db, make_user, msg91_email, monkeypatch):
+    monkeypatch.setattr(auth, "OTP_LENGTH", 4)
+    _email_user(db, make_user, "fp_len", "fp.len@example.test")
+    client.post("/api/auth/forgot-password", json={"identifier": "fp.len@example.test"})
+    assert re.fullmatch(r"\d{6}", _otp_from(msg91_email["calls"][-1]))
+    r = client.post("/api/auth/forgot-password/verify", json={"identifier": "fp.len@example.test", "otp": "12 34 56"})
+    assert r.status_code == 400 and r.json()["message"] in ("Incorrect code",)      # spaces stripped, then checked

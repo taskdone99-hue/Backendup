@@ -3,7 +3,7 @@ import re
 
 from fastapi import HTTPException
 import secrets
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
@@ -28,7 +28,8 @@ from app.auth import (
     OTP_RESEND_COOLDOWN_SECONDS,
     OTP_MAX_ATTEMPTS,
 )
-from app.services.sms_service import send_otp_sms
+from app.services import sms_service
+from app.services.sms_service import SmsDeliveryError, send_otp_sms
 from app.services import email_service
 from app.services.email_service import EmailDeliveryError, send_otp_email, send_password_reset_email
 from app.services.msg91_service import (
@@ -51,7 +52,15 @@ def _debug_otp(otp: str | None, channel: OTPChannel) -> str | None:
         return None
     if channel == OTPChannel.email and email_service.delivery_configured():
         return None
+    if channel == OTPChannel.phone and sms_service.delivery_configured(reset=True):
+        return None
     return otp
+
+
+# Password-reset codes are always 6 digits, whatever OTP_LENGTH says.
+RESET_OTP_LENGTH = 6
+# After POST /forgot-password/verify: how long the reset_token stays valid.
+RESET_TOKEN_EXPIRE_MINUTES = 10
 
 
 # ---- internal helpers ----
@@ -110,7 +119,7 @@ def _issue_otp(db: Session, identifier: str, channel: OTPChannel, purpose: OTPPu
         models.OTP.is_used == False,
     ).update({"is_used": True})
 
-    otp = generate_otp()
+    otp = generate_otp(RESET_OTP_LENGTH if purpose == OTPPurpose.reset_password else None)
     record = models.OTP(
         identifier=identifier,
         channel=channel,
@@ -128,8 +137,8 @@ def _issue_otp(db: Session, identifier: str, channel: OTPChannel, purpose: OTPPu
             else:
                 send_otp_email(identifier, otp)
         else:
-            send_otp_sms(identifier, otp)
-    except EmailDeliveryError:
+            send_otp_sms(identifier, otp, reset=purpose == OTPPurpose.reset_password)
+    except (EmailDeliveryError, SmsDeliveryError):
         # The code never reached the user: drop it (so the resend cooldown
         # doesn't block a retry) and say so. email_service logged why,
         # without the code.
@@ -448,22 +457,41 @@ def logout(payload: schemas.LogoutRequest, db: Session = Depends(get_db)):
 
 # ---- Forgot / Reset password ----
 
+def _require_reset_delivery(channel: OTPChannel) -> None:
+    """503 for everyone (account or not) when codes can't be delivered at
+    all, so the app doesn't say "code sent" when nothing can be sent."""
+    if channel == OTPChannel.email and email_service.active_backend(reset=True) is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="We couldn't send the code right now. Please try again in a moment.")
+    if channel == OTPChannel.phone and sms_service.active_backend(reset=True) is None:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                            detail="We couldn't send the code right now. Please try again in a moment.")
+
+
 @router.post("/forgot-password", response_model=schemas.OTPResponse)
 def forgot_password(payload: schemas.ForgotPasswordRequest, db: Session = Depends(get_db)):
+    """Step 1: send a 6-digit reset code by email (MSG91 Email) or SMS
+    (MSG91 Send OTP). Valid for OTP_EXPIRE_MINUTES; requesting a new code
+    invalidates the previous one; one request per OTP_RESEND_COOLDOWN_SECONDS.
+
+    The reply is the same whether or not an account exists. Within the resend
+    cooldown no new code is sent and the previous one stays valid. 503 when
+    the provider can't take the code (it was not sent; try again)."""
     identifier, channel = schemas.normalize_identifier(payload.identifier)
+    _require_reset_delivery(channel)
     user = _get_user_by_identifier(db, identifier, channel)
 
     # Always return a generic success response, whether or not the account
     # exists, so this endpoint can't be used to enumerate registered accounts.
+    debug_otp = None
     if user is not None:
-        otp = None
         try:
             otp = _issue_otp(db, identifier, channel, OTPPurpose.reset_password)
-        except HTTPException:
-            pass
+        except HTTPException as exc:
+            if exc.status_code != status.HTTP_429_TOO_MANY_REQUESTS:
+                raise          # provider failure: the code was NOT sent — say so
+            otp = None         # resend cooldown: the previous code is still valid
         debug_otp = _debug_otp(otp, channel)
-    else:
-        debug_otp = None
 
     return schemas.OTPResponse(
         message="If an account exists for this email/phone number, a reset code has been sent",
@@ -473,13 +501,39 @@ def forgot_password(payload: schemas.ForgotPasswordRequest, db: Session = Depend
     )
 
 
+@router.post("/forgot-password/verify", response_model=schemas.ResetCodeVerifiedResponse)
+def verify_reset_code(payload: schemas.VerifyResetCodeRequest, db: Session = Depends(get_db)):
+    """Step 2 (optional, for an "Enter code" screen): check the 6-digit code.
+    The code is used up and a one-time `reset_token` (valid
+    RESET_TOKEN_EXPIRE_MINUTES) is returned; send it to /reset-password
+    instead of the code. Apps that send the code straight to /reset-password
+    can skip this step."""
+    identifier, channel = schemas.normalize_identifier(payload.identifier)
+    _consume_otp(db, identifier, OTPPurpose.reset_password, payload.otp)
+    if _get_user_by_identifier(db, identifier, channel) is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Incorrect code")
+    token = secrets.token_urlsafe(32)
+    db.add(models.OTP(
+        identifier=identifier, channel=channel, purpose=OTPPurpose.reset_password, otp_hash=hash_otp(token),
+        expires_at=datetime.now(timezone.utc) + timedelta(minutes=RESET_TOKEN_EXPIRE_MINUTES),
+    ))
+    db.commit()
+    return schemas.ResetCodeVerifiedResponse(
+        message="Code verified", identifier=identifier, reset_token=token,
+        expires_in_seconds=RESET_TOKEN_EXPIRE_MINUTES * 60,
+    )
+
+
 @router.post("/reset-password", response_model=schemas.MessageResponse)
 def reset_password(payload: schemas.ResetPasswordRequest, db: Session = Depends(get_db)):
+    """Step 3: set the new password with the 6-digit `otp` (one call) or the
+    `reset_token` from /forgot-password/verify. Signs out every existing
+    session (refresh tokens are revoked)."""
     identifier, channel = schemas.normalize_identifier(payload.identifier)
 
     # Validate the OTP before checking the user, so response timing/behavior
     # doesn't reveal whether an account exists for this identifier.
-    _consume_otp(db, identifier, OTPPurpose.reset_password, payload.otp)
+    _consume_otp(db, identifier, OTPPurpose.reset_password, payload.reset_token or payload.otp)
 
     user = _get_user_by_identifier(db, identifier, channel)
     if user is None:

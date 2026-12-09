@@ -19,7 +19,9 @@ from app.services.media_service import (
     STATIC_ROOT, _local_path_from_url, delete_media_file,
     generate_video_thumbnail, get_video_metadata, save_upload_file,
 )
-from app.services import editor_state_service, media_jobs
+from types import SimpleNamespace
+
+from app.services import editor_state_service, media_jobs, tag_service
 from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/videos", tags=["long-form videos"])
@@ -163,10 +165,23 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
         "filter_id": row.filter_id,
         "playback_speed": row.playback_speed,
         "audio_start_seconds": row.audio_start_seconds,
-        "tag_user_ids": row.tag_user_ids or [],
+        "tag_user_ids": tag_service.video_tag_ids(db, row, viewer_id) if db is not None else [],
         "source": row.source,
         "created_at": row.created_at, "updated_at": row.updated_at,
     }
+
+
+def _apply_tag_update(db: Session, row: models.Video, user: models.User, updates: dict) -> list:
+    """`tag_user_ids` on update is a full replace through tag_service (403
+    when not allowed; pending for people who approve tags manually)."""
+    if "tag_user_ids" not in updates:
+        return []
+    ids = list(dict.fromkeys(updates.pop("tag_user_ids") or []))
+    if any(value <= 0 for value in ids):
+        raise HTTPException(status_code=422, detail="tag_user_ids must contain positive IDs")
+    created = tag_service.replace_tags(db, "video", row, user, ids)
+    row.tag_user_ids = ids
+    return created
 
 
 def _owned(db: Session, video_id: int, user: models.User) -> models.Video:
@@ -264,6 +279,10 @@ def create_video(
     parsed_tag_user_ids = list(dict.fromkeys(parsed_tag_user_ids))
     if any(value <= 0 for value in parsed_tag_user_ids):
         raise HTTPException(status_code=422, detail="tag_user_ids must contain positive IDs")
+    if parsed_tag_user_ids:
+        # 404 unknown users / 403 not allowed to tag them — before the file is saved
+        tag_service.assert_can_tag(db, current_user, "video",
+                                   SimpleNamespace(user=current_user, visibility=visibility), parsed_tag_user_ids)
     parsed_coordinates = None
     if location_coordinates:
         try:
@@ -333,8 +352,12 @@ def create_video(
             source=source,
         )
         db.add(row)
+        db.flush()
+        new_tags = tag_service.replace_tags(db, "video", row, current_user, parsed_tag_user_ids) \
+            if parsed_tag_user_ids else []
         db.commit()
         db.refresh(row)
+        tag_service.notify_new_tags_sync(db, "video", row.id, current_user, new_tags)
         if process_async:
             job = media_jobs.enqueue(
                 db, user_id=current_user.id, target_type="video", target_id=row.id,
@@ -423,6 +446,7 @@ def update_video_by_uid(
     row = _owned_by_uid(db, video_uid, current_user)
     updates = payload.model_dump(exclude_unset=True)
     coordinates = updates.pop("location_coordinates", None)
+    new_tags = _apply_tag_update(db, row, current_user, updates)
 
     if "editor_state" in updates and updates["editor_state"] is not None:
         updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
@@ -439,6 +463,7 @@ def update_video_by_uid(
 
     db.commit()
     db.refresh(row)
+    tag_service.notify_new_tags_sync(db, "video", row.id, current_user, new_tags)
     return _out(row, db, current_user.id)
 
 
@@ -453,6 +478,7 @@ def update_video(
     row = _owned(db, video_id, current_user)
     updates = payload.model_dump(exclude_unset=True)
     coordinates = updates.pop("location_coordinates", None)
+    new_tags = _apply_tag_update(db, row, current_user, updates)
     if "editor_state" in updates and updates["editor_state"] is not None:
         updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
     for key, value in updates.items():
@@ -464,6 +490,7 @@ def update_video(
         row.location = updates["location_name"]
     db.commit()
     db.refresh(row)
+    tag_service.notify_new_tags_sync(db, "video", row.id, current_user, new_tags)
     return _out(row, db, current_user.id)
 
 

@@ -47,7 +47,36 @@ _PREFERENCE_FIELD_BY_TYPE = {
     models.NotificationType.collaboration_accepted: "collaboration_requests_enabled",
     models.NotificationType.collaboration_rejected: "collaboration_requests_enabled",
     models.NotificationType.collaboration_cancelled: "collaboration_requests_enabled",
+    # brand (paid-partnership) collaborations are collaboration notifications too
+    models.NotificationType.brand_collaboration_offer: "collaboration_requests_enabled",
+    models.NotificationType.brand_collaboration_accepted: "collaboration_requests_enabled",
+    models.NotificationType.brand_collaboration_rejected: "collaboration_requests_enabled",
 }
+# Anything about a story (likes, replies, mentions, tags, question answers)
+# also needs the Stories toggle on.
+_STORY_PREFERENCE_FIELD = "stories_enabled"
+
+
+def get_preferences(db: Session, user_id: int) -> models.NotificationPreference | None:
+    return (
+        db.query(models.NotificationPreference)
+        .filter(models.NotificationPreference.user_id == user_id)
+        .first()
+    )
+
+
+def notification_allowed(prefs: models.NotificationPreference | None,
+                         notif_type: models.NotificationType, target_type: str | None) -> bool:
+    """False when the recipient switched off this kind of notification. No
+    preferences row yet = defaults = everything enabled."""
+    if prefs is None:
+        return True
+    pref_field = _PREFERENCE_FIELD_BY_TYPE.get(notif_type)
+    if pref_field is not None and not getattr(prefs, pref_field):
+        return False
+    if target_type == "story" and getattr(prefs, _STORY_PREFERENCE_FIELD) is False:
+        return False
+    return True
 
 
 async def notify_user(
@@ -74,16 +103,11 @@ async def notify_user(
     if actor.id == user_id:
         return None
 
-    prefs = (
-        db.query(models.NotificationPreference)
-        .filter(models.NotificationPreference.user_id == user_id)
-        .first()
-    )
+    prefs = get_preferences(db, user_id)
     # No row yet = defaults = everything enabled (see
     # notification_routes._get_or_create_preferences, which only
     # materializes the row on first read/write of the endpoint).
-    pref_field = _PREFERENCE_FIELD_BY_TYPE.get(notif_type)
-    if prefs is not None and pref_field is not None and not getattr(prefs, pref_field):
+    if not notification_allowed(prefs, notif_type, target_type):
         return None
 
     notification = models.Notification(

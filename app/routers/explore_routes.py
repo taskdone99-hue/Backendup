@@ -298,6 +298,38 @@ def _videos(db, q, since, sort, page, limit, viewer_id):
     return schemas.ExploreVideosSection(**_paging(total, page, limit), items=items)
 
 
+# ---------------------------------------------------------------- mixed content (tab=all)
+
+def _aware(dt):
+    if dt is None:
+        return datetime.min.replace(tzinfo=timezone.utc)
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def _content_key(item, sort):
+    views = getattr(item, "views_count", 0)       # posts have no view tracking
+    score = W_VIEW * views + W_LIKE * item.likes_count + W_COMMENT * item.comments_count
+    primary = {"latest": (), "most_liked": (item.likes_count,), "most_viewed": (views, score),
+               "top": (score,)}[sort]
+    return (*primary, _aware(item.created_at), item.id)
+
+
+def _content(db, q, since, sort, page, limit, viewer_id, totals):
+    """Videos, posts and reels in one list, ranked by `sort`. Page p of the
+    merged list can only contain items from the first p*limit of each type
+    (each type is already ordered by the same key), so fetch those and merge.
+    Visibility is exactly that of the per-type sections."""
+    window = page * limit
+    scratch: dict[str, str] = {}
+    pool = (_videos(db, q, since, sort, 1, window, viewer_id).items
+            + _posts(db, q, since, sort, 1, window, viewer_id, scratch).items
+            + _reels(db, q, since, sort, 1, window, viewer_id).items)
+    pool.sort(key=lambda item: _content_key(item, sort), reverse=True)
+    total = totals.videos + totals.posts + totals.reels
+    return schemas.ExploreContentSection(**_paging(total, page, limit),
+                                         items=pool[(page - 1) * limit: page * limit])
+
+
 # ---------------------------------------------------------------- endpoint
 
 FILTER_OPTIONS = {
@@ -336,7 +368,9 @@ def explore_search(
     """Explore screen search and Filter & Sort.
 
     - tab=all: every section (accounts, videos, posts, reels), each paged by
-      page / limit. A specific tab returns only that section.
+      page / limit, plus `content`: videos, posts and reels merged into one
+      list ranked by the same sort (each item has content_type video / post
+      / reel). A specific tab returns only that section.
     - sort / upload_time apply to videos, posts and reels. Accounts aren't
       uploads, so upload_time doesn't filter them; their sort is: top =
       best name match then most followers, most_viewed = profile views,
@@ -367,5 +401,9 @@ def explore_search(
         out.posts = _posts(db, q, since, sort, page, limit, viewer_id, sort_basis)
     if tab in ("all", "reels"):
         out.reels = _reels(db, q, since, sort, page, limit, viewer_id)
+    if tab == "all":
+        out.content = _content(db, q, since, sort, page, limit, viewer_id, out.counts)
+        if sort == "most_viewed":
+            sort_basis["content"] = "views, then engagement (posts have no views)"
     out.sort_basis = sort_basis
     return out

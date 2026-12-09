@@ -2,12 +2,14 @@
 """Stable-ID upload lifecycle endpoints for separate Reel and Video records."""
 import json
 import uuid
+from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from sqlalchemy import func
 
+from app.services import tag_service
 from app.services.hashtag_service import register_hashtags
 from app.services.video_settings_service import normalize_age_restriction
 from app import models
@@ -98,6 +100,10 @@ def _init(
         missing = sorted(set(tagged_ids) - found_ids)
         if missing:
             raise HTTPException(422, f"Unknown tagged_people user IDs: {missing}")
+        # Who may tag whom (blocks, allow_tags_from) before anything is
+        # saved: 403 when not allowed. Uploads start private to the owner.
+        tag_service.assert_can_tag(db, user, "reel" if model is models.Reel else "video",
+                                   SimpleNamespace(user=user, visibility="public"), tagged_ids)
 
     uid = uuid.uuid4().hex
     common = dict(
@@ -138,14 +144,16 @@ def _init(
     db.add(row)
     db.flush()
 
-    # Reel tags are represented by the existing ReelTag association table.
-    # Video tags use its existing tag_user_ids JSON column.
-    if model is models.Reel:
-        for tagged_id in tagged_ids:
-            db.add(models.ReelTag(reel_id=row.id, user_id=tagged_id))
+    # Tags go through tag_service (ReelTag / VideoTag rows): pending until
+    # approved for people who approve tags manually. Video.tag_user_ids
+    # keeps the list for existing clients.
+    content_type = "reel" if model is models.Reel else "video"
+    new_tags = tag_service.add_tags(db, content_type, row, user, [(t, None, None) for t in tagged_ids]) \
+        if tagged_ids else []
 
     db.commit()
     db.refresh(row)
+    tag_service.notify_new_tags_sync(db, content_type, row.id, user, new_tags)
 
     response = {
         "message": "Upload initiated",

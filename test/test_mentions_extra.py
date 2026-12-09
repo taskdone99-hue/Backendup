@@ -210,3 +210,108 @@ def test_notification_preferences(client, make_user):
     r = client.put("/api/notifications/preferences", json={"likes_enabled": None})           # was a 500
     assert r.status_code == 400 and "likes_enabled" in r.json()["message"]
     assert client.put("/api/notifications/preferences", json={"likes_enabled": "maybe"}).status_code == 400
+
+
+# ---------------------------------------------------------------- story / message / collaboration notification settings
+
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+
+
+def _story(db, owner):
+    s = models.Story(user_id=owner.id, media_url="/static/stories/x.jpg", expires_at=_dt.now(_tz.utc) + _td(hours=24))
+    db.add(s); db.commit(); db.refresh(s)
+    return s
+
+
+def _notes(db, user, **flt):
+    db.expire_all()
+    return db.query(models.Notification).filter_by(user_id=user.id, **flt).all()
+
+
+@pytest.fixture()
+def story_pushes(monkeypatch):
+    from app.routers import story_routes
+    from app.services import notification_service
+    sent = []
+    monkeypatch.setattr(story_routes, "send_push", lambda tokens, **kw: sent.append(kw))
+    monkeypatch.setattr(notification_service, "send_push", lambda tokens, **kw: sent.append(kw))
+    return sent
+
+
+def test_notification_settings_get_put_new_toggles(client, make_user):
+    client.login(make_user("ns_me"))
+    body = client.get("/api/notifications/preferences").json()
+    assert body["stories_enabled"] is body["messages_enabled"] is body["collaboration_requests_enabled"] is True
+    r = client.put("/api/notifications/preferences",
+                   json={"stories_enabled": False, "messages_enabled": False, "collaboration_requests_enabled": False})
+    assert r.status_code == 200
+    assert r.json()["stories_enabled"] is r.json()["messages_enabled"] is False
+    assert r.json()["likes_enabled"] is True                                   # partial update
+    assert client.get("/api/notifications/preferences").json()["stories_enabled"] is False
+    assert client.put("/api/notifications/preferences", json={"stories_enabled": None}).status_code == 400
+    assert client.put("/api/notifications/preferences", json={"stories_enabled": "maybe"}).status_code == 400
+    client.login(None)
+    assert client.get("/api/notifications/preferences").status_code == 401
+    assert client.put("/api/notifications/preferences", json={"stories_enabled": True}).status_code == 401
+
+
+def test_story_notifications_respect_stories_toggle(client, db, make_user, follow, story_pushes):
+    owner, fan = make_user("ns_story_owner"), make_user("ns_story_fan")
+    follow(fan, owner)                                    # default story-reply audience: people who follow you
+    db.add(models.DeviceToken(user_id=owner.id, token="tok-owner")); db.commit()
+    story = _story(db, owner)
+    client.login(fan)
+    assert client.post(f"/api/stories/{story.id}/react", json={"emoji": "🔥"}).status_code == 200
+    assert len(_notes(db, owner, target_type="story")) == 1 and len(story_pushes) == 1   # on by default
+
+    client.login(owner)
+    client.put("/api/notifications/preferences", json={"stories_enabled": False})
+    client.login(fan)
+    assert client.post(f"/api/stories/{story.id}/react", json={"emoji": "😍"}).status_code == 200   # action still works
+    assert client.post(f"/api/stories/{story.id}/reply", json={"content": "nice"}).status_code == 201
+    assert len(_notes(db, owner, target_type="story")) == 1 and len(story_pushes) == 1   # nothing new
+
+    client.login(owner)
+    client.put("/api/notifications/preferences", json={"stories_enabled": True, "push_enabled": False})
+    client.login(fan)
+    client.post(f"/api/stories/{story.id}/react", json={"emoji": "👏"})
+    assert len(_notes(db, owner, target_type="story")) == 2 and len(story_pushes) == 1   # in-app only, no push
+
+
+def test_story_like_also_respects_likes_toggle(client, db, make_user, story_pushes):
+    owner, fan = make_user("ns_like_owner"), make_user("ns_like_fan")
+    story = _story(db, owner)
+    client.login(owner)
+    client.put("/api/notifications/preferences", json={"likes_enabled": False})
+    client.login(fan)
+    client.post(f"/api/stories/{story.id}/react", json={"emoji": "🔥"})
+    assert _notes(db, owner, target_type="story") == []
+
+
+def test_message_notifications_respect_messages_toggle(client, db, make_user, follow):
+    a, b = make_user("ns_msg_a"), make_user("ns_msg_b")
+    follow(a, b); follow(b, a)
+    client.login(a)
+    cid = client.post("/api/chat/conversations", json={"participant_ids": [b.id]}).json()["id"]
+    assert client.post(f"/api/chat/conversations/{cid}/messages", json={"content": "one"}).status_code == 201
+    first = len(_notes(db, b, type=models.NotificationType.message))
+    assert first >= 1
+    client.login(b)
+    client.put("/api/notifications/preferences", json={"messages_enabled": False})
+    client.login(a)
+    assert client.post(f"/api/chat/conversations/{cid}/messages", json={"content": "two"}).status_code == 201
+    assert len(_notes(db, b, type=models.NotificationType.message)) == first          # message delivered, no notification
+    client.login(b)
+    assert any(m["content"] == "two" for m in client.get(f"/api/chat/conversations/{cid}/messages").json()["items"])
+
+
+def test_collaboration_notifications_respect_toggle(client, db, make_user):
+    a, b, c = make_user("ns_col_a"), make_user("ns_col_b"), make_user("ns_col_c")
+    client.login(b)
+    client.put("/api/notifications/preferences", json={"collaboration_requests_enabled": False})
+    client.login(a)
+    r1 = client.post("/api/creator-collaborations", json={"partner_user_id": b.id, "message": "collab?"})
+    r2 = client.post("/api/creator-collaborations", json={"partner_user_id": c.id, "message": "collab?"})
+    assert r1.status_code == r2.status_code == 201, (r1.text, r2.text)
+    assert _notes(db, b, type=models.NotificationType.collaboration_request) == []    # switched off
+    assert len(_notes(db, c, type=models.NotificationType.collaboration_request)) == 1  # default on
