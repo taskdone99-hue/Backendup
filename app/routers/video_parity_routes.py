@@ -4,6 +4,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app import models
 from app.services.long_video_visibility import can_view_video, visible_videos_clause
@@ -434,11 +435,12 @@ def record_video_insight(video_id: int, payload: VideoInsightIn, db: Session = D
     db.add(row)
     try:
         db.commit()
-    except Exception:
+    except IntegrityError:
         db.rollback()
+        # A repeated client_event_id is an idempotent retry, not a second view.
         if payload.client_event_id and _events(db, video_id).filter_by(viewer_id=user.id, client_event_id=payload.client_event_id).first():
             return {"recorded": False, "duplicate": True}
-        raise
+        raise HTTPException(409, "Could not record analytics event")
     db.refresh(row)
     return {"recorded": True, "event_id": row.id, "video_id": video_id}
 
@@ -519,9 +521,15 @@ def video_insight_impact_rates(video_id: int, db: Session = Depends(get_db), use
 @router.get("/api/videos/{video_id}/insights/retention")
 def video_insight_retention(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     _owned(db, video_id, user)
-    rows = _events(db, video_id).filter(models.VideoInsightEvent.progress_percent.isnot(None)).all()
-    return {"video_id": video_id, "average_progress_percent": round(sum(r.progress_percent for r in rows)/len(rows),2) if rows else None,
-            "samples": len(rows), "items": [{"progress_percent": r.progress_percent, "watched_seconds": r.watched_seconds, "created_at": r.created_at} for r in rows[-100:]]}
+    base = _events(db, video_id).filter(models.VideoInsightEvent.progress_percent.isnot(None))
+    samples, average = base.with_entities(
+        func.count(models.VideoInsightEvent.id), func.avg(models.VideoInsightEvent.progress_percent)
+    ).one()
+    # Latest 100 samples in a stable order (oldest first), aggregated in SQL.
+    latest = base.order_by(models.VideoInsightEvent.created_at.desc(), models.VideoInsightEvent.id.desc()).limit(100).all()
+    latest.reverse()
+    return {"video_id": video_id, "average_progress_percent": round(float(average), 2) if samples else None,
+            "samples": int(samples), "items": [{"progress_percent": r.progress_percent, "watched_seconds": r.watched_seconds, "created_at": r.created_at} for r in latest]}
 
 
 @router.get("/api/videos/{video_id}/insights/sources")

@@ -190,6 +190,32 @@ def _timeline_granularity(period: InsightsPeriod) -> str:
     return "month"
 
 
+
+def _followers_gained(db: Session, reel: models.Reel, start: datetime | None) -> int:
+    """Accounts that first viewed this Reel as a non-follower inside the period
+    and followed the creator afterwards. Derived from real view events and
+    follow rows (there is no explicit follow-from-reel attribution)."""
+    Event = models.ReelInsightEvent
+    q = db.query(Event.viewer_id, func.min(Event.created_at)).filter(
+        Event.reel_id == reel.id,
+        Event.event_type == "view",
+        Event.audience_type == "non_followers",
+    )
+    if start is not None:
+        q = q.filter(Event.created_at >= start)
+    first_view = {viewer_id: _as_utc(ts) for viewer_id, ts in q.group_by(Event.viewer_id).all()}
+    if not first_view:
+        return 0
+    follows = db.query(models.Follow.follower_id, models.Follow.created_at).filter(
+        models.Follow.following_id == reel.user_id,
+        models.Follow.follower_id.in_(list(first_view)),
+    ).all()
+    return sum(
+        1 for follower_id, created in follows
+        if _as_utc(created) is not None and _as_utc(created) >= first_view[follower_id].replace(microsecond=0)
+    )
+
+
 @router.get("/api/reels/{reel_id}/insights")
 def reel_insights_overview(
     reel_id: int,
@@ -227,7 +253,7 @@ def reel_insights_overview(
         "total_watch_time_seconds": total_watch_seconds,
         "average_watch_time_seconds": round(total_watch_seconds / watch_event_count, 2) if watch_event_count else None,
         "watch_time_events": watch_event_count,
-        "followers_gained": None,
+        "followers_gained": _followers_gained(db, reel, start),
         "revenue": None,
         "engagement": {
             "likes": like_count,
@@ -237,7 +263,7 @@ def reel_insights_overview(
             "reposts": None,
         },
         "availability": {
-            "followers_gained": "unavailable_without_reel_attribution",
+            "followers_gained": "derived_from_follows_after_first_view",
             "revenue": "unavailable_without_reel_earnings_ledger",
             "reposts": "unavailable_without_repost_tracking",
             "views": "available_from_insight_events",
@@ -513,8 +539,10 @@ def reel_insights_retention(reel_id: int, db: Session = Depends(get_db), user: m
     for row in rows:
         bucket = min(100, int(float(row.progress_percent) // 5) * 5)
         viewers_by_bucket.setdefault(bucket, set()).add(row.viewer_id)
+    # Denominator = every account with a view OR progress event, so a viewer who
+    # only reported progress can never push retention above 100%.
     denominator = int(_events(db, reel_id).filter(
-        models.ReelInsightEvent.event_type == "view"
+        models.ReelInsightEvent.event_type.in_(("view", "progress"))
     ).with_entities(func.count(func.distinct(models.ReelInsightEvent.viewer_id))).scalar() or 0)
     data = [
         {"progress_percent": point, "retained_viewers": len(viewers),
@@ -625,7 +653,9 @@ def reel_audience_age(
             if age >= lower and (upper is None or age <= upper):
                 counts[label] += 1
                 break
-    total = len(viewers)
+    # Only viewers that fall in a published age bucket count, so the
+    # percentages always add up to 100 (accounts under 13 are never bucketed).
+    total = sum(counts.values())
     return {
         "reel_id": reel_id, "available": total > 0,
         "status": "available" if total else "unavailable",

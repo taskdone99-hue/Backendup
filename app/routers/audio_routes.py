@@ -14,6 +14,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.auth import get_current_user, get_current_user_optional
@@ -21,7 +22,7 @@ from app.database import get_db
 from app import models, schemas
 from app.routers.content_routes import _to_reel_detail, _visible_authors_clause
 from app.services import remix_rules, remix_service
-from app.services.media_service import save_upload_file
+from app.services.media_service import delete_media_file, save_upload_file
 from app.services.video_settings_service import visible_reels_clause
 
 router = APIRouter(prefix="/api/audio", tags=["audio"])
@@ -44,6 +45,7 @@ def get_trending_audio(
     offset: int = Query(0, ge=0),
     days: int = Query(7, ge=1, le=90, description="Trending window, in days"),
     db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
 ):
     """
     Discovery list of sounds, ranked by how many reels created in the
@@ -55,12 +57,18 @@ def get_trending_audio(
     """
     since = datetime.now(timezone.utc) - timedelta(days=days)
 
+    viewer_id = current_user.id if current_user else None
+    # Only count reels this viewer may actually see (blocks, private accounts,
+    # reel visibility), like /audio/{id} and /audio/{id}/reels do.
     counts_subq = (
         db.query(
             models.Reel.audio_id.label("audio_id"),
             func.count(models.Reel.id).label("usage_count"),
         )
+        .join(models.User, models.Reel.user_id == models.User.id)
         .filter(models.Reel.audio_id.isnot(None), models.Reel.created_at >= since)
+        .filter(_visible_authors_clause(db, viewer_id))
+        .filter(visible_reels_clause(db, viewer_id))
         .group_by(models.Reel.audio_id)
         .subquery()
     )
@@ -89,7 +97,7 @@ def get_trending_audio(
 @router.post("", response_model=schemas.AudioDetailOut, status_code=status.HTTP_201_CREATED)
 def create_audio(
     file: UploadFile,
-    title: str = Form(..., max_length=150),
+    title: str = Form(..., min_length=1, max_length=150),
     artist: str | None = Form(default=None, max_length=150),
     duration_seconds: int | None = Form(default=None, ge=1),
     db: Session = Depends(get_db),
@@ -98,7 +106,13 @@ def create_audio(
     """Register/upload a new sound — reuses the same storage helper as
     everything else that saves media (see save_upload_file), just with
     allow_audio=True (already used for DM voice notes)."""
-    url, _kind = save_upload_file(file, "audio", allow_audio=True)
+    title = title.strip()
+    if not title:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sound title can't be blank")
+    url, kind = save_upload_file(file, "audio", allow_audio=True)
+    if kind != "audio":
+        delete_media_file(url)  # an image is not a sound; don't keep the file
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Sound must be an audio file")
 
     audio = models.Audio(
         title=title,
@@ -134,7 +148,7 @@ def get_saved_audio(
     )
     total = query.count()
     rows = (
-        query.order_by(models.SavedAudio.created_at.desc()).offset(offset).limit(limit).all()
+        query.order_by(models.SavedAudio.created_at.desc(), models.SavedAudio.id.desc()).offset(offset).limit(limit).all()
     )
     items = [schemas.AudioOut.model_validate(a) for a in rows]
     return schemas.PaginatedSavedAudioResponse(total=total, limit=limit, offset=offset, items=items)
@@ -155,7 +169,11 @@ def save_audio(
     )
     if existing is None:
         db.add(models.SavedAudio(user_id=current_user.id, audio_id=audio_id))
-        db.commit()
+        try:
+            db.commit()
+        except IntegrityError:
+            db.rollback()  # a concurrent save won the race: same end state
+            existing = True
 
     return schemas.SavedAudioActionResponse(
         message="Saved" if existing is None else "Already saved", is_saved=True

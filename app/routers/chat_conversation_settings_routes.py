@@ -346,12 +346,20 @@ def upload_wallpaper(conversation_id: int, file: UploadFile = File(...), db: Ses
         media_service.delete_media_file(url)  # the file just sent in this request
         raise HTTPException(400, "Wallpaper must be an image file")
     pref = _pref(db, conversation_id, user.id, create=True)
+    previous_url = pref.wallpaper_url
     pref.wallpaper_url = url
     pref.wallpaper_preset = None
     pref.wallpaper_type = "photo"
     pref.updated_at = _now()
-    db.commit()
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        media_service.delete_media_file(url)  # nothing references the new file
+        raise
     db.refresh(pref)
+    if previous_url and previous_url != url:
+        media_service.delete_media_file(previous_url)  # replaced photo is no longer referenced
     return {"message": "Wallpaper updated", **_wallpaper_out(conversation_id, pref)}
 
 
@@ -782,10 +790,12 @@ def set_theme(conversation_id: int, payload: ChatThemeUpdate, db: Session = Depe
 @router.delete("/{conversation_id}/theme")
 def reset_chat_theme(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     """"Reset to default": blue tint, default wallpaper (only for you).
-    An uploaded photo file is kept on the server."""
+    An uploaded photo wallpaper is removed from the server."""
     _participant(db, conversation_id, user.id)
     pref = _pref(db, conversation_id, user.id)
+    old_photo = None
     if pref is not None:
+        old_photo = pref.wallpaper_url
         pref.theme = "default"
         pref.tint = None
         pref.wallpaper_type = None
@@ -793,6 +803,8 @@ def reset_chat_theme(conversation_id: int, db: Session = Depends(get_db), user: 
         pref.wallpaper_url = None
         pref.updated_at = _now()
         db.commit()
+        if old_photo:
+            media_service.delete_media_file(old_photo)  # no row references it any more
     return {"message": "Chat theme reset to default", **_theme_out(conversation_id, pref)}
 
 

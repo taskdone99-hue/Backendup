@@ -1,0 +1,153 @@
+"""Comment-to-DM: permissions on every sub-route, pagination, empty data,
+duplicate/conflict handling and lifecycle transitions."""
+import pytest
+
+from test_comment_dm_automation import BASE, full_payload, setup  # noqa: F401
+
+
+def _create(client, **kw):
+    r = client.post(BASE, json=full_payload(**kw))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+@pytest.mark.parametrize("method,suffix,body", [
+    ("get", "", None), ("patch", "", {"name": "x"}), ("put", "", {"name": "x"}),
+    ("delete", "", None), ("post", "/activate", None), ("post", "/pause", None),
+    ("get", "/preview", None), ("post", "/test", {"comment_text": "link"}),
+    ("get", "/logs", None),
+])
+def test_other_user_and_anonymous_are_blocked_on_every_route(client, setup, method, suffix, body):
+    owner, fan, _ = setup
+    client.login(owner)
+    aid = _create(client)["id"]
+
+    client.login(fan)
+    r = getattr(client, method)(f"{BASE}/{aid}{suffix}", **({"json": body} if body else {}))
+    assert r.status_code == 404, (method, suffix, r.text)
+
+    client.login(None)
+    r = getattr(client, method)(f"{BASE}/{aid}{suffix}", **({"json": body} if body else {}))
+    assert r.status_code == 401, (method, suffix, r.text)
+
+
+def test_missing_automation_is_404(client, setup):
+    owner, _, _ = setup
+    client.login(owner)
+    for path in ("", "/preview", "/logs"):
+        assert client.get(f"{BASE}/99999{path}").status_code == 404
+    assert client.post(f"{BASE}/99999/pause").status_code == 404
+
+
+def test_list_empty_and_pagination(client, setup):
+    owner, _, _ = setup
+    client.login(owner)
+    empty = client.get(BASE).json()
+    assert empty == {"total": 0, "limit": 20, "offset": 0, "items": []}
+
+    ids = [_create(client, keywords=[f"kw{i}"])["id"] for i in range(5)]
+    p1 = client.get(BASE, params={"limit": 2, "offset": 0}).json()
+    p2 = client.get(BASE, params={"limit": 2, "offset": 2}).json()
+    p3 = client.get(BASE, params={"limit": 2, "offset": 4}).json()
+    beyond = client.get(BASE, params={"limit": 2, "offset": 10}).json()
+    assert p1["total"] == p2["total"] == p3["total"] == beyond["total"] == 5
+    got = [i["id"] for i in p1["items"] + p2["items"] + p3["items"]]
+    assert got == sorted(ids, reverse=True) and len(set(got)) == 5
+    assert beyond["items"] == []
+
+
+@pytest.mark.parametrize("params", [
+    {"limit": 0}, {"limit": 101}, {"offset": -1}, {"status": "bogus"},
+    {"content_type": "story"}, {"content_id": 0},
+])
+def test_list_rejects_bad_query_params(client, setup, params):
+    owner, _, _ = setup
+    client.login(owner)
+    assert client.get(BASE, params=params).status_code == 400
+
+
+def test_list_filters_by_status_and_scope(client, setup):
+    owner, _, reel = setup
+    client.login(owner)
+    scoped = _create(client, keywords=["a1"], content_type="reel", content_id=reel.id, activate=True)
+    _create(client, keywords=["b1"])
+    assert client.get(BASE, params={"status": "active"}).json()["total"] == 1
+    r = client.get(BASE, params={"content_type": "reel", "content_id": reel.id}).json()
+    assert [i["id"] for i in r["items"]] == [scoped["id"]]
+
+
+def test_pause_and_reactivate_lifecycle_and_idempotency(client, setup):
+    owner, _, _ = setup
+    client.login(owner)
+    a = _create(client, activate=True)
+    assert a["status"] == "active"
+    assert client.post(f"{BASE}/{a['id']}/activate").json()["status"] == "active"  # idempotent
+    assert client.post(f"{BASE}/{a['id']}/pause").json()["status"] == "paused"
+    assert client.post(f"{BASE}/{a['id']}/pause").json()["status"] == "paused"     # idempotent
+    assert client.post(f"{BASE}/{a['id']}/activate").json()["status"] == "active"
+
+
+def test_reactivating_paused_conflicting_automation_is_409(client, setup):
+    owner, _, _ = setup
+    client.login(owner)
+    first = _create(client, keywords=["promo"], activate=True)
+    client.post(f"{BASE}/{first['id']}/pause")
+    second = _create(client, keywords=["promo"], activate=True)   # takes the keyword while first is paused
+    assert second["status"] == "active"
+    r = client.post(f"{BASE}/{first['id']}/activate")
+    assert r.status_code == 409 and "PROMO" in r.json()["message"]
+
+
+def test_duplicate_keywords_inside_one_request_are_collapsed(client, setup):
+    owner, _, _ = setup
+    client.login(owner)
+    a = _create(client, keywords=["Link", "LINK", " link "])
+    assert a["keywords"] == ["LINK"]
+
+
+def test_logs_empty_pagination_filters_and_bad_params(client, setup):
+    owner, _, _ = setup
+    client.login(owner)
+    aid = _create(client)["id"]
+    assert client.get(f"{BASE}/{aid}/logs").json()["total"] == 0
+    for i in range(3):
+        client.post(f"{BASE}/{aid}/test", json={"comment_text": "link" if i else "nope"})
+    all_ = client.get(f"{BASE}/{aid}/logs").json()
+    assert all_["total"] == 3
+    page = client.get(f"{BASE}/{aid}/logs", params={"limit": 2, "offset": 2}).json()
+    assert len(page["items"]) == 1 and page["total"] == 3
+    assert client.get(f"{BASE}/{aid}/logs", params={"include_tests": False}).json()["total"] == 0
+    assert client.get(f"{BASE}/{aid}/logs", params={"status": "dry_run"}).json()["total"] == 3
+    assert client.get(f"{BASE}/{aid}/logs", params={"status": "failed"}).json()["total"] == 0
+    assert client.get(f"{BASE}/{aid}/logs", params={"limit": 0}).status_code == 400
+    assert client.get(f"{BASE}/{aid}/logs", params={"status": "bogus"}).status_code == 400
+
+
+def test_test_endpoint_validates_body(client, setup):
+    owner, _, _ = setup
+    client.login(owner)
+    aid = _create(client)["id"]
+    assert client.post(f"{BASE}/{aid}/test", json={}).status_code == 400
+    assert client.post(f"{BASE}/{aid}/test", json={"comment_text": ""}).status_code == 400
+
+
+def test_put_behaves_like_patch_and_empty_patch_is_safe(client, setup):
+    owner, _, _ = setup
+    client.login(owner)
+    a = _create(client)
+    assert client.put(f"{BASE}/{a['id']}", json={"name": "Renamed"}).json()["name"] == "Renamed"
+    r = client.patch(f"{BASE}/{a['id']}", json={})
+    assert r.status_code == 200 and r.json()["name"] == "Renamed"
+
+
+def test_delete_twice_and_other_users_unaffected(client, setup):
+    owner, fan, _ = setup
+    client.login(owner)
+    a = _create(client)
+    client.login(fan)
+    mine = _create(client, keywords=["link"])      # same keyword, different owner: allowed
+    client.login(owner)
+    assert client.delete(f"{BASE}/{a['id']}").status_code == 200
+    assert client.delete(f"{BASE}/{a['id']}").status_code == 404
+    client.login(fan)
+    assert client.get(f"{BASE}/{mine['id']}").status_code == 200
