@@ -544,14 +544,34 @@ def video_audience(video_id: int, db: Session = Depends(get_db), user=Depends(ge
 @router.get("/api/videos/{video_id}/audience/viewers")
 def video_audience_viewers(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
                            db: Session = Depends(get_db), user=Depends(get_current_user)):
+    """Paginate distinct viewers, not raw view events.
+
+    Applying LIMIT/OFFSET before de-duplicating raw events caused short pages
+    and could repeat a viewer on later pages when that viewer watched more
+    than once. Aggregate to one row per viewer before counting and paging.
+    """
     _owned(db, video_id, user)
     q = _events(db, video_id).filter_by(event_type="view")
-    total = q.with_entities(func.count(func.distinct(models.VideoInsightEvent.viewer_id))).scalar() or 0
-    rows = q.order_by(models.VideoInsightEvent.created_at.desc()).offset(offset).limit(limit).all()
-    seen = set(); items = []
-    for r in rows:
-        if r.viewer_id not in seen:
-            seen.add(r.viewer_id); items.append({"user_id": r.viewer_id, "last_viewed_at": r.created_at})
+    viewer_rows = (
+        q.with_entities(
+            models.VideoInsightEvent.viewer_id.label("viewer_id"),
+            func.max(models.VideoInsightEvent.created_at).label("last_viewed_at"),
+        )
+        .group_by(models.VideoInsightEvent.viewer_id)
+        .subquery()
+    )
+    total = db.query(func.count()).select_from(viewer_rows).scalar() or 0
+    rows = (
+        db.query(viewer_rows.c.viewer_id, viewer_rows.c.last_viewed_at)
+        .order_by(viewer_rows.c.last_viewed_at.desc(), viewer_rows.c.viewer_id.asc())
+        .offset(offset)
+        .limit(limit)
+        .all()
+    )
+    items = [
+        {"user_id": row.viewer_id, "last_viewed_at": row.last_viewed_at}
+        for row in rows
+    ]
     return {"video_id": video_id, "total": total, "limit": limit, "offset": offset, "items": items}
 
 
