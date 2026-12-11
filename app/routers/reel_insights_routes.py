@@ -12,6 +12,8 @@ from sqlalchemy.orm import Session
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
+from app.services.video_settings_service import require_reel_viewable
+from app.services.remix_rules import require_author_visible
 
 router = APIRouter(tags=["Reel Insights"])
 
@@ -61,6 +63,8 @@ def record_reel_insight_event(
     reel = db.query(models.Reel).filter(models.Reel.id == reel_id).first()
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
+    require_author_visible(db, reel.user, user.id)
+    require_reel_viewable(db, reel, user.id)
     if reel.user_id == user.id:
         raise HTTPException(status_code=400, detail="Creator playback is not counted in insights")
 
@@ -670,3 +674,120 @@ def reel_audience_gender(
             for label in labels
         ] if total else [],
     }
+
+
+# UID aliases for every creator-facing analytics operation. These thin routes
+# resolve the public UID once and delegate to the numeric-ID handlers above,
+# keeping authorization and response serialization in one implementation.
+def _reel_by_uid(db: Session, reel_uid: str) -> models.Reel:
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == reel_uid).first()
+    if reel is None:
+        raise HTTPException(status_code=404, detail="Reel not found")
+    return reel
+
+
+@router.post("/api/reels/uid/{reel_uid}/insights/events", status_code=status.HTTP_201_CREATED)
+def record_reel_insight_event_by_uid(
+    reel_uid: str,
+    data: ReelInsightEventIn,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    reel = _reel_by_uid(db, reel_uid)
+    return record_reel_insight_event(reel.id, data, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights")
+def reel_insights_overview_by_uid(
+    reel_uid: str,
+    period: InsightsPeriod = Query("lifetime"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_overview(reel.id, period, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights/engagement")
+def reel_insights_engagement_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_engagement(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights/reach")
+def reel_insights_reach_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_reach(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights/views")
+def reel_insights_views_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_views(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights/interactions")
+def reel_insights_interactions_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_interactions(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights/timeline")
+def reel_insights_timeline_by_uid(
+    reel_uid: str,
+    period: InsightsPeriod = Query("7d"),
+    audience: Literal["all", "followers", "non_followers"] = Query("all"),
+    days: int | None = Query(None, ge=1, le=90),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_timeline(reel.id, period, audience, days, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights/impact-rates")
+def reel_insights_impact_rates_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_impact_rates(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights/retention")
+def reel_insights_retention_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_retention(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/insights/sources")
+def reel_insights_sources_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_insights_sources(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/audience")
+def reel_audience_summary_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_audience_summary(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/audience/viewers")
+def reel_audience_viewers_status_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_audience_viewers_status(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/audience/age")
+def reel_audience_age_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_audience_age(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/audience/countries")
+def reel_audience_countries_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_audience_countries(reel.id, db, user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/audience/gender")
+def reel_audience_gender_by_uid(reel_uid: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    reel = _reel_by_uid(db, reel_uid)
+    return reel_audience_gender(reel.id, db, user)

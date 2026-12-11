@@ -422,6 +422,10 @@ def _period_start(period: str):
 @router.post("/api/videos/{video_id}/insights/events", status_code=201)
 def record_video_insight(video_id: int, payload: VideoInsightIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video(db, video_id)
+    # Do not allow analytics events to be recorded for content the viewer
+    # cannot access (private videos and unpublished uploads remain hidden).
+    remix_rules.require_author_visible(db, video.user, user.id)
+    _visible_or_404(video, user)
     if video.user_id == user.id:
         raise HTTPException(400, "Creator playback is not counted in insights")
     row = models.VideoInsightEvent(video_id=video_id, viewer_id=user.id, event_type=payload.event_type, source=payload.source,
@@ -564,3 +568,95 @@ def video_audience_countries(video_id: int, db: Session = Depends(get_db), user=
 @router.get("/api/videos/{video_id}/audience/gender")
 def video_audience_gender(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     _owned(db, video_id, user); return {"video_id": video_id, "available": False, "reason": "Viewer gender analytics are not collected"}
+
+
+# UID analytics aliases delegate to the numeric handlers so response formats,
+# query semantics and owner authorization remain identical for both APIs.
+@router.post("/api/videos/uid/{video_uid}/insights/events", status_code=201)
+def record_video_insight_by_uid(video_uid: str, payload: VideoInsightIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return record_video_insight(video.id, payload, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights")
+def video_insights_by_uid(video_uid: str, period: Literal["12h", "24h", "7d", "30d", "6m", "1y", "lifetime"] = "lifetime", db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insights(video.id, period, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights/engagement")
+def video_insight_engagement_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insight_engagement(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights/reach")
+def video_insight_reach_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insight_reach(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights/views")
+def video_insight_views_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insight_views(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights/interactions")
+def video_insight_interactions_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insight_interactions(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights/timeline")
+def video_insight_timeline_by_uid(video_uid: str, period: Literal["12h", "24h", "7d", "30d", "6m", "1y", "lifetime"] = "30d", db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insight_timeline(video.id, period, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights/impact-rates")
+def video_insight_impact_rates_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insight_impact_rates(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights/retention")
+def video_insight_retention_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insight_retention(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/insights/sources")
+def video_insight_sources_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_insight_sources(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/audience")
+def video_audience_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_audience(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/audience/viewers")
+def video_audience_viewers_by_uid(video_uid: str, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_audience_viewers(video.id, limit, offset, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/audience/age")
+def video_audience_age_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_audience_age(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/audience/countries")
+def video_audience_countries_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_audience_countries(video.id, db, user)
+
+
+@router.get("/api/videos/uid/{video_uid}/audience/gender")
+def video_audience_gender_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video = _video_by_uid(db, video_uid)
+    return video_audience_gender(video.id, db, user)
