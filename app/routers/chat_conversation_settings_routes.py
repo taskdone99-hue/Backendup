@@ -20,6 +20,14 @@ def _participant(db: Session, conversation_id: int, user_id: int):
         raise HTTPException(403, "You are not a participant in this conversation")
     return row
 
+def _active_participant(db: Session, conversation_id: int, user_id: int):
+    """Like _participant, but a user who deleted the chat can no longer change its settings."""
+    row = _participant(db, conversation_id, user_id)
+    if row.deleted_at is not None:
+        raise HTTPException(403, "You are not a participant in this conversation")
+    return row
+
+
 class ExpiryUpdate(BaseModel):
     expiry: Literal["off", "24h", "7d", "90d"]
 
@@ -267,6 +275,9 @@ def set_shot_replay(conversation_id: int, payload: ShotReplayUpdate, db: Session
 
 # ---------------------------------------------------------------- Chat Wallpaper
 
+WALLPAPER_MAX_BYTES = 10 * 1024 * 1024  # a chat wallpaper does not need a 50 MB original
+
+
 class WallpaperSelect(BaseModel):
     preset: str | None = Field(None, description="A key from GET /api/chat/wallpapers, or null to remove the wallpaper")
 
@@ -315,7 +326,7 @@ def list_wallpaper_presets(user: models.User = Depends(get_current_user)):
 
 @router.get("/{conversation_id}/wallpaper")
 def get_wallpaper(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    _participant(db, conversation_id, user.id)
+    _active_participant(db, conversation_id, user.id)
     return _wallpaper_out(conversation_id, _pref(db, conversation_id, user.id))
 
 
@@ -323,7 +334,7 @@ def get_wallpaper(conversation_id: int, db: Session = Depends(get_db), user: mod
 def select_wallpaper(conversation_id: int, payload: WallpaperSelect, db: Session = Depends(get_db),
                      user: models.User = Depends(get_current_user)):
     """Select a preset wallpaper, or send {"preset": null} to remove it (only for you)."""
-    _participant(db, conversation_id, user.id)
+    _active_participant(db, conversation_id, user.id)
     preset = payload.preset.strip().lower() if payload.preset else None
     if preset is not None and preset not in WALLPAPER_PRESETS:
         raise HTTPException(400, "preset must be one of: " + ", ".join(WALLPAPER_PRESETS))
@@ -340,8 +351,11 @@ def select_wallpaper(conversation_id: int, payload: WallpaperSelect, db: Session
 def upload_wallpaper(conversation_id: int, file: UploadFile = File(...), db: Session = Depends(get_db),
                      user: models.User = Depends(get_current_user)):
     """Upload your own wallpaper image for this chat (multipart field `file`, image only)."""
-    _participant(db, conversation_id, user.id)
-    url, kind = media_service.save_upload_file(file, "chat_wallpapers", allow_video=False)
+    _active_participant(db, conversation_id, user.id)
+    url, kind = media_service.save_upload_file(
+        file, "chat_wallpapers", allow_video=False,
+        verify_image_content=True, max_image_bytes=WALLPAPER_MAX_BYTES,
+    )
     if kind != "image":
         media_service.delete_media_file(url)  # the file just sent in this request
         raise HTTPException(400, "Wallpaper must be an image file")
@@ -361,6 +375,25 @@ def upload_wallpaper(conversation_id: int, file: UploadFile = File(...), db: Ses
     if previous_url and previous_url != url:
         media_service.delete_media_file(previous_url)  # replaced photo is no longer referenced
     return {"message": "Wallpaper updated", **_wallpaper_out(conversation_id, pref)}
+
+@router.delete("/{conversation_id}/wallpaper")
+def delete_wallpaper(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """Remove your wallpaper for this chat (preset or photo). An uploaded photo
+    is deleted from the server. Tint and theme are left as they are."""
+    _active_participant(db, conversation_id, user.id)
+    pref = _pref(db, conversation_id, user.id)
+    old_photo = None
+    if pref is not None:
+        old_photo = pref.wallpaper_url
+        pref.wallpaper_type = None
+        pref.wallpaper_preset = None
+        pref.wallpaper_url = None
+        pref.updated_at = _now()
+        db.commit()
+        db.refresh(pref)
+        if old_photo:
+            media_service.delete_media_file(old_photo)  # no row references it any more
+    return {"message": "Wallpaper removed", **_wallpaper_out(conversation_id, pref)}
 
 
 # ---------------------------------------------------------------- Media Visibility
@@ -749,7 +782,7 @@ def _theme_out(conversation_id: int, pref):
 @router.get("/{conversation_id}/theme")
 def get_theme(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     """Chat theme screen: tint and wallpaper (yours only)."""
-    _participant(db, conversation_id, user.id)
+    _active_participant(db, conversation_id, user.id)
     return _theme_out(conversation_id, _pref(db, conversation_id, user.id))
 
 
@@ -759,7 +792,7 @@ def set_theme(conversation_id: int, payload: ChatThemeUpdate, db: Session = Depe
     """Save the Chat theme screen. To use your own photo, upload it first with
     POST .../wallpaper (it is selected straight away); type=photo re-selects
     the last uploaded photo."""
-    _participant(db, conversation_id, user.id)
+    _active_participant(db, conversation_id, user.id)
     pref = _pref(db, conversation_id, user.id)
     if payload.theme is not None:
         theme = payload.theme.strip().lower()
@@ -791,7 +824,7 @@ def set_theme(conversation_id: int, payload: ChatThemeUpdate, db: Session = Depe
 def reset_chat_theme(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     """"Reset to default": blue tint, default wallpaper (only for you).
     An uploaded photo wallpaper is removed from the server."""
-    _participant(db, conversation_id, user.id)
+    _active_participant(db, conversation_id, user.id)
     pref = _pref(db, conversation_id, user.id)
     old_photo = None
     if pref is not None:

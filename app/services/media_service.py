@@ -35,6 +35,30 @@ ALLOWED_AUDIO_TYPES = {"audio/mpeg", "audio/mp4", "audio/aac", "audio/wav", "aud
 
 PUBLIC_BASE_URL = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
 
+# File extensions we are willing to store, per kind. The extension of a saved
+# file decides the Content-Type /static serves it with, so it must never come
+# straight from the client's filename (".html"/".svg" would be served as
+# scripts from the API origin).
+SAFE_EXTENSIONS = {
+    "image": {".jpg", ".jpeg", ".png", ".webp", ".gif"},
+    "video": {".mp4", ".mov", ".webm"},
+    "audio": {".mp3", ".m4a", ".aac", ".wav", ".webm", ".ogg"},
+}
+_IMAGE_TYPE_DEFAULT_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}
+
+
+def sniff_image_type(head: bytes) -> str | None:
+    """Real image type from the first bytes of a file (not the client's claim)."""
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    return None
+
 
 def _public_url(relative_path: str) -> str:
     if PUBLIC_BASE_URL:
@@ -49,6 +73,8 @@ def save_upload_file(
     allow_video: bool = False,
     allow_audio: bool = False,
     max_video_bytes: int = MAX_VIDEO_BYTES,
+    verify_image_content: bool = False,
+    max_image_bytes: int | None = None,
 ) -> tuple[str, str]:
     """
     Validates and saves an uploaded file. Returns (public_url, kind) where
@@ -60,7 +86,7 @@ def save_upload_file(
 
     if content_type in ALLOWED_IMAGE_TYPES:
         kind = "image"
-        max_bytes = MAX_IMAGE_BYTES
+        max_bytes = max_image_bytes or MAX_IMAGE_BYTES
     elif allow_video and content_type in ALLOWED_VIDEO_TYPES:
         kind = "video"
         max_bytes = max_video_bytes
@@ -78,9 +104,14 @@ def save_upload_file(
             detail=f"Unsupported file type '{content_type}'. Allowed: {', '.join(sorted(allowed))}",
         )
 
-    ext = os.path.splitext(file.filename or "")[1].lower() or (
-        ".mp4" if kind == "video" else ".m4a" if kind == "audio" else ".jpg"
-    )
+    ext = os.path.splitext(file.filename or "")[1].lower()
+    if ext not in SAFE_EXTENSIONS[kind]:
+        # Unknown/dangerous extension (".html", ".svg", ".php"...): ignore the
+        # client's filename and pick one that matches the declared type.
+        ext = (
+            _IMAGE_TYPE_DEFAULT_EXT.get(content_type, ".jpg") if kind == "image"
+            else ".mp4" if kind == "video" else ".m4a"
+        )
     filename = f"{uuid.uuid4().hex}{ext}"
 
     target_dir = STATIC_ROOT / subfolder
@@ -132,6 +163,21 @@ def save_upload_file(
             "save_upload_file: %s (%.1f MB) written to disk in %.2fs (%s)",
             filename, size / (1024 * 1024), write_seconds, subfolder,
         )
+
+    if verify_image_content and kind == "image":
+        with open(target_path, "rb") as saved:
+            real_type = sniff_image_type(saved.read(16))
+        if real_type is None:
+            target_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="File is not a valid image (JPEG, PNG, GIF or WebP)",
+            )
+        if real_type != content_type:
+            # Store it under the extension that matches what it really is.
+            fixed_name = f"{uuid.uuid4().hex}{_IMAGE_TYPE_DEFAULT_EXT[real_type]}"
+            target_path.rename(target_dir / fixed_name)
+            filename = fixed_name
 
     return _public_url(f"{subfolder}/{filename}"), kind
 
