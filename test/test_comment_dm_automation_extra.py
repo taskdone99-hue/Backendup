@@ -151,3 +151,56 @@ def test_delete_twice_and_other_users_unaffected(client, setup):
     assert client.delete(f"{BASE}/{a['id']}").status_code == 404
     client.login(fan)
     assert client.get(f"{BASE}/{mine['id']}").status_code == 200
+
+
+# ---------------------------------------------------------------- regressions (QA 2026-12-12)
+
+def _mysql_like_keyword_collation(db):
+    """Make uq_cdm_keyword behave like MySQL's utf8mb4_0900_ai_ci (accent- and
+    case-insensitive), which SQLite doesn't do by default: CAFÉ == CAFE."""
+    import unicodedata
+    from sqlalchemy import text
+
+    def fold(s):
+        return "".join(c for c in unicodedata.normalize("NFKD", s) if not unicodedata.combining(c)).casefold()
+
+    raw = db.connection().connection.dbapi_connection
+    raw.create_collation("AI_CI", lambda a, b: (fold(a) > fold(b)) - (fold(a) < fold(b)))
+    db.execute(text("CREATE UNIQUE INDEX uq_cdm_keyword_ai_ci ON comment_dm_automation_keywords "
+                    "(automation_id, keyword COLLATE AI_CI)"))
+    db.commit()
+
+
+def test_update_with_collation_duplicate_keywords_is_409_not_500(client, setup, db):
+    owner, _, _ = setup
+    client.login(owner)
+    a = _create(client)
+    _mysql_like_keyword_collation(db)
+    for method in ("patch", "put"):
+        r = getattr(client, method)(f"{BASE}/{a['id']}", json={"keywords": ["CAFÉ", "CAFE"]})
+        assert r.status_code == 409, (method, r.status_code, r.text)
+    # Nothing half-applied: the original keywords survive the failed update.
+    assert client.get(f"{BASE}/{a['id']}").json()["keywords"] == ["LINK", "GUIDE"]
+    # Create already mapped the same clash to 409; keep both paths consistent.
+    assert client.post(BASE, json=full_payload(keywords=["CAFÉ", "CAFE"])).status_code == 409
+
+
+def test_dry_runs_never_collide_on_event_key(client, setup, monkeypatch):
+    """The dry-run event_key used timestamp + id(dict); a repeated clock
+    reading plus CPython reusing the freed dict's id() hit
+    uq_cdm_execution_event and returned 500."""
+    from datetime import datetime, timezone
+    from app.services import comment_automation_service as svc
+
+    owner, _, _ = setup
+    client.login(owner)
+    aid = _create(client)["id"]
+    frozen = datetime(2026, 12, 12, tzinfo=timezone.utc)
+    monkeypatch.setattr(svc, "_now", lambda: frozen)
+    # Deterministically reproduce CPython handing the next preview dict the
+    # freed one's address (module global shadows the builtin id()).
+    monkeypatch.setattr(svc, "id", lambda _obj: 140000000000000, raising=False)
+    for _ in range(5):
+        r = client.post(f"{BASE}/{aid}/test", json={"comment_text": "send the link"})
+        assert r.status_code == 200, r.text
+    assert client.get(f"{BASE}/{aid}/logs", params={"status": "dry_run"}).json()["total"] == 5

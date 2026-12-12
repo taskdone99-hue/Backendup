@@ -479,6 +479,12 @@ async def create_post(
             status_code=400,
             detail="audio_start_seconds requires music_title or music_url",
         )
+    if music_url is not None and music_url.strip():
+        # Same rule as PUT /api/posts/{id}/music (schemas._clean_music_audio_url).
+        try:
+            music_url = schemas._clean_music_audio_url(music_url)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
 
     if camera_settings:
         parsed_editor_state = {

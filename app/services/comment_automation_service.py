@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import logging
 import re
+import uuid
 from datetime import datetime, timezone
 
 from fastapi import HTTPException, status
@@ -407,7 +408,10 @@ def dry_run(db: Session, a: models.CommentDMAutomation, owner: models.User, comm
     and record it in the log as a test run."""
     preview = build_preview(a, comment_text)
     log = models.CommentDMAutomationExecution(
-        automation_id=a.id, event_key=f"test:{a.id}:{_now().timestamp()}:{id(preview)}",
+        # uuid4, not timestamp + id(): CPython reuses id() of freed objects and
+        # the clock can repeat (≈15 ms resolution on Windows), which collided
+        # on uq_cdm_execution_event and turned a dry run into a 500.
+        automation_id=a.id, event_key=f"test:{a.id}:{uuid.uuid4().hex}",
         is_test=True, commenter_id=owner.id, comment_text=comment_text[:2200],
         matched_keyword=preview["thread"][0]["matched_keyword"], status="dry_run",
         skip_reason=None if preview["would_trigger"] else "no_keyword_match",

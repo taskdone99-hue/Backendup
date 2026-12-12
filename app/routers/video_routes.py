@@ -33,6 +33,7 @@ in production — nothing in the routes below needs to change either way).
 """
 
 from pathlib import Path
+import re
 import uuid
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, UploadFile, status
@@ -831,6 +832,21 @@ def _get_owned_draft_or_404(db: Session, draft_id: int, current_user: models.Use
     return draft
 
 
+_CAPTION_CUE_RE = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}")
+
+
+def _caption_track_for_language(db: Session, reel_id: int, canonical_language: str):
+    """The reel's existing track for this language, including legacy rows
+    stored before language normalization (e.g. "en" or "EN" for "English")."""
+    for track in db.query(models.ReelCaptionTrack).filter(models.ReelCaptionTrack.reel_id == reel_id).all():
+        try:
+            if vss.normalize_language(track.language) == canonical_language:
+                return track
+        except ValueError:
+            continue  # legacy free-text language that maps to nothing: leave it alone
+    return None
+
+
 @videos_router.post("/{video_id}/captions", response_model=schemas.ReelCaptionTrackOut, status_code=status.HTTP_201_CREATED)
 def upload_reel_captions(
     video_id: int,
@@ -851,37 +867,50 @@ def upload_reel_captions(
     if len(raw) > 5 * 1024 * 1024:
         raise HTTPException(status_code=400, detail="Caption file exceeds 5 MB")
     try:
-        raw.decode("utf-8-sig")
+        text = raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         raise HTTPException(status_code=400, detail="Caption file must be UTF-8 text")
-    if extension == ".vtt" and not raw.decode("utf-8-sig").lstrip().startswith("WEBVTT"):
+    if extension == ".vtt" and not text.lstrip().startswith("WEBVTT"):
         raise HTTPException(status_code=400, detail="VTT files must start with WEBVTT")
-    canonical_language = language.strip()
-    if not canonical_language:
-        raise HTTPException(status_code=400, detail="language is required")
+    if not _CAPTION_CUE_RE.search(text):
+        raise HTTPException(
+            status_code=400,
+            detail="Caption file has no cue timing line (e.g. 00:00:01,000 --> 00:00:02,000)",
+        )
+    # One track per language: "en", "EN" and "English" are the same track
+    # (previously each spelling created its own row), and unknown languages
+    # are rejected — same rules as the reel's spoken-language setting.
+    try:
+        canonical_language = vss.normalize_language(language)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    track = _caption_track_for_language(db, video.id, canonical_language)
     folder = STATIC_ROOT / "captions"
     folder.mkdir(parents=True, exist_ok=True)
     filename_out = f"{uuid.uuid4().hex}{extension}"
-    (folder / filename_out).write_bytes(raw)
+    new_path = folder / filename_out
+    new_path.write_bytes(raw)
     url = _public_url(f"captions/{filename_out}")
-    track = db.query(models.ReelCaptionTrack).filter(
-        models.ReelCaptionTrack.reel_id == video.id,
-        models.ReelCaptionTrack.language == canonical_language,
-    ).first()
+    old_url = None
     if track is None:
         track = models.ReelCaptionTrack(reel_id=video.id, language=canonical_language, format=extension[1:], file_url=url)
         db.add(track)
     else:
         old_url = track.file_url
+        track.language = canonical_language  # upgrade a legacy "en"/"EN" row to the canonical name
         track.format = extension[1:]
         track.file_url = url
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        new_path.unlink(missing_ok=True)  # don't leave an orphan file behind
+        raise
+    if old_url and "/static/" in old_url:
         try:
-            old_path = STATIC_ROOT / old_url.split("/static/", 1)[-1] if "/static/" in old_url else None
-            if old_path:
-                old_path.unlink(missing_ok=True)
+            (STATIC_ROOT / old_url.split("/static/", 1)[-1]).unlink(missing_ok=True)
         except OSError:
             pass
-    db.commit()
     db.refresh(track)
     return track
 

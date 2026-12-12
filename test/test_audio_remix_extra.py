@@ -211,3 +211,31 @@ def test_reels_grid_pagination_validation_and_visibility(client, db, make_user, 
     assert client.get(f"{BASE}/{audio.id}/reels", params={"sort": "popular"}).json()["total"] == 3
     empty = make_audio("nobody")
     assert client.get(f"{BASE}/{empty.id}/reels").json()["items"] == []
+
+
+# ------------------------------------------------------------- regressions (QA 2026-12-12)
+
+def test_song_search_treats_percent_and_underscore_literally(client, make_user, make_audio):
+    client.login(make_user("song_searcher"))
+    make_audio("100% Hits"), make_audio("Chill_Vibes"), make_audio("Lofi Beat")
+    for q, expected in (("%", ["100% Hits"]), ("_", ["Chill_Vibes"]), ("LOFI", ["Lofi Beat"]), ("zzz", [])):
+        body = client.get("/api/search", params={"type": "songs", "q": q}).json()
+        assert [i["title"] for i in body["items"]] == expected, q
+        assert body["total"] == len(expected), q
+    grouped = client.get("/api/search", params={"q": "%"}).json()
+    assert [s["title"] for s in grouped["songs"]] == ["100% Hits"]
+
+
+@pytest.mark.parametrize("url,ok", [
+    ("/static/audio/a.m4a", True), ("https://cdn.example.com/a.mp3", True), ("http://x.example/a", True),
+    ("javascript:alert(1)", False), ("data:audio/mp3;base64,AAAA", False), ("//evil.example/a.mp3", False),
+    ("a.mp3", False), ("   ", False),
+])
+def test_post_music_audio_url_must_be_playable(client, make_user, make_post, url, ok):
+    owner = make_user("music_owner")
+    post = make_post(owner)
+    client.login(owner)
+    r = client.put(f"/api/posts/{post.id}/music", json={"title": "Song", "audio_url": url})
+    assert r.status_code == (200 if ok else 400), (url, r.text)
+    r = client.put(f"/api/posts/{post.id}", json={"music": {"title": "Song", "audio_url": url}})
+    assert (r.status_code < 300) == ok, (url, r.status_code, r.text)

@@ -900,11 +900,30 @@ class StoryReplyCreate(BaseModel):
 
 # ---- Posts ----
 
+_MUSIC_URL_RE = re.compile(r"^(https?://[^\s/$.?#][^\s]*|/(?!/)[^\s]*)$", re.IGNORECASE)
+
+
+def _clean_music_audio_url(v: str) -> str:
+    """A post's music track must be playable media: an http(s) URL or a
+    server-relative path such as /static/audio/x.m4a. Anything else
+    (javascript:, data:, protocol-relative //host, bare words) is rejected
+    instead of being stored and handed to clients as a playable URL."""
+    v = (v or "").strip()
+    if not _MUSIC_URL_RE.match(v):
+        raise ValueError("audio_url must be an http(s) URL or a /static/... path")
+    return v
+
+
 class MusicIn(BaseModel):
     title: str = Field(..., max_length=150)
     artist: str | None = Field(default=None, max_length=150)
     audio_url: str = Field(..., max_length=500)
     start_seconds: int = Field(default=0, ge=0)
+
+    @field_validator("audio_url")
+    @classmethod
+    def _audio_url(cls, v: str) -> str:
+        return _clean_music_audio_url(v)
 
 
 class PostMediaCaptionUpdate(BaseModel):
@@ -1217,6 +1236,11 @@ class MusicUpdateRequest(BaseModel):
     @classmethod
     def strip_text(cls, v: str | None) -> str | None:
         return v.strip() if v is not None else v
+
+    @field_validator("audio_url")
+    @classmethod
+    def _audio_url(cls, v: str) -> str:
+        return _clean_music_audio_url(v)
 
 
 class MusicResponse(BaseModel):
