@@ -157,39 +157,96 @@ def is_close_friend(db: Session, owner_id: int, friend_id: int) -> bool:
     )
 
 
-def hidden_words_clause(db: Session, owner_id: int, viewer_id: int | None, content_col, author_col):
-    """Hidden Words: while the owner's manual filter is on, comments by other
-    people that contain one of the owner's hidden words are hidden from
-    everyone except their author (the owner included, as on Instagram).
-    Returns a SQL condition, or None when nothing is hidden."""
-    from sqlalchemy import and_, func, not_, or_
-    settings = db.query(models.UserCommentSettings).filter_by(user_id=owner_id).first()
+def hidden_words_clause(
+    db: Session,
+    owner_id: int,
+    viewer_id: int | None,
+    content_col,
+    author_col,
+):
+    """
+    Hide comments matching the owner's Hidden Words from everyone
+    except the person who wrote the comment.
+    """
+    from sqlalchemy import not_, or_
+
+    settings = (
+        db.query(models.UserCommentSettings)
+        .filter_by(user_id=owner_id)
+        .first()
+    )
+
     if settings is None or not settings.manual_filter_enabled:
         return None
-    words = [w.word.lower() for w in db.query(models.UserHiddenWord).filter_by(user_id=owner_id).all() if w.word]
+
+    words = [
+        w.word.strip().lower()
+        for w in db.query(models.UserHiddenWord)
+        .filter_by(user_id=owner_id)
+        .all()
+        if w.word and w.word.strip()
+    ]
+
     if not words:
         return None
-    def _like(word: str):
-        escaped = word.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-        return func.lower(func.coalesce(content_col, "")).like(f"%{escaped}%", escape="\\")
-    has_hidden_word = or_(*[_like(w) for w in words])
-    keep = [not_(has_hidden_word), author_col == owner_id]
+
+    def _matches_hidden_word(word: str):
+        import re
+
+        escaped = re.escape(word).replace(r"\ ", r"\s+")
+        pattern = rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])"
+
+        return content_col.regexp_match(rf"(?i){pattern}")
+
+    has_hidden_word = or_(
+        *[_matches_hidden_word(word) for word in words]
+    )
+    print(
+        "HW_SERVICE_DEBUG",
+        "owner_id=", owner_id,
+        "viewer_id=", viewer_id,
+        "enabled=", settings.manual_filter_enabled,
+        "words=", words,
+        "dialect=", db.get_bind().dialect.name,
+    )
+
+    # Non-matching comments remain visible.
+    # Matching comments are visible only to their author.
+    keep = [not_(has_hidden_word)]
+
     if viewer_id is not None:
         keep.append(author_col == viewer_id)
+
     return or_(*keep)
-
-
 def can_mention(db: Session, author_id: int, target: models.User) -> bool:
-    """The target's "Allow @mentions from" setting (everyone | people_you_follow
-    | no_one) and blocks either way."""
+    """Check whether the target allows this user to mention them."""
+
     if target.id == author_id:
         return False
+
     if is_blocked(db, author_id, target.id):
         return False
-    row = db.query(models.UserMentionSettings).filter_by(user_id=target.id).first()
+
+    row = (
+        db.query(models.UserMentionSettings)
+        .filter_by(user_id=target.id)
+        .first()
+    )
+
     audience = row.allow_mentions_from if row else "everyone"
+
     if audience == "no_one":
         return False
+
     if audience == "people_you_follow":
-        return db.query(models.Follow).filter_by(follower_id=target.id, following_id=author_id).first() is not None
+        return (
+            db.query(models.Follow)
+            .filter_by(
+                follower_id=target.id,
+                following_id=author_id,
+            )
+            .first()
+            is not None
+        )
+
     return True

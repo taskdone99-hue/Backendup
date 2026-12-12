@@ -30,6 +30,11 @@ router = APIRouter(tags=["comments"])
 # ---- internal helpers ----
 
 def _restrict_filtered(query, owner_id: int, viewer_id: int | None, db: Session):
+    print(
+        "HW_ROUTE_DEBUG",
+        "owner_id=", owner_id,
+        "viewer_id=", viewer_id,
+    )
     """Hides comments from anyone `owner_id` has restricted, from every
     viewer except `owner_id` themselves and the restricted commenter (who
     still sees their own comment) — real Instagram Restrict semantics: the
