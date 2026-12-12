@@ -4,7 +4,6 @@ from typing import Literal
 from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
-from sqlalchemy import or_
 from sqlalchemy.orm import Session
 from app import models, schemas
 from app.services.long_video_visibility import can_view_video
@@ -13,7 +12,7 @@ from app.database import get_db
 from app.routers.comment_routes import _enforce_owner_comment_settings
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services import comment_automation_service
-from app.services.privacy_service import hidden_words_clause, is_blocked, restricted_user_ids
+from app.services.privacy_service import filter_visible_comments, is_blocked
 
 router = APIRouter(tags=["Video Engagement", "Content Interactions"])
 
@@ -154,17 +153,11 @@ def delete_video_comment_by_uid(
 
 
 def _visible_video_comments(db: Session, video: models.Video, viewer_id: int | None):
+    """Hidden Words + Restrict, shared with post / reel comments."""
     q = db.query(models.VideoComment).filter(models.VideoComment.video_id == video.id)
-    # Hidden Words: hidden from everyone but the comment's author.
-    hidden = hidden_words_clause(db, video.user_id, viewer_id, models.VideoComment.content, models.VideoComment.user_id)
-    if hidden is not None:
-        q = q.filter(hidden)
-    # Restricted commenters are only visible to the owner and to themselves.
-    if viewer_id != video.user_id:
-        restricted = restricted_user_ids(db, video.user_id)
-        if restricted:
-            q = q.filter(or_(models.VideoComment.user_id.notin_(restricted), models.VideoComment.user_id == viewer_id))
-    return q
+    return filter_visible_comments(
+        db, q, video.user_id, viewer_id, models.VideoComment.content, models.VideoComment.user_id
+    )
 
 
 @router.get("/api/videos/uid/{video_uid}/comments")

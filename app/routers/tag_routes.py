@@ -365,7 +365,11 @@ def get_pending_tags(
             (t, "story", active[t.story_id]) for t in pending_story_tags if t.story_id in active
         )
 
-    entries = [e for e in entries if e[2].user_id not in blocked]
+    entries = [
+        e for e in entries
+        if e[2].user_id not in blocked
+        and tag_service.can_view_content(db, e[1], e[2], current_user.id)
+    ]
     entries.sort(key=lambda e: (e[0].tagged_at, e[0].id), reverse=True)
     total = len(entries)
     items = [

@@ -301,6 +301,17 @@ def _update(
 
         return svc.to_out(db, a)
 
+    except IntegrityError as exc:
+        # Same contract as create: a unique-key clash is a client conflict,
+        # not a server error. On MySQL this happens when two keywords differ
+        # only in ways the column collation ignores (e.g. CAFÉ / CAFE under
+        # utf8mb4_0900_ai_ci) or when a concurrent edit wins the race.
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Duplicate keyword or automation conflict",
+        ) from exc
+
     except Exception:
         db.rollback()
         raise

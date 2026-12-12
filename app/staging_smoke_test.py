@@ -11,6 +11,9 @@ It calls the real API (default http://127.0.0.1:8001) as two real users
   * Comment-to-DM: create, suggestions, preview, test, activate, a real
     comment that triggers it, DM + "Send link" tap + hook DM, logs, pause, delete
   * notifications list
+  * Hidden Words (owner saves words -> commenter's matching comments are
+    hidden on post / reel / video lists, replies and counts; case and
+    phrase matching). Run just this part with --only hidden-words.
 
 Everything it creates is deleted at the end. Every request and its real
 response is written to smoke_report.json — share those as the payloads.
@@ -50,7 +53,8 @@ class Smoke:
 
     def call(self, name, who, method, path, expect, **kw):
         url = self.base + path
-        headers = {"Authorization": f"Bearer {self.tokens[who]}", **kw.pop("headers", {})}
+        auth = {"Authorization": f"Bearer {self.tokens[who]}"} if who else {}   # who=None: logged out
+        headers = {**auth, **kw.pop("headers", {})}
         started = time.perf_counter()
         try:
             r = requests.request(method, url, headers=headers, timeout=120, **kw)
@@ -67,7 +71,7 @@ class Smoke:
         print(f"{'PASS' if ok else 'FAIL'}  {status:>3}  {ms:>5}ms  {method:<6} {path}   [{name}]")
         if not ok:
             print(f"      expected {expect}, got: {str(body)[:300]}")
-        entry = {"name": name, "as": self.names[who], "method": method, "url": url, "status": status,
+        entry = {"name": name, "as": self.names.get(who, "anonymous"), "method": method, "url": url, "status": status,
                  "ok": ok, "ms": ms, "response": body}
         if "json" in kw:
             entry["request_json"] = kw["json"]
@@ -113,7 +117,7 @@ def run(s: Smoke) -> None:
     print("\n== Uploads (background processing + FFmpeg)")
     reel = s.call("reel upload (async)", "owner", "POST", "/api/reels", 202, headers=ASYNC,
                   files={"file": ("reel.mp4", open(reel_clip, "rb"), "video/mp4")},
-                  data={"caption": "smoke test reel"})
+                  data={"title": "smoke test reel", "caption": "smoke test reel"})
     video = s.call("long video upload (async)", "owner", "POST", "/api/videos", 202, headers=ASYNC,
                    files={"file": ("video.mp4", open(video_clip, "rb"), "video/mp4")},
                    data={"title": "smoke test video"})
@@ -206,13 +210,144 @@ def run(s: Smoke) -> None:
     s.call("notifications (owner)", "owner", "GET", "/api/notifications?limit=10&offset=0", 200)
 
 
+def check(s: Smoke, label: str, ok: bool, detail="") -> None:
+    s.failures += 0 if ok else 1
+    print(f"{'PASS' if ok else 'FAIL'}  {label}  {detail}")
+    s.report.append({"name": label, "ok": ok, "detail": str(detail)})
+
+
+def run_hidden_words(s: Smoke) -> None:
+    """Two-account Hidden Words check against the live staging API."""
+    tag = f"hw{int(time.time())}"          # unique, so real comments are never matched
+    word, phrase = f"{tag}scam", f"{tag} free money"
+
+    print("\n== Hidden Words: setup")
+    before = s.call("owner comment settings (before)", "owner", "GET", "/api/users/me/comment-settings", 200) or {}
+    post = s.call("owner creates post", "owner", "POST", "/api/posts", [201, 202],
+                  files={"file": ("hw.png", PNG, "image/png")}, data={"caption": "hidden words smoke test"})
+    reel = s.call("owner reel (async)", "owner", "POST", "/api/reels", 202, headers={"Prefer": "respond-async"},
+                  files={"file": ("reel.mp4", open(_clip("reel", 720, 1280), "rb"), "video/mp4")},
+                  data={"title": "hidden words smoke test", "caption": "hidden words smoke test"})
+    video = s.call("owner video (async)", "owner", "POST", "/api/videos", 202, headers={"Prefer": "respond-async"},
+                   files={"file": ("video.mp4", open(_clip("video", 1280, 720), "rb"), "video/mp4")},
+                   data={"title": "hidden words smoke test"})
+    post_id = (post or {}).get("id") or (post or {}).get("record_id")
+    if post_id:
+        s.cleanup.append(("owner", "DELETE", f"/api/posts/{post_id}"))
+    if reel:
+        s.cleanup.append(("owner", "DELETE", f"/api/reels/{reel['record_id']}"))
+        s.wait_job(reel["upload_id"])
+    if video:
+        s.cleanup.append(("owner", "DELETE", f"/api/videos/{video['record_id']}"))
+        s.wait_job(video["upload_id"])
+    reel_id = reel and reel["record_id"]
+    reel_uid = reel_id and (s.call("reel detail", "owner", "GET", f"/api/reels/{reel_id}", 200) or {}).get("video_uid")
+    video_uid = video and video["video"]["video_uid"]
+
+    # Owner saves the words — nothing else (no toggle call).
+    ids = []
+    for w in (word.upper(), phrase):
+        r = s.call(f"owner saves hidden word '{w}'", "owner", "POST", "/api/users/me/hidden-words", 201, json={"word": w})
+        if r:
+            ids.append(r["id"])
+    # Restore the owner's real settings afterwards (cleanup runs in order).
+    for wid in ids:
+        s.cleanup.append(("owner", "DELETE", f"/api/users/me/hidden-words/{wid}"))
+    s.cleanup.append(("owner", "PUT", "/api/users/me/comment-settings",
+                      {"manual_filter_enabled": bool(before.get("manual_filter_enabled"))}))
+
+    bad = [f"total {word} here", f"{tag} FREE   Money!!"]      # mixed case + phrase with extra spaces
+    good = [f"{word}mer is fine", "lovely"]                   # substring must NOT be hidden
+    targets = []
+    if post_id:
+        targets.append(("post", f"/api/posts/{post_id}/comments", f"/api/posts/{post_id}"))
+    if reel_id:
+        targets.append(("reel", f"/api/reels/{reel_id}/comments", f"/api/reels/{reel_id}"))
+        if reel_uid:
+            targets.append(("reel uid", f"/api/reels/uid/{reel_uid}/comments", f"/api/reels/uid/{reel_uid}"))
+    if video_uid:
+        targets.append(("video uid", f"/api/videos/uid/{video_uid}/comments", None))
+        targets.append(("video id", f"/api/videos/{video['record_id']}/comments", None))
+
+    print("\n== Hidden Words: commenter comments")
+    posted = {}
+    for label, list_path, _ in targets:
+        if label in ("reel uid", "video id"):
+            continue                       # same rows as "reel" / "video uid" — just read back
+        for text in bad + good:
+            c = s.call(f"{label}: comment '{text}'", "commenter", "POST", list_path, 201, json={"content": text})
+            if c:
+                posted.setdefault(label, []).append(c["id"])
+    first_post_comment = (posted.get("post") or [None])[-1]
+    if first_post_comment:
+        for text in (f"reply {word}", "reply ok"):
+            s.call(f"post: reply '{text}'", "commenter", "POST", f"/api/comments/{first_post_comment}/reply",
+                   201, json={"content": text})
+
+    print("\n== Hidden Words: what each account sees")
+    for label, list_path, detail_path in targets:
+        viewers = [("owner", good), ("commenter", bad + good)]
+        if label != "video id":                       # that route requires login
+            viewers.insert(1, (None, good))
+        for who, expect in viewers:
+            body = s.call(f"{label}: list as {who or 'logged-out'}", who, "GET", f"{list_path}?limit=100", 200) or {}
+            seen = [i["content"] for i in body.get("items", []) if i["content"] in bad + good]
+            check(s, f"{label} as {who or 'logged-out'}: visible == expected",
+                  sorted(seen) == sorted(expect), f"saw {seen}")
+            check(s, f"{label} as {who or 'logged-out'}: total == items",
+                  body.get("total") == len(body.get("items", [])), f"total={body.get('total')}")
+            if detail_path and who:
+                d = s.call(f"{label}: detail as {who}", who, "GET", detail_path, 200) or {}
+                # comments_count includes replies; only the post test adds replies
+                # (1 visible to the owner, 2 to the commenter).
+                replies = (2 if who == "commenter" else 1) if label == "post" and first_post_comment else 0
+                check(s, f"{label} as {who}: comments_count matches visible",
+                      d.get("comments_count") == body.get("total", 0) + replies,
+                      f"comments_count={d.get('comments_count')} total={body.get('total')} replies={replies}")
+    if first_post_comment:
+        for who, expect in (("owner", 1), ("commenter", 2)):
+            r = s.call(f"replies as {who}", who, "GET", f"/api/comments/{first_post_comment}/replies", 200) or {}
+            check(s, f"replies as {who}: total == {expect}", r.get("total") == expect, f"total={r.get('total')}")
+
+    # Pagination: page through 1 at a time as the owner; no hidden rows, no dupes.
+    if post_id:
+        seen, offset = [], 0
+        while offset < 20:
+            page = s.call(f"post page offset={offset}", "owner", "GET",
+                          f"/api/posts/{post_id}/comments?limit=1&offset={offset}", 200) or {}
+            if not page.get("items"):
+                break
+            seen += [i["id"] for i in page["items"]]
+            offset += 1
+        check(s, "post pagination: no hidden rows, no duplicates",
+              len(seen) == len(set(seen)) == len(good), f"ids={seen}")
+
+
+_CLIPS: dict[str, str] = {}
+
+
+def _clip(name: str, w: int, h: int) -> str:
+    if name not in _CLIPS:
+        path = os.path.join(tempfile.mkdtemp(), f"{name}.mp4")
+        make_clip(path, w, h)
+        _CLIPS[name] = path
+    return _CLIPS[name]
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--base", default="http://127.0.0.1:8001")
     p.add_argument("--owner-id", type=int, required=True, help="user who uploads + owns the automation")
     p.add_argument("--commenter-id", type=int, required=True, help="a second user who comments")
     p.add_argument("--report", default="smoke_report.json")
+    p.add_argument("--only", choices=["hidden-words"], help="run just one section")
+    p.add_argument("--allow-non-staging", action="store_true",
+                   help="skip the guard that refuses to run unless DB_NAME contains 'staging'")
     args = p.parse_args()
+
+    # This script writes real rows (posts, comments, hidden words). Staging only.
+    if "staging" not in (os.getenv("DB_NAME") or "").lower() and not args.allow_non_staging:
+        sys.exit(f"Refusing to run: DB_NAME={os.getenv('DB_NAME')!r} is not a staging database.")
 
     db = SessionLocal()
     owner = db.get(models.User, args.owner_id)
@@ -222,11 +357,13 @@ def main() -> None:
     print(f"owner: {owner.username} (id {owner.id})   commenter: {commenter.username} (id {commenter.id})")
     s = Smoke(args.base, owner, commenter)
     try:
-        run(s)
+        if args.only != "hidden-words":
+            run(s)
+        run_hidden_words(s)
     finally:
         print("\n== Cleanup")
-        for who, method, path in s.cleanup:
-            s.call("cleanup", who, method, path, [200, 204, 404])
+        for who, method, path, *body in s.cleanup:
+            s.call("cleanup", who, method, path, [200, 204, 404], **({"json": body[0]} if body else {}))
         with open(args.report, "w") as f:
             json.dump(s.report, f, indent=2, default=str, ensure_ascii=False)
         print(f"\n{'ALL PASSED' if s.failures == 0 else f'{s.failures} FAILED'}  — full requests/responses in {args.report}")

@@ -733,7 +733,12 @@ def test_hidden_words_crud_and_filtering(client, db, make_user, make_post, make_
     client.login(fan)
     client.post(f"/api/posts/{post.id}/comments", json={"content": "great shot"})
 
-    # filter off: everything shows
+    # saving a word switched the filter on, so the match is already hidden
+    assert client.get(f"/api/posts/{post.id}/comments").json()["total"] == 1
+    # owner switches the filter off explicitly: everything shows
+    client.login(owner)
+    client.put("/api/users/me/comment-settings", json={"manual_filter_enabled": False})
+    client.login(fan)
     assert client.get(f"/api/posts/{post.id}/comments").json()["total"] == 2
     client.login(owner)
     client.put("/api/users/me/comment-settings", json={"manual_filter_enabled": True})
@@ -748,3 +753,274 @@ def test_hidden_words_crud_and_filtering(client, db, make_user, make_post, make_
     assert client.delete(f"/api/users/me/hidden-words/{w.json()['id']}").status_code == 200
     client.login(fan)
     assert client.get(f"/api/posts/{post.id}/comments").json()["total"] == 2
+
+
+def test_hidden_words_match_whole_words_and_phrases_without_substring_false_positives(
+    client, make_user, make_post, db
+):
+    owner, commenter, viewer = (
+        make_user("hw_boundary_owner"),
+        make_user("hw_boundary_commenter"),
+        make_user("hw_boundary_viewer"),
+    )
+    post = make_post(owner)
+    client.login(owner)
+    word = client.post("/api/users/me/hidden-words", json={"word": "ass"})
+    assert word.status_code == 201
+    phrase = client.post("/api/users/me/hidden-words", json={"word": "spoiler alert"})
+    assert phrase.status_code == 201
+    assert client.put("/api/users/me/comment-settings", json={"manual_filter_enabled": True}).status_code == 200
+
+    client.login(commenter)
+    for content in ("class starts today", "a passage in the book", "spoiler alert!"):
+        assert client.post(f"/api/posts/{post.id}/comments", json={"content": content}).status_code == 201
+
+    client.login(viewer)
+    result = client.get(f"/api/posts/{post.id}/comments")
+    assert result.status_code == 200
+    visible = [item["content"] for item in result.json()["items"]]
+    assert "class starts today" in visible
+    assert "a passage in the book" in visible
+    assert "spoiler alert!" not in visible
+
+
+# --------------------------------------------------------------------------
+# Hidden Words regression: saving words alone hides matching comments from
+# other accounts on every post / reel / video comment API; case-insensitive
+# whole-word + phrase matching; counts and pagination agree with the list.
+# --------------------------------------------------------------------------
+from app.services.privacy_service import hidden_words_pattern  # noqa: E402
+
+
+@pytest.fixture()
+def hw_make_video(db):
+    def _make(owner, uid=None, **kwargs):
+        row = models.Video(
+            user_id=owner.id, video_uid=uid or f"hw-{uuid.uuid4()}", title="t",
+            video_url="/static/videos/x.mp4", mime_type="video/mp4",
+            duration_seconds=10, file_size=1, **kwargs,
+        )
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return row
+
+    return _make
+
+
+@pytest.fixture()
+def hw_accounts(client, make_user):
+    """Two real accounts — owner and commenter — plus a third-party viewer."""
+    return make_user("hwr_owner"), make_user("hwr_commenter"), make_user("hwr_viewer")
+
+
+def _contents(resp):
+    assert resp.status_code == 200, resp.text
+    return [item["content"] for item in resp.json()["items"]]
+
+
+def _save_words(client, owner, *words):
+    client.login(owner)
+    for w in words:
+        r = client.post("/api/users/me/hidden-words", json={"word": w})
+        assert r.status_code == 201, r.text
+
+
+# --------------------------------------------------------------------------
+# The reported bug: saving words alone must hide comments (no extra toggle)
+# --------------------------------------------------------------------------
+
+def test_saving_words_hides_matches_without_touching_the_toggle(client, hw_accounts, make_post):
+    owner, commenter, viewer = hw_accounts
+    post = make_post(owner)
+    _save_words(client, owner, "scam")
+    assert client.get("/api/users/me/hidden-words").json()["manual_filter_enabled"] is True
+
+    client.login(commenter)
+    client.post(f"/api/posts/{post.id}/comments", json={"content": "this is a scam"})
+    client.post(f"/api/posts/{post.id}/comments", json={"content": "lovely"})
+
+    for who in (owner, viewer, None):          # None = logged-out
+        client.login(who)
+        assert _contents(client.get(f"/api/posts/{post.id}/comments")) == ["lovely"]
+    client.login(commenter)                    # the author still sees their own
+    assert _contents(client.get(f"/api/posts/{post.id}/comments")) == ["this is a scam", "lovely"]
+
+
+def test_words_saved_after_the_comment_still_hide_it(client, hw_accounts, make_post):
+    owner, commenter, viewer = hw_accounts
+    post = make_post(owner)
+    client.login(commenter)
+    client.post(f"/api/posts/{post.id}/comments", json={"content": "Buy followers here"})
+    _save_words(client, owner, "buy followers")
+    client.login(viewer)
+    assert _contents(client.get(f"/api/posts/{post.id}/comments")) == []
+
+
+def test_owner_can_still_switch_hiding_off(client, hw_accounts, make_post):
+    owner, commenter, viewer = hw_accounts
+    post = make_post(owner)
+    _save_words(client, owner, "scam")
+    client.put("/api/users/me/comment-settings", json={"manual_filter_enabled": False})
+    client.login(commenter)
+    client.post(f"/api/posts/{post.id}/comments", json={"content": "scam"})
+    client.login(viewer)
+    assert _contents(client.get(f"/api/posts/{post.id}/comments")) == ["scam"]
+
+
+def test_owners_own_comments_are_never_hidden(client, hw_accounts, make_post):
+    owner, _, viewer = hw_accounts
+    post = make_post(owner)
+    _save_words(client, owner, "giveaway")
+    client.post(f"/api/posts/{post.id}/comments", json={"content": "Giveaway winner announced!"})
+    client.login(viewer)
+    assert _contents(client.get(f"/api/posts/{post.id}/comments")) == ["Giveaway winner announced!"]
+
+
+# --------------------------------------------------------------------------
+# Case-insensitive + phrase matching, without substring false positives
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize("comment, hidden", [
+    ("SCAM alert", True),
+    ("ScAm", True),
+    ("total scam!!!", True),
+    ("(scam)", True),
+    ("scammer", False),                # whole word only
+    ("escamotage", False),
+    ("Free   MONEY now", True),        # phrase, any whitespace / case
+    ("free\nmoney", True),
+    ("free money-making tips", True),
+    ("freemoney", False),
+    ("money free", False),             # phrase order matters
+    ("nice #ad", True),                # word starting with a symbol
+    ("so #adorable", False),
+    ("C++ rocks", True),               # regex metacharacters are escaped
+    ("C+++ x", True),
+    ("Café crème", True),              # non-ASCII words
+])
+def test_case_insensitive_whole_word_and_phrase_matching(client, hw_accounts, make_post, comment, hidden):
+    owner, commenter, viewer = hw_accounts
+    post = make_post(owner)
+    _save_words(client, owner, "Scam", "free money", "#ad", "c++", "CAFÉ CRÈME")
+    client.login(commenter)
+    assert client.post(f"/api/posts/{post.id}/comments", json={"content": comment}).status_code == 201
+    client.login(viewer)
+    visible = _contents(client.get(f"/api/posts/{post.id}/comments"))
+    assert (comment not in visible) is hidden
+
+
+def test_pattern_builder_edges():
+    assert hidden_words_pattern([]) is None
+    assert hidden_words_pattern(["   "]) is None
+    p = hidden_words_pattern(["a.b", "spoiler  alert"])
+    import re
+    assert re.search(p, "A.B") and not re.search(p, "axb")
+    assert re.search(p, "SPOILER alert") and not re.search(p, "spoileralert")
+
+
+# --------------------------------------------------------------------------
+# Every comment API: posts, reels (id + uid), replies, videos (id + uid)
+# --------------------------------------------------------------------------
+
+def test_reel_comment_apis_by_id_and_uid(client, hw_accounts, make_reel):
+    owner, commenter, viewer = hw_accounts
+    reel = make_reel(owner, video_uid=str(uuid.uuid4()))
+    _save_words(client, owner, "spam")
+    client.login(commenter)
+    client.post(f"/api/reels/{reel.id}/comments", json={"content": "SPAM spam"})
+    client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "fine"})
+    client.login(viewer)
+    assert _contents(client.get(f"/api/reels/{reel.id}/comments")) == ["fine"]
+    assert _contents(client.get(f"/api/reels/uid/{reel.video_uid}/comments")) == ["fine"]
+    assert client.get(f"/api/reels/{reel.id}").json()["comments_count"] == 1
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["comments_count"] == 1
+    client.login(commenter)
+    assert client.get(f"/api/reels/{reel.id}").json()["comments_count"] == 2
+
+
+def test_replies_and_replies_count(client, hw_accounts, make_post):
+    owner, commenter, viewer = hw_accounts
+    post = make_post(owner)
+    client.login(viewer)
+    parent = client.post(f"/api/posts/{post.id}/comments", json={"content": "question?"}).json()
+    _save_words(client, owner, "idiot")
+    client.login(commenter)
+    client.post(f"/api/comments/{parent['id']}/reply", json={"content": "you IDIOT"})
+    client.post(f"/api/comments/{parent['id']}/reply", json={"content": "good question"})
+
+    client.login(viewer)
+    listed = client.get(f"/api/posts/{post.id}/comments").json()["items"][0]
+    assert listed["replies_count"] == 1
+    replies = client.get(f"/api/comments/{parent['id']}/replies").json()
+    assert replies["total"] == 1 and _contents(client.get(f"/api/comments/{parent['id']}/replies")) == ["good question"]
+
+    client.login(commenter)
+    assert client.get(f"/api/posts/{post.id}/comments").json()["items"][0]["replies_count"] == 2
+
+
+def test_video_comment_apis_by_id_and_uid(client, hw_accounts, hw_make_video):
+    owner, commenter, viewer = hw_accounts
+    video = hw_make_video(owner)
+    _save_words(client, owner, "fake")
+    client.login(commenter)
+    client.post(f"/api/videos/{video.id}/comments", json={"content": "FAKE video"})
+    client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "so fake"})
+    client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "great edit"})
+
+    client.login(viewer)
+    by_id = client.get(f"/api/videos/{video.id}/comments").json()
+    by_uid = client.get(f"/api/videos/uid/{video.video_uid}/comments").json()
+    assert by_id["total"] == by_uid["total"] == 1
+    assert [i["content"] for i in by_uid["items"]] == ["great edit"]
+    client.login(owner)
+    assert client.get(f"/api/videos/uid/{video.video_uid}/comments").json()["total"] == 1
+    client.login(commenter)
+    assert client.get(f"/api/videos/uid/{video.video_uid}/comments").json()["total"] == 3
+
+
+# --------------------------------------------------------------------------
+# Counts and pagination agree with what is visible
+# --------------------------------------------------------------------------
+
+def test_post_comments_count_matches_visible_comments(client, hw_accounts, make_post):
+    owner, commenter, viewer = hw_accounts
+    post = make_post(owner)
+    _save_words(client, owner, "scam")
+    client.login(commenter)
+    for text in ("scam 1", "ok 1", "SCAM 2", "ok 2"):
+        client.post(f"/api/posts/{post.id}/comments", json={"content": text})
+    client.login(viewer)
+    assert client.get(f"/api/posts/{post.id}").json()["comments_count"] == 2
+    assert client.get(f"/api/posts/{post.id}/comments").json()["total"] == 2
+    client.login(commenter)
+    assert client.get(f"/api/posts/{post.id}").json()["comments_count"] == 4
+
+
+def test_pagination_skips_hidden_rows_without_gaps_or_duplicates(client, hw_accounts, make_post, db):
+    owner, commenter, viewer = hw_accounts
+    post = make_post(owner)
+    _save_words(client, owner, "hideme")
+    # Same created_at for every row (MySQL DATETIME is 1-second precision),
+    # so ordering must break ties by id to page deterministically.
+    from datetime import datetime, timezone
+    same_second = datetime(2026, 12, 12, 10, 0, 0, tzinfo=timezone.utc)
+    expected = []
+    for i in range(25):
+        text = f"hideme {i}" if i % 3 == 0 else f"keep {i}"
+        db.add(models.Comment(post_id=post.id, user_id=commenter.id, content=text, created_at=same_second))
+        if i % 3:
+            expected.append(text)
+    db.commit()
+
+    client.login(viewer)
+    seen, offset = [], 0
+    while True:
+        page = client.get(f"/api/posts/{post.id}/comments", params={"limit": 4, "offset": offset}).json()
+        assert page["total"] == len(expected)
+        if not page["items"]:
+            break
+        assert len(page["items"]) == min(4, len(expected) - offset)   # no short pages
+        seen += [i["content"] for i in page["items"]]
+        offset += 4
+    assert seen == expected                                            # no gaps / dupes

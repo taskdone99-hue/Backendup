@@ -73,7 +73,7 @@ def _to_post_detail(
     )
     detail.like_count_hidden = like_count_hidden(post)
     detail.comments_hidden = comments_hidden(post)
-    detail.comments_count = engagement.comments_count(db, post.id)
+    detail.comments_count = engagement.comments_count(db, post.id, owner_id=post.user_id, viewer_id=viewer_id)
     detail.share_count = engagement.shares_count(db, models.ShareContentType.post, post.id)
     detail.hashtags = extract_hashtags(post.caption)
     if post.media_items:
@@ -196,7 +196,7 @@ def _to_reel_detail(
     detail.comments_hidden = comments_hidden(reel)
     detail.like_id = engagement.get_like_id(db, viewer_id, models.LikeTargetType.reel, reel.id)
     detail.is_liked = detail.like_id is not None
-    detail.comments_count = engagement.comments_count(db, reel_id=reel.id)
+    detail.comments_count = engagement.comments_count(db, reel_id=reel.id, owner_id=reel.user_id, viewer_id=viewer_id)
     detail.is_saved = engagement.is_saved_by(
         db, viewer_id, reel.id, models.SavedItemType.reel
     )

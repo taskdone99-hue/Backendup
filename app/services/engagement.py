@@ -63,11 +63,28 @@ def get_like_id(
     return like[0] if like else None
 
 
-def comments_count(db: Session, post_id: int | None = None, reel_id: int | None = None) -> int:
+def comments_count(
+    db: Session,
+    post_id: int | None = None,
+    reel_id: int | None = None,
+    *,
+    owner_id: int | None = None,
+    viewer_id: int | None = None,
+) -> int:
+    """Comments (incl. replies) on a post or reel. Pass `owner_id` to count
+    only what `viewer_id` can actually see (Hidden Words + Restrict), so the
+    count matches the comment list."""
     query = db.query(models.Comment)
     if reel_id is not None:
-        return query.filter(models.Comment.reel_id == reel_id).count()
-    return query.filter(models.Comment.post_id == post_id).count()
+        query = query.filter(models.Comment.reel_id == reel_id)
+    else:
+        query = query.filter(models.Comment.post_id == post_id)
+    if owner_id is not None:
+        from app.services.privacy_service import filter_visible_comments
+        query = filter_visible_comments(
+            db, query, owner_id, viewer_id, models.Comment.content, models.Comment.user_id
+        )
+    return query.count()
 
 
 def shares_count(db: Session, content_type: models.ShareContentType, content_id: int) -> int:

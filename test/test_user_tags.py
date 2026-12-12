@@ -323,6 +323,49 @@ def test_manual_approval_flow_on_post(client, db, make_user, make_post, set_tag_
     assert len(client.get(f"/api/posts/{post.id}/tags").json()["tags"]) == 1
 
 
+
+
+def test_pending_tags_hide_content_after_private_owner_revokes_access(
+    client, db, make_user, make_post, follow, set_tag_settings
+):
+    owner, friend = make_user("private_tag_owner"), make_user("private_tag_friend")
+    owner.is_private = True
+    db.commit()
+    follow(friend, owner)
+    set_tag_settings(friend, approve_tags_manually=True)
+    post = make_post(owner)
+
+    client.login(owner)
+    assert client.post(f"/api/posts/{post.id}/tags", json=tag_body(friend)).status_code == 201
+
+    # The owner becomes private/unfollows or removes the follower after tagging.
+    db.query(models.Follow).filter_by(follower_id=friend.id, following_id=owner.id).delete()
+    db.commit()
+    client.login(friend)
+    assert client.get("/api/tags/pending").json()["total"] == 0
+
+def test_turning_manual_approval_off_only_auto_approves_new_tags(
+    client, db, make_user, make_post, set_tag_settings
+):
+    owner, friend = make_user("toggle_owner"), make_user("toggle_friend")
+    set_tag_settings(friend, approve_tags_manually=True)
+    first, second = make_post(owner), make_post(owner)
+
+    client.login(owner)
+    assert client.post(f"/api/posts/{first.id}/tags", json=tag_body(friend)).status_code == 201
+    assert db.query(models.PostTag).filter_by(post_id=first.id, user_id=friend.id).one().is_approved is False
+
+    client.login(friend)
+    assert client.put("/api/tags/settings", json={"approve_tags_manually": False}).status_code == 200
+    assert client.get("/api/tags/pending").json()["total"] == 1
+
+    client.login(owner)
+    assert client.post(f"/api/posts/{second.id}/tags", json=tag_body(friend)).status_code == 201
+    first_tag = db.query(models.PostTag).filter_by(post_id=first.id, user_id=friend.id).one()
+    second_tag = db.query(models.PostTag).filter_by(post_id=second.id, user_id=friend.id).one()
+    assert first_tag.is_approved is False
+    assert second_tag.is_approved is True
+
 def test_decline_pending_tag_removes_it(client, db, make_user, make_reel, set_tag_settings):
     owner, friend = make_user("owner"), make_user("friend")
     set_tag_settings(friend, approve_tags_manually=True)

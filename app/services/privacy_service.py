@@ -157,6 +157,35 @@ def is_close_friend(db: Session, owner_id: int, friend_id: int) -> bool:
     )
 
 
+def hidden_words_pattern(words: list[str]) -> str | None:
+    """One case-insensitive regex for all of the owner's Hidden Words.
+
+    - case-insensitive: ``(?i)`` works the same in MySQL 8 (ICU), SQLite
+      (Python ``re`` via SQLAlchemy) and PostgreSQL;
+    - whole words / phrases: "ass" must not hide "class"; a word edge is only
+      enforced on a side that is itself a word character, so "#ad" still
+      matches "nice #ad";
+    - phrases: any run of whitespace between the words matches, so
+      "spoiler alert" hides "SPOILER   alert!".
+    """
+    import re
+
+    parts = []
+    for word in words:
+        tokens = word.split()
+        if not tokens:
+            continue
+        body = r"\s+".join(re.escape(t) for t in tokens)
+        if re.match(r"\w", tokens[0]):
+            body = r"(?<!\w)" + body
+        if re.search(r"\w$", tokens[-1]):
+            body = body + r"(?!\w)"
+        parts.append(body)
+    if not parts:
+        return None
+    return "(?i)(?:" + "|".join(parts) + ")"
+
+
 def hidden_words_clause(
     db: Session,
     owner_id: int,
@@ -164,60 +193,57 @@ def hidden_words_clause(
     content_col,
     author_col,
 ):
-    """
-    Hide comments matching the owner's Hidden Words from everyone
-    except the person who wrote the comment.
-    """
-    from sqlalchemy import not_, or_
+    """Hidden Words: while the owner's filter is on, comments by OTHER
+    accounts that contain one of the owner's hidden words are hidden from
+    everyone except the comment's author. The owner's own comments are never
+    filtered. Returns a SQL condition, or None when nothing is hidden."""
+    from sqlalchemy import func, not_, or_
 
-    settings = (
-        db.query(models.UserCommentSettings)
-        .filter_by(user_id=owner_id)
-        .first()
-    )
-
+    settings = db.query(models.UserCommentSettings).filter_by(user_id=owner_id).first()
     if settings is None or not settings.manual_filter_enabled:
         return None
 
     words = [
-        w.word.strip().lower()
-        for w in db.query(models.UserHiddenWord)
-        .filter_by(user_id=owner_id)
-        .all()
+        w.word.strip()
+        for w in db.query(models.UserHiddenWord).filter_by(user_id=owner_id).all()
         if w.word and w.word.strip()
     ]
-
-    if not words:
+    pattern = hidden_words_pattern(words)
+    if pattern is None:
         return None
 
-    def _matches_hidden_word(word: str):
-        import re
-
-        escaped = re.escape(word).replace(r"\ ", r"\s+")
-        pattern = rf"(?<![A-Za-z0-9_]){escaped}(?![A-Za-z0-9_])"
-
-        return content_col.regexp_match(rf"(?i){pattern}")
-
-    has_hidden_word = or_(
-        *[_matches_hidden_word(word) for word in words]
-    )
-    print(
-        "HW_SERVICE_DEBUG",
-        "owner_id=", owner_id,
-        "viewer_id=", viewer_id,
-        "enabled=", settings.manual_filter_enabled,
-        "words=", words,
-        "dialect=", db.get_bind().dialect.name,
-    )
-
-    # Non-matching comments remain visible.
-    # Matching comments are visible only to their author.
-    keep = [not_(has_hidden_word)]
-
+    has_hidden_word = func.coalesce(content_col, "").regexp_match(pattern)
+    keep = [not_(has_hidden_word), author_col == owner_id]
     if viewer_id is not None:
         keep.append(author_col == viewer_id)
-
     return or_(*keep)
+
+
+def filter_visible_comments(
+    db: Session,
+    query,
+    owner_id: int,
+    viewer_id: int | None,
+    content_col,
+    author_col,
+):
+    """Every comment list AND every comment count goes through this, so the
+    `total`, the pages and the `comments_count` / `replies_count` a viewer
+    sees always agree. Applies Hidden Words, then Restrict (restricted
+    commenters are visible only to the owner and to themselves)."""
+    from sqlalchemy import or_
+
+    hidden = hidden_words_clause(db, owner_id, viewer_id, content_col, author_col)
+    if hidden is not None:
+        query = query.filter(hidden)
+    if viewer_id == owner_id:
+        return query
+    restricted_ids = restricted_user_ids(db, owner_id)
+    if not restricted_ids:
+        return query
+    return query.filter(or_(author_col.notin_(restricted_ids), author_col == viewer_id))
+
+
 def can_mention(db: Session, author_id: int, target: models.User) -> bool:
     """Check whether the target allows this user to mention them."""
 

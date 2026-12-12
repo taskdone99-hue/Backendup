@@ -198,13 +198,22 @@ def add_hidden_word(payload: HiddenWordCreate, db: Session = Depends(get_db), us
         raise HTTPException(status_code=409, detail="This hidden word already exists")
     row = models.UserHiddenWord(user_id=user.id, word=payload.word)
     db.add(row)
+    # Saving a hidden word turns hiding on: the filter used to default to
+    # off, so words were stored but comments containing them stayed visible.
+    # The owner can still switch it off later via PUT comment-settings.
+    settings = db.query(models.UserCommentSettings).filter_by(user_id=user.id).first()
+    if settings is None:
+        settings = models.UserCommentSettings(user_id=user.id, **_COMMENT_SETTING_DEFAULTS)
+        db.add(settings)
+    settings.manual_filter_enabled = True
     try:
         db.commit()
     except IntegrityError:
         db.rollback()
         raise HTTPException(status_code=409, detail="This hidden word already exists")
     db.refresh(row)
-    return {"message": "Hidden word added", "id": row.id, "word": row.word, "created_at": row.created_at}
+    return {"message": "Hidden word added", "id": row.id, "word": row.word, "created_at": row.created_at,
+            "manual_filter_enabled": True}
 
 
 @router.put("/api/users/me/hidden-words/{word_id}")

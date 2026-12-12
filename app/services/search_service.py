@@ -17,7 +17,7 @@ MySQL's default collation for these columns already treats as
 case-insensitive — no extra normalization needed.
 """
 
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app import models
@@ -40,10 +40,17 @@ def search_users(db: Session, query: str, limit: int, offset: int):
 
 def search_songs(db: Session, query: str, limit: int, offset: int):
     """Case-insensitive substring match on an audio track's title or
-    artist."""
-    like = f"%{query}%"
+    artist.
+
+    `%` / `_` in the query are matched literally (autoescape), as in
+    search_hashtags — song titles like "100% Hits" or "Chill_Vibes" must not
+    turn the search into a match-everything wildcard."""
+    term = query.lower()
     base = db.query(models.Audio).filter(
-        or_(models.Audio.title.ilike(like), models.Audio.artist.ilike(like))
+        or_(
+            func.lower(models.Audio.title).contains(term, autoescape=True),
+            func.lower(models.Audio.artist).contains(term, autoescape=True),
+        )
     )
     total = base.count()
     rows = base.order_by(models.Audio.title.asc()).offset(offset).limit(limit).all()

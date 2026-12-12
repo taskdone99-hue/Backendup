@@ -5,7 +5,6 @@ can all be liked through the same /api/likes endpoints — see models.Like).
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
-from sqlalchemy import or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -16,7 +15,7 @@ from app.services.media_service import save_upload_file
 from app.services import engagement
 from app.services.mention_service import sync_mentions
 from app.services.notification_service import notify_user
-from app.services.privacy_service import hidden_words_clause, restricted_user_ids, is_blocked
+from app.services.privacy_service import filter_visible_comments, is_blocked
 from app.services.video_settings_service import (
     likes_hidden_from,
     require_comments_open,
@@ -30,27 +29,32 @@ router = APIRouter(tags=["comments"])
 # ---- internal helpers ----
 
 def _restrict_filtered(query, owner_id: int, viewer_id: int | None, db: Session):
-    print(
-        "HW_ROUTE_DEBUG",
-        "owner_id=", owner_id,
-        "viewer_id=", viewer_id,
+    """Hidden Words + Restrict for post / reel comments (see
+    privacy_service.filter_visible_comments). Used by every list here and by
+    `replies_count`, so totals, pages and counts always agree."""
+    return filter_visible_comments(
+        db, query, owner_id, viewer_id, models.Comment.content, models.Comment.user_id
     )
-    """Hides comments from anyone `owner_id` has restricted, from every
-    viewer except `owner_id` themselves and the restricted commenter (who
-    still sees their own comment) — real Instagram Restrict semantics: the
-    restricted user never finds out their comment is only visible to them
-    and the post/reel owner."""
-    hidden = hidden_words_clause(db, owner_id, viewer_id, models.Comment.content, models.Comment.user_id)
-    if hidden is not None:
-        query = query.filter(hidden)
-    if viewer_id == owner_id:
-        return query
-    restricted_ids = restricted_user_ids(db, owner_id)
-    if not restricted_ids:
-        return query
-    return query.filter(
-        or_(models.Comment.user_id.notin_(restricted_ids), models.Comment.user_id == viewer_id)
-    )
+
+
+def _comment_owner_id(db: Session, comment: models.Comment) -> int | None:
+    """User id of the post / reel owner whose Hidden Words apply to `comment`."""
+    if comment.post_id is not None:
+        post = db.get(models.Post, comment.post_id)
+        return post.user_id if post else None
+    if comment.reel_id is not None:
+        reel = db.get(models.Reel, comment.reel_id)
+        return reel.user_id if reel else None
+    return None
+
+
+def _visible_replies_count(db: Session, comment: models.Comment, viewer_id: int | None,
+                           owner_id: int | None = None) -> int:
+    query = db.query(models.Comment).filter(models.Comment.parent_id == comment.id)
+    owner_id = owner_id if owner_id is not None else _comment_owner_id(db, comment)
+    if owner_id is not None:
+        query = _restrict_filtered(query, owner_id, viewer_id, db)
+    return query.count()
 
 
 def _get_post_or_404(db: Session, post_id: int) -> models.Post:
@@ -101,12 +105,12 @@ def _guard_reel_comment(
 
 
 def _to_comment_out(
-    db: Session, comment: models.Comment, viewer_id: int | None
+    db: Session, comment: models.Comment, viewer_id: int | None, owner_id: int | None = None
 ) -> schemas.CommentOut:
     out = schemas.CommentOut.model_validate(comment)
     out.user = schemas.UserSummaryOut.model_validate(comment.user)
     out.likes_count = engagement.likes_count(db, models.LikeTargetType.comment, comment.id)
-    out.replies_count = engagement.replies_count(db, comment.id)
+    out.replies_count = _visible_replies_count(db, comment, viewer_id, owner_id)
     out.like_id = engagement.get_like_id(db, viewer_id, models.LikeTargetType.comment, comment.id)
     out.is_liked = out.like_id is not None
     return out
@@ -271,8 +275,8 @@ def get_comments(
     require_comments_visible(post, viewer_id)
     query = _restrict_filtered(query, post.user_id, viewer_id, db)
     total = query.count()
-    comments = query.order_by(models.Comment.created_at.asc()).offset(offset).limit(limit).all()
-    items = [_to_comment_out(db, c, viewer_id) for c in comments]
+    comments = query.order_by(models.Comment.created_at.asc(), models.Comment.id.asc()).offset(offset).limit(limit).all()
+    items = [_to_comment_out(db, c, viewer_id, post.user_id) for c in comments]
     return schemas.PaginatedCommentsResponse(total=total, limit=limit, offset=offset, items=items)
 
 
@@ -319,8 +323,8 @@ def get_reel_comments(
     require_comments_visible(reel, viewer_id)
     query = _restrict_filtered(query, reel.user_id, viewer_id, db)
     total = query.count()
-    comments = query.order_by(models.Comment.created_at.asc()).offset(offset).limit(limit).all()
-    items = [_to_comment_out(db, c, viewer_id) for c in comments]
+    comments = query.order_by(models.Comment.created_at.asc(), models.Comment.id.asc()).offset(offset).limit(limit).all()
+    items = [_to_comment_out(db, c, viewer_id, reel.user_id) for c in comments]
     return schemas.PaginatedCommentsResponse(total=total, limit=limit, offset=offset, items=items)
 
 
@@ -383,8 +387,9 @@ def get_comment_replies(
     if parent_content is not None:
         query = _restrict_filtered(query, parent_content.user_id, viewer_id, db)
     total = query.count()
-    replies = query.order_by(models.Comment.created_at.asc()).offset(offset).limit(limit).all()
-    items = [_to_comment_out(db, c, viewer_id) for c in replies]
+    replies = query.order_by(models.Comment.created_at.asc(), models.Comment.id.asc()).offset(offset).limit(limit).all()
+    owner_id = parent_content.user_id if parent_content is not None else None
+    items = [_to_comment_out(db, c, viewer_id, owner_id) for c in replies]
     return schemas.PaginatedCommentsResponse(total=total, limit=limit, offset=offset, items=items)
 
 
@@ -868,10 +873,10 @@ def get_reel_comments_by_uid(
 
     total = query.count()
     comments = query.order_by(
-        models.Comment.created_at.asc()
+        models.Comment.created_at.asc(), models.Comment.id.asc()
     ).offset(offset).limit(limit).all()
 
-    items = [_to_comment_out(db, comment, viewer_id) for comment in comments]
+    items = [_to_comment_out(db, comment, viewer_id, reel.user_id) for comment in comments]
     return schemas.PaginatedCommentsResponse(
         total=total, limit=limit, offset=offset, items=items
     )
