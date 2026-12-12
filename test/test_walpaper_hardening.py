@@ -1,7 +1,10 @@
 """Wallpaper hardening: real-content check, safe extensions, DELETE /wallpaper,
 size cap and deleted-chat permission. Uses in-memory images (no media fixtures)."""
+import io
 import struct
 import zlib
+
+from PIL import Image
 
 import pytest
 
@@ -113,3 +116,21 @@ def test_user_who_deleted_the_chat_cannot_change_wallpaper(client, db, dm):
     assert client.delete(base + "/wallpaper").status_code == 403
     assert client.get(base + "/wallpaper").status_code == 403
     assert client.put(base + "/theme", json={"tint": "pink"}).status_code == 403
+
+
+def test_truncated_jpeg_is_rejected(client, dm):
+    a, b, cid = dm
+    client.login(a)
+    response = _post(client, cid, "broken.jpg", "image/jpeg", b"\\xff\\xd8\\xff\\xe0" + b"broken")
+    assert response.status_code == 400
+    assert "not a valid image" in response.json()["message"]
+
+
+@pytest.mark.parametrize("url", [
+    "/static/../../etc/passwd",
+    "https://example.test/static/%2e%2e/%2e%2e/etc/passwd",
+    "/static/..%2f..%2fetc/passwd",
+    "/static/",
+])
+def test_local_path_rejects_traversal_and_empty_paths(url):
+    assert media_service._local_path_from_url(url) is None

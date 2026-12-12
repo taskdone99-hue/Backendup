@@ -16,6 +16,9 @@ import subprocess
 import time
 import uuid
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
+
+from PIL import Image, UnidentifiedImageError
 
 from fastapi import HTTPException, UploadFile, status
 
@@ -45,6 +48,8 @@ SAFE_EXTENSIONS = {
     "audio": {".mp3", ".m4a", ".aac", ".wav", ".webm", ".ogg"},
 }
 _IMAGE_TYPE_DEFAULT_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}
+_IMAGE_FORMAT_TO_MIME = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "GIF": "image/gif"}
+MAX_IMAGE_PIXELS = 40_000_000
 
 
 def sniff_image_type(head: bytes) -> str | None:
@@ -165,32 +170,94 @@ def save_upload_file(
         )
 
     if verify_image_content and kind == "image":
-        with open(target_path, "rb") as saved:
-            real_type = sniff_image_type(saved.read(16))
-        if real_type is None:
+        # Check both the file signature and a full decoder pass. A matching
+        # magic header alone is not enough: truncated or fabricated files
+        # must not be published as images.
+        try:
+            with Image.open(target_path) as image:
+                image_format = (image.format or "").upper()
+                real_type = _IMAGE_FORMAT_TO_MIME.get(image_format)
+                width, height = image.size
+                if real_type is None or width <= 0 or height <= 0:
+                    raise ValueError("Unsupported image format or dimensions")
+                if width * height > MAX_IMAGE_PIXELS:
+                    raise ValueError("Image dimensions are too large")
+                image.verify()
+
+            # Re-open and force a decode after verify(). This catches files
+            # with valid headers but corrupt pixel data.
+            with Image.open(target_path) as image:
+                image.load()
+        except (
+            UnidentifiedImageError,
+            OSError,
+            ValueError,
+            Image.DecompressionBombError,
+            Image.DecompressionBombWarning,
+            EOFError,
+            SyntaxError,
+        ):
             target_path.unlink(missing_ok=True)
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="File is not a valid image (JPEG, PNG, GIF or WebP)",
             )
+
+        if real_type not in ALLOWED_IMAGE_TYPES:
+            target_path.unlink(missing_ok=True)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="Unsupported image format",
+            )
+
         if real_type != content_type:
-            # Store it under the extension that matches what it really is.
+            # The actual decoded format wins over the client-provided MIME
+            # type and filename extension.
             fixed_name = f"{uuid.uuid4().hex}{_IMAGE_TYPE_DEFAULT_EXT[real_type]}"
-            target_path.rename(target_dir / fixed_name)
+            fixed_path = target_dir / fixed_name
+            target_path.rename(fixed_path)
+            target_path = fixed_path
             filename = fixed_name
 
     return _public_url(f"{subfolder}/{filename}"), kind
 
 
 def _local_path_from_url(public_url: str) -> Path | None:
-    """Reverses _public_url — maps a saved file's public URL back to its
-    on-disk path under STATIC_ROOT."""
-    marker = "/static/"
-    idx = public_url.find(marker)
-    if idx == -1:
+    """Map a /static/ URL to a path safely contained under STATIC_ROOT.
+
+    URLs may include the configured public host (including an older host), but
+    their path must point to a local static file. Traversal, absolute paths,
+    encoded traversal and paths escaping the static directory are rejected.
+    """
+    if not isinstance(public_url, str) or not public_url:
         return None
-    relative = public_url[idx + len(marker):]
-    return STATIC_ROOT / relative
+
+    try:
+        parsed = urlsplit(public_url)
+        url_path = unquote(parsed.path)
+    except (TypeError, ValueError):
+        return None
+
+    marker = "/static/"
+    idx = url_path.find(marker)
+    if idx < 0:
+        return None
+
+    relative = url_path[idx + len(marker):]
+    if not relative or "\\\\" in relative or "\x00" in relative:
+        return None
+
+    relative_path = Path(relative)
+    if relative_path.is_absolute() or any(part in {"", ".", ".."} for part in relative.split("/")):
+        return None
+
+    root = STATIC_ROOT.resolve()
+    candidate = (root / relative_path).resolve()
+    try:
+        candidate.relative_to(root)
+    except ValueError:
+        return None
+    return candidate
 
 
 def generate_video_thumbnail(video_public_url: str, subfolder: str = "thumbnails") -> str | None:
