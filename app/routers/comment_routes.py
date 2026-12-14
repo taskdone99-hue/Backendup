@@ -3,8 +3,11 @@ Comments (on posts) and the generic like system (posts, reels, and comments
 can all be liked through the same /api/likes endpoints — see models.Like).
 """
 
+from typing import Literal
+
 from fastapi.concurrency import run_in_threadpool
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile, status
+from fastapi.encoders import jsonable_encoder
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, UploadFile, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
 
@@ -903,3 +906,219 @@ async def add_reel_media_comment_by_uid(
     return await _create_media_comment(
         db, reel.user_id, None, reel.id, current_user, media, caption
     )
+
+
+# ==========================================================================
+# Post comments by post_uid — UID twins of /api/posts/{post_id}/comments.
+# They delegate to the numeric handlers above, so the request/response
+# formats, Hidden Words / Restrict filtering, owner comment settings,
+# mentions and Comment-to-DM automation are identical. On top of that, the
+# post author's visibility is enforced (blocked -> 404, private account you
+# don't follow -> 403), matching GET /api/posts/uid/{post_uid}.
+# ==========================================================================
+
+def _uid_path():
+    """A fresh Path() per endpoint (FastAPI annotates the FieldInfo it is given)."""
+    return Path(..., min_length=1, max_length=64, description="Public UID of the content")
+
+
+def _get_post_by_uid_or_404(db: Session, post_uid: str) -> models.Post:
+    uid = (post_uid or "").strip()
+    post = db.query(models.Post).filter(models.Post.post_uid == uid).first() if uid else None
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+    return post
+
+
+def _require_post_author_visible(db: Session, post: models.Post, viewer_id: int | None) -> None:
+    author = post.user
+    if author is None or author.id == viewer_id:
+        return
+    if viewer_id is not None and is_blocked(db, viewer_id, author.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if author.is_private:
+        follows = viewer_id is not None and db.query(models.Follow.id).filter(
+            models.Follow.follower_id == viewer_id, models.Follow.following_id == author.id
+        ).first() is not None
+        if not follows:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is private")
+
+
+@router.post("/api/posts/uid/{post_uid}/comments",
+             response_model=schemas.CommentOut,
+             status_code=status.HTTP_201_CREATED,
+             tags=["comments"])
+async def add_post_comment_by_uid(
+    payload: schemas.CommentCreate,
+    post_uid: str = _uid_path(),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    post = _get_post_by_uid_or_404(db, post_uid)
+    _require_post_author_visible(db, post, current_user.id)
+    return await add_comment(post.id, payload, db, current_user)
+
+
+@router.get("/api/posts/uid/{post_uid}/comments",
+            response_model=schemas.PaginatedCommentsResponse,
+            tags=["comments"])
+def get_post_comments_by_uid(
+    post_uid: str = _uid_path(),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    post = _get_post_by_uid_or_404(db, post_uid)
+    _require_post_author_visible(db, post, current_user.id if current_user else None)
+    return get_comments(post.id, limit, offset, db, current_user)
+
+
+@router.post("/api/posts/uid/{post_uid}/comments/media",
+             response_model=schemas.CommentOut,
+             status_code=status.HTTP_201_CREATED,
+             tags=["comments"])
+async def add_post_media_comment_by_uid(
+    post_uid: str = _uid_path(),
+    media: UploadFile = File(...),
+    caption: str = Form(""),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    post = _get_post_by_uid_or_404(db, post_uid)
+    _require_post_author_visible(db, post, current_user.id)
+    return await add_post_media_comment(post.id, media, caption, db, current_user)
+
+
+@router.delete("/api/posts/uid/{post_uid}/comments/{comment_id}",
+               response_model=schemas.MessageResponse,
+               tags=["comments"])
+def delete_post_comment_by_uid(
+    comment_id: int = Path(..., gt=0),
+    post_uid: str = _uid_path(),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """UID twin of DELETE /api/comments/{comment_id}: same rules (own
+    comments only) and same cleanup (replies and likes). 404 if the comment
+    does not belong to this post."""
+    post = _get_post_by_uid_or_404(db, post_uid)
+    comment = db.query(models.Comment).filter(models.Comment.id == comment_id).first()
+    if comment is None or comment.post_id != post.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+    return delete_comment(comment_id, db, current_user)
+
+
+# ==========================================================================
+# Global comments — one UID-based API for Post, Reel and Video comments.
+#
+#   GET    /api/comments/{content_type}/uid/{content_uid}
+#   POST   /api/comments/{content_type}/uid/{content_uid}
+#   POST   /api/comments/{content_type}/uid/{content_uid}/media
+#   DELETE /api/comments/{content_type}/uid/{content_uid}/{comment_id}
+#
+# content_type is post | reel | video. Each call is routed to the existing
+# per-type UID handler (no logic is duplicated and no table is added), so
+# every rule — visibility, comments on/off, hidden comments, owner comment
+# audience, blocked commenters, Hidden Words / Restrict — is exactly what the
+# per-type route applies. The item shape is the per-type one (post/reel:
+# CommentOut; video: the video-comment shape) and two keys are added to every
+# response: `content_type` and `content_uid`.
+# ==========================================================================
+
+GlobalCommentContentType = Literal["post", "reel", "video"]
+
+
+def _with_content(result, content_type: str, content_uid: str) -> dict:
+    data = jsonable_encoder(result)
+    data["content_type"] = content_type
+    data["content_uid"] = content_uid
+    return data
+
+
+@router.get("/api/comments/{content_type}/uid/{content_uid}", tags=["Global comments"])
+def list_global_comments(
+    content_type: GlobalCommentContentType,
+    content_uid: str = _uid_path(),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """Top-level comments of a post, reel or long video, paginated
+    (`{total, limit, offset, items, content_type, content_uid}`)."""
+    if content_type == "post":
+        result = get_post_comments_by_uid(content_uid, limit, offset, db, current_user)
+    elif content_type == "reel":
+        result = get_reel_comments_by_uid(content_uid, limit, offset, db, current_user)
+    else:
+        from app.routers.video_engagement_routes import list_video_comments_by_uid
+        result = list_video_comments_by_uid(content_uid, limit, offset, db, current_user)
+    return _with_content(result, content_type, content_uid)
+
+
+@router.post("/api/comments/{content_type}/uid/{content_uid}",
+             status_code=status.HTTP_201_CREATED,
+             tags=["Global comments"])
+async def add_global_comment(
+    content_type: GlobalCommentContentType,
+    payload: schemas.CommentCreate,
+    content_uid: str = _uid_path(),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Add a text comment (`{"content": "..."}`, 1–2200 chars) to a post,
+    reel or long video."""
+    if content_type == "post":
+        result = await add_post_comment_by_uid(payload, content_uid, db, current_user)
+    elif content_type == "reel":
+        result = await add_reel_comment_by_uid(content_uid, payload, db, current_user)
+    else:
+        from app.routers.video_engagement_routes import create_video_comment_by_uid
+        result = await create_video_comment_by_uid(content_uid, payload, db, current_user)
+    return _with_content(result, content_type, content_uid)
+
+
+@router.post("/api/comments/{content_type}/uid/{content_uid}/media",
+             status_code=status.HTTP_201_CREATED,
+             tags=["Global comments"])
+async def add_global_media_comment(
+    content_type: GlobalCommentContentType,
+    content_uid: str = _uid_path(),
+    media: UploadFile = File(...),
+    caption: str = Form(""),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Photo/GIF comment (multipart: `media` JPEG/PNG/WebP/GIF + optional
+    `caption`) on a post, reel or long video."""
+    if content_type == "post":
+        result = await add_post_media_comment_by_uid(content_uid, media, caption, db, current_user)
+    elif content_type == "reel":
+        result = await add_reel_media_comment_by_uid(content_uid, media, caption, db, current_user)
+    else:
+        from app.routers.video_engagement_routes import create_video_media_comment_by_uid
+        result = await create_video_media_comment_by_uid(content_uid, media, caption, db, current_user)
+    return _with_content(result, content_type, content_uid)
+
+
+@router.delete("/api/comments/{content_type}/uid/{content_uid}/{comment_id}",
+               tags=["Global comments"])
+def delete_global_comment(
+    content_type: GlobalCommentContentType,
+    comment_id: int = Path(..., gt=0),
+    content_uid: str = _uid_path(),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Delete a comment. Post/reel: the comment's author only (same as
+    DELETE /api/comments/{comment_id}). Video: the comment's author or the
+    video's owner (same as DELETE /api/videos/uid/{video_uid}/comments/{id})."""
+    if content_type == "post":
+        result = delete_post_comment_by_uid(comment_id, content_uid, db, current_user)
+    elif content_type == "reel":
+        result = delete_reel_comment_by_uid(content_uid, comment_id, db, current_user)
+    else:
+        from app.routers.video_engagement_routes import delete_video_comment_by_uid
+        result = delete_video_comment_by_uid(content_uid, comment_id, db, current_user)
+    return _with_content(result, content_type, content_uid)

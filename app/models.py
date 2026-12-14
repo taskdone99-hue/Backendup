@@ -1,4 +1,5 @@
 ﻿import enum
+import uuid
 
 from sqlalchemy import (
     Boolean,
@@ -597,6 +598,15 @@ class Post(Base):
     __tablename__ = "posts"
 
     id = Column(Integer, primary_key=True, index=True)
+    # Stable public identifier used by the /api/posts/uid/... endpoints (same
+    # role as Reel.video_uid / Video.video_uid). Every new post gets one from
+    # the default below; rows that predate the column are backfilled by
+    # app.schema_sync on boot. Numeric `id` stays the primary key and every
+    # existing /api/posts/{post_id} route keeps working unchanged.
+    post_uid = Column(
+        String(36), unique=True, nullable=True, index=True,
+        default=lambda: str(uuid.uuid4()),
+    )
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
     caption = Column(Text, nullable=True)
     media_url = Column(String(500), nullable=False)

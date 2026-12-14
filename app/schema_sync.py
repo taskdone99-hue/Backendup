@@ -102,10 +102,21 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     "users": [
         ("last_seen_at", "DATETIME NULL"),
     ],
+    # Public post identifier for the /api/posts/uid/... endpoints.
+    # Backfilled below; unique index added via _REQUIRED_UNIQUE_INDEXES.
+    "posts": [
+        ("post_uid", "VARCHAR(36) NULL"),
+    ],
 }
 
 _REQUIRED_INDEXES: list[tuple[str, str, str]] = [
     ("messages", "ix_messages_shared_video_id", "shared_video_id"),
+]
+
+# Same name SQLAlchemy gives `Column(unique=True, index=True)` on create_all,
+# so fresh and migrated databases end up with an identical index.
+_REQUIRED_UNIQUE_INDEXES: list[tuple[str, str, str]] = [
+    ("posts", "ix_posts_post_uid", "post_uid"),
 ]
 
 # MySQL native ENUM columns whose value set grew in models.py.
@@ -159,6 +170,18 @@ def sync_schema(engine: Engine) -> list[str]:
         if index_name not in names:
             run(f"CREATE INDEX {index_name} ON {table} ({column})")
 
+    # Backfill BEFORE the unique index so pre-existing NULL rows are filled
+    # with distinct UUIDs first (NULLs are allowed in a UNIQUE index on both
+    # MySQL and SQLite, but filling first keeps the order obvious).
+    if "posts" in tables:
+        applied.extend(_backfill_post_uids(engine))
+    for table, index_name, column in _REQUIRED_UNIQUE_INDEXES:
+        if table not in tables:
+            continue
+        names = {ix["name"] for ix in inspector.get_indexes(table)}
+        if index_name not in names:
+            run(f"CREATE UNIQUE INDEX {index_name} ON {table} ({column})")
+
     if engine.dialect.name == "mysql":
         for (table, column), (values, nullable) in _REQUIRED_ENUMS.items():
             if table not in tables:
@@ -192,6 +215,23 @@ def _backfill_reel_uids(engine: Engine) -> list[str]:
     if ids:
         logger.info("schema_sync: assigned video_uid to %s reel(s)", len(ids))
         return [f"backfilled video_uid for {len(ids)} reel(s)"]
+    return []
+
+
+def _backfill_post_uids(engine: Engine) -> list[str]:
+    """Posts created before `posts.post_uid` existed have NULL there, so the
+    /api/posts/uid/... endpoints can't reach them. Give each one a fresh
+    UUID (idempotent: only touches NULL rows)."""
+    import uuid
+
+    with engine.begin() as conn:
+        ids = [r[0] for r in conn.execute(text("SELECT id FROM posts WHERE post_uid IS NULL"))]
+        for post_id in ids:
+            conn.execute(text("UPDATE posts SET post_uid = :u WHERE id = :i AND post_uid IS NULL"),
+                         {"u": str(uuid.uuid4()), "i": post_id})
+    if ids:
+        logger.info("schema_sync: assigned post_uid to %s post(s)", len(ids))
+        return [f"backfilled post_uid for {len(ids)} post(s)"]
     return []
 
 

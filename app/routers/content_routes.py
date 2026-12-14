@@ -14,7 +14,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, Request, UploadFile, status
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import JSONResponse
@@ -245,6 +245,15 @@ def _remix_original_out(db: Session, reel: models.Reel, viewer_id: int | None):
 
 def _get_post_or_404(db: Session, post_id: int) -> models.Post:
     post = db.query(models.Post).filter(models.Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
+    return post
+
+
+def _get_post_by_uid_or_404(db: Session, post_uid: str) -> models.Post:
+    """Resolve a post by its public `post_uid` (see models.Post.post_uid)."""
+    uid = (post_uid or "").strip()
+    post = db.query(models.Post).filter(models.Post.post_uid == uid).first() if uid else None
     if post is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
     return post
@@ -678,6 +687,21 @@ def get_post(
     current_user: models.User | None = Depends(get_current_user_optional),
 ):
     post = _get_post_or_404(db, post_id)
+    viewer_id = current_user.id if current_user else None
+    _require_author_visible(db, post.user, viewer_id)
+    return _to_post_detail(db, post, viewer_id)
+
+
+@router.get("/uid/{post_uid}", response_model=schemas.PostDetailOut)
+def get_post_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """Single post by its public `post_uid`: same response body and the same
+    visibility rules (blocked -> 404, private account you don't follow ->
+    403) as GET /api/posts/{post_id}."""
+    post = _get_post_by_uid_or_404(db, post_uid)
     viewer_id = current_user.id if current_user else None
     _require_author_visible(db, post.user, viewer_id)
     return _to_post_detail(db, post, viewer_id)
@@ -2104,6 +2128,80 @@ def get_reel_remixes_by_uid(
     original = _get_reel_by_video_uid_or_404(db, reel_uid)
     viewer_id = current_user.id if current_user else None
     return _get_remixes_for_original(db, original, limit, offset, viewer_id)
+
+
+@reels_router.get("/uid/{reel_uid}/remix-info")
+def get_reel_remix_info_by_uid(
+    reel_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """Everything the Remix button needs for one reel, by UID: whether the
+    viewer may remix it right now (and why not), how many visible remixes it
+    has, and — when this reel is itself a remix — which reel it came from.
+
+    Uses the same rules as POST /api/reels/uid/{reel_uid}/audio-remix
+    (app/services/remix_rules.py) so `can_remix: true` here means that call
+    will not be refused for permission reasons. Blocked -> 404, private
+    account you don't follow -> 403, exactly like GET /api/reels/uid/{reel_uid}."""
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    viewer_id = current_user.id if current_user else None
+    _require_author_visible(db, reel.user, viewer_id)
+    require_reel_viewable(db, reel, viewer_id)
+
+    can_remix, reason = True, None
+    if viewer_id is None:
+        can_remix, reason = False, "Login required to remix"
+    else:
+        try:
+            remix_rules.require_reel_remixable(reel, viewer_id)
+            if reel.audio_id is not None:
+                remix_rules.require_audio_reusable(db, reel.audio, viewer_id)
+        except HTTPException as exc:
+            can_remix, reason = False, exc.detail
+
+    remix_count = (
+        db.query(func.count(models.Reel.id))
+        .join(models.User, models.Reel.user_id == models.User.id)
+        .filter(
+            _visible_authors_clause(db, viewer_id),
+            models.Reel.remixed_from_id == reel.id,
+            visible_reels_clause(db, viewer_id),
+        )
+        .scalar()
+        or 0
+    )
+    detail = _to_reel_detail(db, reel, viewer_id)
+    return {
+        "reel_id": reel.id,
+        "reel_uid": reel.video_uid,
+        "remixing_enabled": bool(reel.remixing_enabled),
+        "can_remix": can_remix,
+        "reason": reason,
+        "remix_count": int(remix_count),
+        "is_remix": reel.remixed_from_id is not None,
+        "remix_of": detail.remix_of.model_dump() if detail.remix_of else None,
+        "audio_id": reel.audio_id,
+        "remix_options": {
+            "layouts": list(remix_service.REMIX_LAYOUTS),
+            "speeds": list(remix_service.REMIX_SPEEDS),
+            "filters": list(remix_service.REMIX_FILTERS),
+        },
+    }
+
+
+@reels_router.delete("/uid/{reel_uid}", response_model=schemas.MessageResponse)
+def delete_reel_by_uid(
+    reel_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """UID twin of DELETE /api/reels/{reel_id} — also how a creator deletes
+    one of their remixes (a remix is a reel). Owner only (403 otherwise);
+    same cleanup of likes, comments, saves etc. as the numeric route. The
+    original reel of a remix is never touched."""
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    return delete_reel(reel.id, db, current_user)
 
 
 # /api/videos/uid/{video_uid}/audio-remix and /remixes serve BOTH:

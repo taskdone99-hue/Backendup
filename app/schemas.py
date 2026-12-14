@@ -551,6 +551,9 @@ class PaginatedUsersResponse(BaseModel):
 
 class PostOut(BaseModel):
     id: int
+    # Additive: public UID for the /api/posts/uid/... endpoints. `id` is kept
+    # so existing clients that read it are unaffected.
+    post_uid: str | None = None
     user_id: int
     caption: str | None
     media_url: str

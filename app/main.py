@@ -1,5 +1,5 @@
-
 import os
+import re
 
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
@@ -105,11 +105,34 @@ app.add_middleware(
 )
 
 
+_UID_422_PATHS = (
+    # Post UID APIs: detail, comments, insights, audience.
+    re.compile(r"^/api/posts/uid/[^/]*(/.*)?$"),
+    # Global comments: /api/comments/{content_type}/uid/{content_uid}[/...]
+    re.compile(r"^/api/comments/[^/]+/uid/[^/]*(/.*)?$"),
+    # Reel remix info.
+    re.compile(r"^/api/reels/uid/[^/]+/remix-info$"),
+)
+# DELETE /api/reels/uid/{reel_uid} only: GET on the same path is an older
+# route and keeps its 400 behaviour.
+_UID_422_DELETE_PATH = re.compile(r"^/api/reels/uid/[^/]+$")
+
+
+def _uses_422_validation(method: str, path: str) -> bool:
+    """New UID APIs (Reels Remix / Post analytics / Post UID / Global
+    comments) report request-validation errors as HTTP 422. Every other
+    existing API keeps HTTP 400, unchanged."""
+    if any(p.match(path) for p in _UID_422_PATHS):
+        return True
+    return method == "DELETE" and bool(_UID_422_DELETE_PATH.match(path))
+
+
 @app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     """
     Keeps HTTP 400 for existing API validation errors.
-    Chat mode validation uses HTTP 422.
+    Chat mode validation and the new UID APIs (see _uses_422_validation)
+    use HTTP 422.
     """
     def clean_msg(msg: str) -> str:
         prefix = "Value error, "
@@ -125,7 +148,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
     validation_status = (
         status.HTTP_422_UNPROCESSABLE_ENTITY
-        if is_chat_mode
+        if is_chat_mode or _uses_422_validation(request.method, request.url.path)
         else status.HTTP_400_BAD_REQUEST
     )
 

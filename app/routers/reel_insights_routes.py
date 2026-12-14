@@ -1,10 +1,9 @@
-
 """Creator-facing Reel insights and playback analytics event ingestion."""
 import calendar
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Path, Query, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func
 from sqlalchemy.exc import IntegrityError
@@ -1094,3 +1093,369 @@ def reel_audience_gender_by_uid(
 ):
     reel = _reel_by_uid(db, reel_uid)
     return reel_audience_gender(reel.id, db, user)
+
+
+# ==========================================================================
+# Post insights by post_uid.
+#
+# Posts had no analytics API. Rather than adding a new events table, view
+# events reuse `content_interaction_events` (models.ContentInteractionEvent,
+# content_type="post") — the same table POST
+# /api/analytics/content/post/{post_id}/interactions already writes — and
+# interactions are counted from the existing likes / comments / shares /
+# saved_items tables, exactly like Reel insights. Period handling and
+# timeline bucketing reuse the Reel helpers above, so `period` values and
+# bucket labels are identical across Reel, Video and Post insights.
+#
+# Authorization: every GET is owner-only (404 unknown UID, 403 non-owner).
+# POST .../insights/events is for viewers: the author must be visible to
+# them (blocked -> 404, private account not followed -> 403) and the owner's
+# own views are refused (400), as for reels.
+# ==========================================================================
+
+POST_CONTENT_TYPE = "post"
+
+
+class PostInsightEventIn(BaseModel):
+    event_type: Literal["view"] = "view"
+    watched_seconds: float | None = Field(default=None, ge=0, le=86400)
+
+
+def _post_by_uid(db: Session, post_uid: str) -> models.Post:
+    uid = (post_uid or "").strip()
+    post = db.query(models.Post).filter(models.Post.post_uid == uid).first() if uid else None
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return post
+
+
+def _owned_post_by_uid(db: Session, post_uid: str, user: models.User) -> models.Post:
+    post = _post_by_uid(db, post_uid)
+    if post.user_id != user.id:
+        raise HTTPException(status_code=403, detail="Only the Post owner can view insights")
+    return post
+
+
+def _post_view_events(db: Session, post_id: int, start: datetime | None = None):
+    Event = models.ContentInteractionEvent
+    query = db.query(Event).filter(
+        Event.content_type == POST_CONTENT_TYPE,
+        Event.content_id == post_id,
+        Event.event_type == "view",
+    )
+    if start is not None:
+        query = query.filter(Event.created_at >= start)
+    return query
+
+
+def _post_interactions(db: Session, post_id: int, start: datetime | None) -> dict:
+    return {
+        "likes": _period_interaction_count(
+            db, models.Like, start,
+            models.Like.target_type == models.LikeTargetType.post,
+            models.Like.target_id == post_id,
+        ),
+        "comments": _period_interaction_count(
+            db, models.Comment, start, models.Comment.post_id == post_id,
+        ),
+        "shares": _period_interaction_count(
+            db, models.Share, start,
+            models.Share.content_type == models.ShareContentType.post,
+            models.Share.content_id == post_id,
+        ),
+        "saves": _period_interaction_count(
+            db, models.SavedItem, start,
+            models.SavedItem.target_type == models.SavedItemType.post,
+            models.SavedItem.target_id == post_id,
+        ),
+    }
+
+
+def _post_reach(db: Session, post: models.Post, start: datetime | None) -> dict:
+    Event = models.ContentInteractionEvent
+    views_q = _post_view_events(db, post.id, start)
+    total_views = int(views_q.count())
+    viewer_ids = {
+        row[0] for row in views_q.with_entities(Event.actor_id).distinct().all()
+    }
+    follower_ids = {
+        row[0] for row in db.query(models.Follow.follower_id).filter(
+            models.Follow.following_id == post.user_id,
+            models.Follow.follower_id.in_(viewer_ids),
+        ).all()
+    } if viewer_ids else set()
+    reach = len(viewer_ids)
+    followers = len(follower_ids)
+    return {
+        "total_reach": reach,
+        "unique_accounts_reached": reach,
+        "total_views": total_views,
+        "audience": {
+            "followers": followers,
+            "non_followers": reach - followers,
+            "followers_percentage": _percentage(followers, reach),
+            "non_followers_percentage": _percentage(reach - followers, reach),
+            "basis": "current_follow_status_of_viewers",
+        },
+    }
+
+
+def _post_followers_gained(db: Session, post: models.Post, start: datetime | None) -> int:
+    """Viewers whose follow of the author was created after their first view
+    of this post (same derivation as Reel insights)."""
+    Event = models.ContentInteractionEvent
+    first_view = {
+        actor_id: _as_utc(ts)
+        for actor_id, ts in _post_view_events(db, post.id, start)
+        .with_entities(Event.actor_id, func.min(Event.created_at))
+        .group_by(Event.actor_id)
+        .all()
+    }
+    if not first_view:
+        return 0
+    follows = db.query(models.Follow.follower_id, models.Follow.created_at).filter(
+        models.Follow.following_id == post.user_id,
+        models.Follow.follower_id.in_(list(first_view)),
+    ).all()
+    return sum(
+        1 for follower_id, created in follows
+        if _as_utc(created) is not None and first_view[follower_id] is not None
+        and _as_utc(created) >= first_view[follower_id].replace(microsecond=0)
+    )
+
+
+@router.post(
+    "/api/posts/uid/{post_uid}/insights/events",
+    status_code=status.HTTP_201_CREATED,
+    tags=["Post Insights"],
+)
+def record_post_insight_event_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    data: PostInsightEventIn | None = None,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Record that the current user viewed this post. Body optional
+    (defaults to `{"event_type": "view"}`)."""
+    data = data or PostInsightEventIn()
+    post = _post_by_uid(db, post_uid)
+    require_author_visible(db, post.user, user.id)
+    if post.user_id == user.id:
+        raise HTTPException(status_code=400, detail="Creator views are not counted in insights")
+    follows = db.query(models.Follow.id).filter(
+        models.Follow.follower_id == user.id,
+        models.Follow.following_id == post.user_id,
+    ).first()
+    event = models.ContentInteractionEvent(
+        content_type=POST_CONTENT_TYPE,
+        content_id=post.id,
+        owner_id=post.user_id,
+        actor_id=user.id,
+        event_type=data.event_type,
+        watched_seconds=data.watched_seconds or 0,
+    )
+    db.add(event)
+    db.commit()
+    db.refresh(event)
+    return {
+        "recorded": True,
+        "event_id": event.id,
+        "post_id": post.id,
+        "post_uid": post.post_uid,
+        "audience": "followers" if follows else "non_followers",
+    }
+
+
+@router.get("/api/posts/uid/{post_uid}/insights", tags=["Post Insights"])
+def post_insights_overview_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    period: InsightsPeriod = Query("lifetime"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _owned_post_by_uid(db, post_uid, user)
+    start = _period_start(period, datetime.now(timezone.utc))
+    reach = _post_reach(db, post, start)
+    interactions = _post_interactions(db, post.id, start)
+    total = sum(interactions.values())
+    return {
+        "post_id": post.id,
+        "post_uid": post.post_uid,
+        "period": period,
+        "period_start": start.isoformat() if start else None,
+        "views": reach["total_views"],
+        "reach": reach["unique_accounts_reached"],
+        "followers_gained": _post_followers_gained(db, post, start),
+        "total_interactions": total,
+        "engagement": {**interactions, "reposts": None},
+        "engagement_rate": _percentage(total, reach["unique_accounts_reached"]),
+        "availability": {
+            "views": "available_from_post_view_events",
+            "followers_gained": "derived_from_follows_after_first_view",
+            "reposts": "unavailable_without_repost_tracking",
+        },
+        "created_at": post.created_at.isoformat() if post.created_at else None,
+    }
+
+
+@router.get("/api/posts/uid/{post_uid}/insights/engagement", tags=["Post Insights"])
+def post_insights_engagement_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _owned_post_by_uid(db, post_uid, user)
+    reach = _post_reach(db, post, None)
+    interactions = _post_interactions(db, post.id, None)
+    total = sum(interactions.values())
+    return {
+        "post_id": post.id,
+        "post_uid": post.post_uid,
+        "reach": reach,
+        "interactions": {"total_interactions": total, **interactions, "reposts": None},
+        "engagement_rate": _percentage(total, reach["unique_accounts_reached"]),
+        "engagement_rate_basis": "total_interactions / unique_accounts_reached * 100",
+    }
+
+
+@router.get("/api/posts/uid/{post_uid}/insights/reach", tags=["Post Insights"])
+def post_insights_reach_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    period: InsightsPeriod = Query("lifetime"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _owned_post_by_uid(db, post_uid, user)
+    start = _period_start(period, datetime.now(timezone.utc))
+    return {"post_id": post.id, "post_uid": post.post_uid, "period": period,
+            **_post_reach(db, post, start)}
+
+
+@router.get("/api/posts/uid/{post_uid}/insights/interactions", tags=["Post Insights"])
+def post_insights_interactions_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    period: InsightsPeriod = Query("lifetime"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _owned_post_by_uid(db, post_uid, user)
+    start = _period_start(period, datetime.now(timezone.utc))
+    interactions = _post_interactions(db, post.id, start)
+    return {
+        "post_id": post.id,
+        "post_uid": post.post_uid,
+        "period": period,
+        "total_interactions": sum(interactions.values()),
+        **interactions,
+        "reposts": None,
+        "availability": {"reposts": "unavailable_without_repost_tracking"},
+    }
+
+
+@router.get("/api/posts/uid/{post_uid}/insights/timeline", tags=["Post Insights"])
+def post_insights_timeline_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    period: InsightsPeriod = Query("7d"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Views and interactions per bucket (hour for 12h/24h, day for 7d/30d,
+    week for 6m, month for 1y/lifetime). Empty buckets are included."""
+    post = _owned_post_by_uid(db, post_uid, user)
+    now = datetime.now(timezone.utc)
+    start = _period_start(period, now)  # None = lifetime (no SQL filter)
+    granularity = _timeline_granularity(period)
+    series_start = start or _as_utc(post.created_at) or now
+
+    series: dict[datetime, dict] = {}
+    bucket = _timeline_bucket(series_start, granularity)
+    end = _timeline_bucket(now, granularity)
+    while bucket <= end and len(series) < 1000:
+        series[bucket] = {"views": 0, "likes": 0, "comments": 0, "shares": 0, "saves": 0}
+        bucket = _next_timeline_bucket(bucket, granularity)
+
+    def _add(metric: str, timestamps) -> None:
+        for (ts,) in timestamps:
+            key = _timeline_bucket(ts, granularity) if ts is not None else None
+            if key in series:
+                series[key][metric] += 1
+
+    def _since(query, column):
+        return query.filter(column >= start) if start is not None else query
+
+    Event = models.ContentInteractionEvent
+    _add("views", _post_view_events(db, post.id, start).with_entities(Event.created_at).all())
+    _add("likes", _since(db.query(models.Like.created_at).filter(
+        models.Like.target_type == models.LikeTargetType.post,
+        models.Like.target_id == post.id), models.Like.created_at).all())
+    _add("comments", _since(db.query(models.Comment.created_at).filter(
+        models.Comment.post_id == post.id), models.Comment.created_at).all())
+    _add("shares", _since(db.query(models.Share.created_at).filter(
+        models.Share.content_type == models.ShareContentType.post,
+        models.Share.content_id == post.id), models.Share.created_at).all())
+    _add("saves", _since(db.query(models.SavedItem.created_at).filter(
+        models.SavedItem.target_type == models.SavedItemType.post,
+        models.SavedItem.target_id == post.id), models.SavedItem.created_at).all())
+
+    return {
+        "post_id": post.id,
+        "post_uid": post.post_uid,
+        "period": period,
+        "granularity": granularity,
+        "items": [
+            {"bucket": _timeline_label(key, granularity), **values}
+            for key, values in sorted(series.items())
+        ],
+    }
+
+
+@router.get("/api/posts/uid/{post_uid}/audience/viewers", tags=["Post Insights"])
+def post_audience_viewers_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Distinct accounts that viewed the post, most recent first (one row
+    per viewer, so pages never repeat a viewer)."""
+    post = _owned_post_by_uid(db, post_uid, user)
+    Event = models.ContentInteractionEvent
+    viewer_rows = (
+        _post_view_events(db, post.id)
+        .with_entities(
+            Event.actor_id.label("viewer_id"),
+            func.max(Event.created_at).label("last_viewed_at"),
+        )
+        .group_by(Event.actor_id)
+        .subquery()
+    )
+    total = db.query(func.count()).select_from(viewer_rows).scalar() or 0
+    rows = (
+        db.query(viewer_rows.c.viewer_id, viewer_rows.c.last_viewed_at)
+        .order_by(viewer_rows.c.last_viewed_at.desc(), viewer_rows.c.viewer_id.asc())
+        .offset(offset).limit(limit).all()
+    )
+    ids = [r.viewer_id for r in rows]
+    followers = {
+        r[0] for r in db.query(models.Follow.follower_id).filter(
+            models.Follow.following_id == post.user_id, models.Follow.follower_id.in_(ids)
+        ).all()
+    } if ids else set()
+    users = {u.id: u for u in db.query(models.User).filter(models.User.id.in_(ids)).all()} if ids else {}
+    return {
+        "post_id": post.id,
+        "post_uid": post.post_uid,
+        "total": int(total),
+        "limit": limit,
+        "offset": offset,
+        "items": [
+            {
+                "user_id": r.viewer_id,
+                "username": users[r.viewer_id].username if r.viewer_id in users else None,
+                "is_follower": r.viewer_id in followers,
+                "last_viewed_at": r.last_viewed_at,
+            }
+            for r in rows
+        ],
+    }
