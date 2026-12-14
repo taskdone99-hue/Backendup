@@ -440,6 +440,18 @@ class UserProfileOut(BaseModel):
         from_attributes = True
 
 
+PROFILE_NAME_REQUIRED = "Name is required"
+
+
+def validate_profile_name(v: str | None) -> str:
+    """Profile name rule shared by profile creation and update: not null, not
+    empty, not whitespace-only. Returns the trimmed name."""
+    name = v.strip() if isinstance(v, str) else ""
+    if not name:
+        raise ValueError(PROFILE_NAME_REQUIRED)
+    return name
+
+
 class UserProfileUpdate(BaseModel):
     """PUT /api/users/:id — every field optional so callers can patch just what changed."""
     username: str | None = Field(
@@ -466,8 +478,11 @@ class UserProfileUpdate(BaseModel):
 
     @field_validator("full_name")
     @classmethod
-    def strip_full_name(cls, v: str | None) -> str | None:
-        return v.strip() if v is not None else v
+    def strip_full_name(cls, v: str | None) -> str:
+        # Only runs when full_name is sent. Name is mandatory: an explicit
+        # null, "" or whitespace-only value is rejected (HTTP 400 via the
+        # app's validation handler), never saved as a blank name.
+        return validate_profile_name(v)
 
     @field_validator("bio")
     @classmethod

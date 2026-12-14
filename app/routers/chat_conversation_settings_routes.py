@@ -68,18 +68,54 @@ def _expiry_extra(name: str, row) -> dict:
             "options": [{"value": k, "label": v} for k, v in EXPIRY_LABELS.items()],
             "updated_by": row.updated_by if row is not None else None}
 
+def _mode_name(enabled: bool) -> str:
+    return "disappearing" if enabled else "regular"
+
+
+def participant_disappearing_preferences(db: Session, conversation_id: int) -> dict[int, bool]:
+    """{user_id: ON/OFF} for every participant. An unset preference (NULL)
+    reads as ON, the product default."""
+    rows = db.query(models.ConversationParticipant.user_id,
+                    models.ConversationParticipant.disappearing_enabled).filter(
+        models.ConversationParticipant.conversation_id == conversation_id).all()
+    return {uid: (enabled is None or bool(enabled)) for uid, enabled in rows}
+
+
+def effective_chat_mode(db: Session, conversation_id: int) -> str:
+    """Disappearing only when every participant's preference is ON
+    (1:1: user_a_enabled AND user_b_enabled); any OFF -> regular."""
+    prefs = participant_disappearing_preferences(db, conversation_id)
+    return _mode_name(all(prefs.values()))
+
+
+def _mode_out(conversation_id: int, prefs: dict[int, bool], viewer_id: int) -> dict:
+    return {
+        "conversation_id": conversation_id,
+        "mode": _mode_name(all(prefs.values())),
+        # Additive: the caller's own toggle and everyone's preference, so the
+        # app can show "Waiting for <name> to turn on disappearing messages".
+        "my_preference": _mode_name(prefs.get(viewer_id, True)),
+        "disappearing_enabled": prefs.get(viewer_id, True),
+        "participants": [{"user_id": uid, "disappearing_enabled": on} for uid, on in sorted(prefs.items())],
+    }
+
+
 @router.get("/{conversation_id}/mode")
 def get_chat_mode(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    """Current chat mode. Conversations with no saved setting are 'disappearing'
-    (messages are cleared for everyone via POST .../leave); 'regular' keeps history."""
+    """Effective chat mode plus each participant's own preference.
+    `mode` = 'disappearing' only when every participant has it ON."""
     _participant(db, conversation_id, user.id)
-    row = db.query(models.ConversationDisappearingSetting).filter_by(conversation_id=conversation_id).first()
-    return {"conversation_id": conversation_id, "mode": row.chat_mode if row else DEFAULT_CHAT_MODE}
+    return _mode_out(conversation_id, participant_disappearing_preferences(db, conversation_id), user.id)
 
 @router.put("/{conversation_id}/mode")
-def set_chat_mode(conversation_id: int, payload: ModeUpdate, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    """Switch between 'regular' and 'disappearing'. Leaves the timed-expiry
-    setting (/expiry) untouched."""
+async def set_chat_mode(conversation_id: int, payload: ModeUpdate, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    """Set the CALLER'S OWN Disappearing Messages preference
+    ('disappearing' = ON, 'regular' = OFF). The chat's effective `mode` is
+    the AND of every participant's preference. Never deletes messages: when
+    the chat becomes disappearing, only messages sent after that point are
+    cleared by .../leave. Leaves the timed-expiry setting (/expiry)
+    untouched. Every participant gets a `chat_mode_updated` WebSocket event
+    with their own `my_preference`."""
 
     if payload.mode not in {"regular", "disappearing"}:
         raise HTTPException(
@@ -87,20 +123,34 @@ def set_chat_mode(conversation_id: int, payload: ModeUpdate, db: Session = Depen
             detail="mode must be either 'regular' or 'disappearing'",
         )
 
-    _participant(db, conversation_id, user.id)
+    me = _participant(db, conversation_id, user.id)
+    before = effective_chat_mode(db, conversation_id)
+    me.disappearing_enabled = payload.mode == "disappearing"
+    db.flush()
+    prefs = participant_disappearing_preferences(db, conversation_id)
+    after = _mode_name(all(prefs.values()))
 
     row = db.query(models.ConversationDisappearingSetting).filter_by(conversation_id=conversation_id).first()
     if row is None:
         row = models.ConversationDisappearingSetting(
-            conversation_id=conversation_id, duration_seconds=0, chat_mode=payload.mode, updated_by=user.id
+            conversation_id=conversation_id, duration_seconds=0, chat_mode=after, updated_by=user.id
         )
         db.add(row)
-    else:
-        row.chat_mode = payload.mode
-        row.updated_by = user.id
-        row.updated_at = datetime.now(timezone.utc)
+    if before == "regular" and after == "disappearing":
+        # Everything sent so far was sent in regular mode: keep it.
+        row.disappearing_since_message_id = db.query(func.max(models.Message.id)).filter(
+            models.Message.conversation_id == conversation_id).scalar() or 0
+    row.chat_mode = after
+    row.updated_by = user.id
+    row.updated_at = datetime.now(timezone.utc)
     db.commit()
-    return {"message": "Chat mode updated", "conversation_id": conversation_id, "mode": payload.mode}
+
+    for uid in prefs:
+        await manager.send_to_user(uid, {
+            "type": "chat_mode_updated", "updated_by": user.id, "changed": before != after,
+            **_mode_out(conversation_id, prefs, uid),
+        })
+    return {"message": "Chat mode updated", **_mode_out(conversation_id, prefs, user.id)}
 
 # ==========================================================================
 # Shot Replay Allowance, Chat Wallpaper, Media Visibility, Chat Lock,

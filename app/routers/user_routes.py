@@ -340,6 +340,16 @@ def update_user_profile(
 
     updates = payload.model_dump(exclude_unset=True)
 
+    # Name is mandatory. Creating a profile (an account that has no name
+    # yet) must send one; an account that already has a valid name can keep
+    # patching other fields without resending it. Blank values are already
+    # rejected by schemas.validate_profile_name.
+    resulting_name = updates.get("full_name", current_user.full_name)
+    if not (resulting_name or "").strip():
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=schemas.PROFILE_NAME_REQUIRED
+        )
+
     if "username" in updates and updates["username"] != current_user.username:
         taken = (
             db.query(models.User)

@@ -36,6 +36,9 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     # Chat settings: Shot Replay Allowance (shared per chat).
     "conversation_disappearing_settings": [
         ("shot_replay_allowance", "INTEGER NULL"),
+        # Disappearing Messages: last message id before the chat (re)entered
+        # disappearing mode; .../leave only clears messages after it.
+        ("disappearing_since_message_id", "INTEGER NULL"),
     ],
     # Per-user chat preferences: wallpaper, media visibility, chat lock,
     # encryption verification.
@@ -97,6 +100,9 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("deleted_at", "DATETIME NULL"),
         ("cleared_before_message_id", "INTEGER NULL"),
         ("media_cleared_before_message_id", "INTEGER NULL"),
+        # Disappearing Messages: this participant's own ON/OFF preference
+        # (NULL = ON). Chat mode = AND of all participants' preferences.
+        ("disappearing_enabled", "BOOLEAN NULL"),
     ],
     # Chat presence "last seen" (privacy-gated on read).
     "users": [
@@ -175,6 +181,8 @@ def sync_schema(engine: Engine) -> list[str]:
     # MySQL and SQLite, but filling first keeps the order obvious).
     if "posts" in tables:
         applied.extend(_backfill_post_uids(engine))
+    if {"conversation_participants", "conversation_disappearing_settings"} <= tables:
+        applied.extend(_backfill_disappearing_preferences(engine))
     for table, index_name, column in _REQUIRED_UNIQUE_INDEXES:
         if table not in tables:
             continue
@@ -232,6 +240,44 @@ def _backfill_post_uids(engine: Engine) -> list[str]:
     if ids:
         logger.info("schema_sync: assigned post_uid to %s post(s)", len(ids))
         return [f"backfilled post_uid for {len(ids)} post(s)"]
+    return []
+
+
+def _backfill_disappearing_preferences(engine: Engine) -> list[str]:
+    """Before per-user preferences existed, one participant could switch a
+    whole chat to 'regular' (stored in conversation_disappearing_settings.
+    chat_mode). Record that as the switching participant's preference being
+    OFF so the chat stays regular under the new rule (mode = AND of all
+    participants' preferences). If the recorded switcher is no longer a
+    participant, every participant without a preference is set OFF.
+    Idempotent: only participants with no preference (NULL) are touched."""
+    with engine.begin() as conn:
+        rows = conn.execute(text(
+            "SELECT conversation_id, updated_by FROM conversation_disappearing_settings "
+            "WHERE chat_mode = 'regular'"
+        )).all()
+        changed = 0
+        for conversation_id, updated_by in rows:
+            prefs = conn.execute(text(
+                "SELECT user_id, disappearing_enabled FROM conversation_participants "
+                "WHERE conversation_id = :c"), {"c": conversation_id}).all()
+            if any(enabled is not None and not enabled for _, enabled in prefs):
+                continue  # someone is already OFF -> already regular under the new rule
+            member_ids = {uid for uid, _ in prefs}
+            if updated_by in member_ids:
+                result = conn.execute(text(
+                    "UPDATE conversation_participants SET disappearing_enabled = :f "
+                    "WHERE conversation_id = :c AND user_id = :u AND disappearing_enabled IS NULL"),
+                    {"f": False, "c": conversation_id, "u": updated_by})
+            else:
+                result = conn.execute(text(
+                    "UPDATE conversation_participants SET disappearing_enabled = :f "
+                    "WHERE conversation_id = :c AND disappearing_enabled IS NULL"),
+                    {"f": False, "c": conversation_id})
+            changed += result.rowcount or 0
+    if changed:
+        logger.info("schema_sync: kept %s regular chat preference(s)", changed)
+        return [f"backfilled disappearing_enabled=false for {changed} participant(s) of regular chats"]
     return []
 
 

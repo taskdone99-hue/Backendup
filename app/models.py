@@ -1766,6 +1766,12 @@ class ConversationParticipant(Base):
     # message arrives. NULL = never deleted.
     deleted_at = Column(DateTime(timezone=True), nullable=True)
     cleared_before_message_id = Column(Integer, nullable=True)
+    # Disappearing Messages: this participant's own ON/OFF preference. The
+    # chat is in disappearing mode only when EVERY participant's preference
+    # is ON (1:1 chat: user_a_enabled AND user_b_enabled); one OFF = regular.
+    # NULL = never set = ON (disappearing is the product default). See
+    # chat_conversation_settings_routes.effective_chat_mode.
+    disappearing_enabled = Column(Boolean, nullable=True)
     # Clear Saved Chat History "Saved messages only": media up to this id
     # stays in the Media tab. NULL = same as cleared_before_message_id.
     media_cleared_before_message_id = Column(Integer, nullable=True)
@@ -1790,7 +1796,14 @@ class ConversationDisappearingSetting(Base):
         index=True,
     )
     duration_seconds = Column(Integer, nullable=False, default=0)
+    # Effective mode, kept in sync with the participants' preferences
+    # (ConversationParticipant.disappearing_enabled) on every change.
     chat_mode = Column(String(20), nullable=False, default="disappearing", server_default="disappearing")
+    # Highest Message.id that existed when the chat last switched from
+    # regular to disappearing. POST .../leave clears only messages newer than
+    # this, so switching modes never deletes messages sent in regular mode.
+    # NULL = the chat has never been regular -> every message is disappearing.
+    disappearing_since_message_id = Column(Integer, nullable=True)
     # Shot Replay Allowance: how many times a photo / video shot sent in this
     # chat can be replayed by the receiver (NULL = default, see
     # chat_conversation_settings_routes.DEFAULT_SHOT_REPLAYS).

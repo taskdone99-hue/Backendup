@@ -2282,18 +2282,24 @@ async def leave_chat_screen(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Call when the chat screen is closed. In disappearing mode, clear all
-    conversation messages for everyone. In regular mode, preserve history."""
+    """Call when the chat screen is closed. In disappearing mode (every
+    participant's preference ON), clear the messages sent since the chat
+    became disappearing, for everyone. Messages sent while the chat was
+    regular are never deleted. In regular mode, preserve history."""
+    from app.routers.chat_conversation_settings_routes import effective_chat_mode
     _require_participant(db, conversation_id, current_user.id)
     setting = db.query(models.ConversationDisappearingSetting).filter_by(
         conversation_id=conversation_id
     ).first()
-    mode = setting.chat_mode if setting else "disappearing"
+    mode = effective_chat_mode(db, conversation_id)
     deleted_count = 0
     if mode == "disappearing":
-        messages = db.query(models.Message).filter(
+        query = db.query(models.Message).filter(
             models.Message.conversation_id == conversation_id
-        ).all()
+        )
+        if setting is not None and setting.disappearing_since_message_id is not None:
+            query = query.filter(models.Message.id > setting.disappearing_since_message_id)
+        messages = query.all()
         deleted_count = len(messages)
         for message in messages:
             db.delete(message)
