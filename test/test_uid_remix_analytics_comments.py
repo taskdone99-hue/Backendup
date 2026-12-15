@@ -69,8 +69,7 @@ def test_get_post_by_uid_matches_numeric_route(client, make_user, make_post):
     assert by_uid.status_code == 200, by_uid.text
     assert by_id.status_code == 200
     body = by_uid.json()
-    assert body["post_uid"] == post.post_uid and body["id"] == post.id
-    # numeric route keeps its format and gains the additive post_uid key
+    assert body["id"] == post.id and "post_uid" not in body   # responses carry the numeric id only
     assert by_id.json() == body
 
 
@@ -437,65 +436,150 @@ def fake_post_upload(monkeypatch):
                         lambda f, folder, allow_video=False: (f"/static/{folder}/fake.jpg", "image"))
 
 
-def test_create_post_returns_post_uid_that_works_everywhere(client, db, make_user, fake_post_upload):
+def test_post_responses_carry_numeric_id_only(client, db, make_user, fake_post_upload):
+    """Create / detail / user listing return the numeric `id` and no UID
+    (original response format). The stored post_uid still resolves for the
+    /api/posts/uid/... routes."""
     owner = make_user("create_owner")
-    viewer = make_user("create_viewer")
     client.login(owner)
-    r = client.post("/api/posts", files={"file": ("a.jpg", b"x", "image/jpeg")}, data={"caption": "uid post"})
+    r = client.post("/api/posts", files={"file": ("a.jpg", b"x", "image/jpeg")}, data={"caption": "id post"})
     assert r.status_code == 201, r.text
     created = r.json()
-    uid = created["post_uid"]
-    assert uid and isinstance(created["id"], int)          # numeric id kept
-    assert db.get(models.Post, created["id"]).post_uid == uid
+    assert isinstance(created["id"], int) and "post_uid" not in created
 
-    # same UID in detail (numeric + UID) and listings
-    assert client.get(f"/api/posts/{created['id']}").json()["post_uid"] == uid
-    assert client.get(f"/api/posts/uid/{uid}").json()["id"] == created["id"]
+    detail = client.get(f"/api/posts/{created['id']}").json()
+    assert detail["id"] == created["id"] and "post_uid" not in detail
     listed = client.get(f"/api/users/{owner.id}/posts").json()["items"]
-    assert [p["post_uid"] for p in listed if p["id"] == created["id"]] == [uid]
+    assert [p["id"] for p in listed] == [created["id"]] and all("post_uid" not in p for p in listed)
+    for p in client.get("/api/posts/feed").json()["items"]:
+        assert "post_uid" not in p
 
-    # the returned UID drives Post Insights
-    client.login(viewer)
-    assert client.post(f"/api/posts/uid/{uid}/insights/events", json={"event_type": "view"}).status_code == 201
-    client.login(owner)
-    overview = client.get(f"/api/posts/uid/{uid}/insights").json()
-    assert overview["post_uid"] == uid and overview["views"] == 1 and overview["reach"] == 1
+    stored_uid = db.get(models.Post, created["id"]).post_uid
+    assert stored_uid and client.get(f"/api/posts/uid/{stored_uid}").json()["id"] == created["id"]
 
 
-def test_explore_posts_carry_post_uid(client, make_user, make_post):
+def test_explore_posts_carry_numeric_id_only(client, make_user, make_post):
     owner = make_user("explore_owner")
     post = make_post(owner, caption="explore me")
     client.login(make_user("explore_viewer"))
     r = client.get("/api/explore/search", params={"tab": "posts", "sort": "latest"})
     assert r.status_code == 200, r.text
     items = r.json()["posts"]["items"]
-    assert [i["post_uid"] for i in items if i["id"] == post.id] == [post.post_uid]
+    assert [i["id"] for i in items if i["id"] == post.id] == [post.id]
+    assert all("post_uid" not in i for i in items)
 
 
-# ============================================== comment items carry UIDs
+# ========================================= comment items: numeric ids only
 
-def test_comment_items_carry_content_uids(client, make_user, make_post, make_reel):
+def test_comment_items_carry_numeric_ids_only(client, make_user, make_post, make_reel):
     owner = make_user("cu_owner")
     fan = make_user("cu_fan")
     post = make_post(owner)
     reel = make_reel(owner, video_uid=str(uuid.uuid4()))
     client.login(fan)
 
-    pc = client.post(f"/api/comments/post/uid/{post.post_uid}", json={"content": "on post"}).json()
-    assert (pc["post_uid"], pc["reel_uid"]) == (post.post_uid, None)
-    rc = client.post(f"/api/comments/reel/uid/{reel.video_uid}", json={"content": "on reel"}).json()
-    assert (rc["post_uid"], rc["reel_uid"]) == (None, reel.video_uid)
-
-    listed = client.get(f"/api/comments/reel/uid/{reel.video_uid}").json()["items"]
-    assert listed[0]["reel_uid"] == reel.video_uid
-    numeric = client.get(f"/api/posts/{post.id}/comments").json()["items"]
-    assert numeric[0]["post_uid"] == post.post_uid
-
-    # a reply (numeric comment id API) also tells the client which content it's on
+    pc = client.post(f"/api/posts/{post.id}/comments", json={"content": "on post"}).json()
+    assert (pc["post_id"], pc["reel_id"]) == (post.id, None)
+    rc = client.post(f"/api/reels/{reel.id}/comments", json={"content": "on reel"}).json()
+    assert (rc["post_id"], rc["reel_id"]) == (None, reel.id)
     reply = client.post(f"/api/comments/{pc['id']}/reply", json={"content": "reply"})
     assert reply.status_code == 201, reply.text
-    assert reply.json()["post_uid"] == post.post_uid
+    assert reply.json()["post_id"] == post.id
 
-    # and the UID from a comment item is accepted by the follow-up APIs
-    assert client.delete(f"/api/comments/post/uid/{pc['post_uid']}/{pc['id']}").status_code == 200
-    assert client.delete(f"/api/comments/reel/uid/{rc['reel_uid']}/{rc['id']}").status_code == 200
+    for item in (pc, rc, reply.json(), *client.get(f"/api/posts/{post.id}/comments").json()["items"]):
+        assert "post_uid" not in item and "reel_uid" not in item
+
+    # numeric ids drive the follow-up calls
+    assert client.delete(f"/api/comments/{pc['id']}").status_code == 200
+    assert client.delete(f"/api/comments/{rc['id']}").status_code == 200
+
+
+# ================================ one numeric post_id across every post API
+
+def test_same_post_id_across_create_feed_like_save_share_and_analytics(
+        client, db, make_user, follow, fake_post_upload):
+    owner, fan, friend = make_user("pid_owner"), make_user("pid_fan"), make_user("pid_friend")
+    follow(fan, owner)
+
+    # Create Post: request/response unchanged; the numeric `id` is THE post id.
+    client.login(owner)
+    created = client.post("/api/posts", files={"file": ("a.jpg", b"x", "image/jpeg")}, data={"caption": "one id"})
+    assert created.status_code == 201, created.text
+    post_id = created.json()["id"]
+    assert isinstance(post_id, int)
+
+    client.login(fan)
+    feed_ids = [p["id"] for p in client.get("/api/posts/feed").json()["items"]]
+    assert post_id in feed_ids                                                       # Feed
+    assert client.post("/api/likes", json={"target_type": "post", "target_id": post_id}).status_code == 201   # Like
+    assert client.post(f"/api/posts/{post_id}/save").status_code == 200              # Save
+    share = client.post("/api/share/internal", json={"content_type": "post", "content_id": post_id,
+                                                      "recipient_ids": [friend.id]})
+    assert share.status_code == 201, share.text                                     # Share
+    assert client.post(f"/api/posts/{post_id}/comments", json={"content": "nice"}).status_code == 201
+    view = client.post(f"/api/analytics/content/post/{post_id}/interactions", json={"event_type": "view"})
+    assert view.status_code == 201 and view.json()["content_id"] == post_id         # View
+    # The owner's own view is recorded by the generic route but never counted.
+    client.login(owner)
+    assert client.post(f"/api/analytics/content/post/{post_id}/interactions",
+                       json={"event_type": "view"}).status_code == 201
+
+    base = f"/api/posts/{post_id}"
+    overview = client.get(f"{base}/insights").json()
+    assert overview["post_id"] == post_id and "post_uid" not in overview
+    assert (overview["views"], overview["reach"]) == (1, 1)
+    assert overview["engagement"] == {"likes": 1, "comments": 1, "shares": 1, "saves": 1, "reposts": None}
+    assert overview["total_interactions"] == 4
+
+    engagement = client.get(f"{base}/insights/engagement").json()
+    assert engagement["interactions"]["total_interactions"] == 4 and engagement["reach"]["total_views"] == 1
+    reach = client.get(f"{base}/insights/reach").json()
+    assert reach["audience"]["followers"] == 1 and reach["audience"]["non_followers"] == 0
+    interactions = client.get(f"{base}/insights/interactions").json()
+    assert (interactions["likes"], interactions["saves"], interactions["shares"]) == (1, 1, 1)
+    timeline = client.get(f"{base}/insights/timeline?period=24h").json()
+    assert sum(i["views"] for i in timeline["items"]) == 1
+    assert sum(i["shares"] for i in timeline["items"]) == 1
+    viewers = client.get(f"{base}/audience/viewers").json()
+    assert [v["user_id"] for v in viewers["items"]] == [fan.id] and viewers["items"][0]["is_follower"] is True
+    for body in (engagement, reach, interactions, timeline, viewers):
+        assert body["post_id"] == post_id and "post_uid" not in body
+
+    # The existing generic analytics endpoint takes the same id.
+    generic = client.get(f"/api/analytics/content/post/{post_id}/interactions").json()
+    assert generic["content_id"] == post_id and generic["counts"]["view"] == 2   # raw log: owner's view included
+
+
+NUMERIC_POST_SUFFIXES = ["insights", "insights/engagement", "insights/reach",
+                         "insights/interactions", "insights/timeline", "audience/viewers"]
+
+
+def test_numeric_post_analytics_auth_and_errors(client, make_user, make_post):
+    owner, other = make_user("pn_owner"), make_user("pn_other")
+    post = make_post(owner)
+    client.login(None)
+    assert client.get(f"/api/posts/{post.id}/insights").status_code == 401
+    client.login(other)
+    for suffix in NUMERIC_POST_SUFFIXES:
+        assert client.get(f"/api/posts/{post.id}/{suffix}").status_code == 403, suffix
+        assert client.get(f"/api/posts/999999/{suffix}").status_code == 404, suffix
+    client.login(owner)
+    for suffix in NUMERIC_POST_SUFFIXES:
+        r = client.get(f"/api/posts/{post.id}/{suffix}")
+        assert r.status_code == 200 and r.json()["post_id"] == post.id, suffix
+    # same validation status as the reel/video numeric analytics (app-wide 400)
+    assert client.get(f"/api/posts/{post.id}/insights?period=2d").status_code == 400
+
+
+def test_post_uid_analytics_aliases_match_numeric(client, make_user, make_post):
+    owner, fan = make_user("pa_owner"), make_user("pa_fan")
+    post = make_post(owner)
+    client.login(fan)
+    assert client.post(f"/api/analytics/content/post/{post.id}/interactions",
+                       json={"event_type": "view"}).status_code == 201
+    client.login(owner)
+    for suffix in NUMERIC_POST_SUFFIXES:
+        numeric = client.get(f"/api/posts/{post.id}/{suffix}").json()
+        by_uid = client.get(f"/api/posts/uid/{post.post_uid}/{suffix}").json()
+        assert by_uid.pop("post_uid") == post.post_uid, suffix
+        assert by_uid == numeric, suffix

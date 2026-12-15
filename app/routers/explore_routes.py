@@ -247,7 +247,7 @@ def _posts(db, q, since, sort, page, limit, viewer_id, sort_basis):
         # single-media posts keep their file on the post row only
         p_media = media.get(p.id) or ([schemas.ExploreMediaItemOut(url=p.media_url, type=p_type)] if p.media_url else [])
         items.append(schemas.ExplorePostOut(
-            id=p.id, post_uid=p.post_uid, media_url=p.media_url, media_type=p_type, media_count=max(1, m), media=p_media,
+            id=p.id, media_url=p.media_url, media_type=p_type, media_count=max(1, m), media=p_media,
             caption=p.caption, hashtags=tags.get(p.id, []), location_name=p.location_name,
             created_at=p.created_at, user=_user_summary(p.user), likes_count=l, comments_count=c))
     return schemas.ExplorePostsSection(**_paging(total, page, limit), items=items)

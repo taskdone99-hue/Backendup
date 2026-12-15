@@ -1096,7 +1096,13 @@ def reel_audience_gender_by_uid(
 
 
 # ==========================================================================
-# Post insights by post_uid.
+# Post insights — by numeric post_id (primary), with post_uid aliases.
+#
+# Every endpoint takes the same numeric `post_id` that POST /api/posts
+# returns as `id` and that feed, like (/api/likes), save
+# (/api/posts/{post_id}/save) and share (/api/share/internal) use. Views are
+# recorded with the existing POST /api/analytics/content/post/{post_id}/interactions
+# ({"event_type": "view"}); no separate post events API is needed.
 #
 # Posts had no analytics API. Rather than adding a new events table, view
 # events reuse `content_interaction_events` (models.ContentInteractionEvent,
@@ -1107,7 +1113,7 @@ def reel_audience_gender_by_uid(
 # timeline bucketing reuse the Reel helpers above, so `period` values and
 # bucket labels are identical across Reel, Video and Post insights.
 #
-# Authorization: every GET is owner-only (404 unknown UID, 403 non-owner).
+# Authorization: every GET is owner-only (404 unknown post, 403 non-owner).
 # POST .../insights/events is for viewers: the author must be visible to
 # them (blocked -> 404, private account not followed -> 403) and the owner's
 # own views are refused (400), as for reels.
@@ -1129,8 +1135,12 @@ def _post_by_uid(db: Session, post_uid: str) -> models.Post:
     return post
 
 
-def _owned_post_by_uid(db: Session, post_uid: str, user: models.User) -> models.Post:
-    post = _post_by_uid(db, post_uid)
+def _owned_post(db: Session, post_id: int, user: models.User) -> models.Post:
+    """The post by its numeric id (the same `post_id` as create, feed, like,
+    save and share). 404 unknown, 403 not the owner."""
+    post = db.query(models.Post).filter(models.Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
     if post.user_id != user.id:
         raise HTTPException(status_code=403, detail="Only the Post owner can view insights")
     return post
@@ -1142,6 +1152,10 @@ def _post_view_events(db: Session, post_id: int, start: datetime | None = None):
         Event.content_type == POST_CONTENT_TYPE,
         Event.content_id == post_id,
         Event.event_type == "view",
+        # The owner's own views never count, whichever route recorded them
+        # (POST /api/analytics/content/post/{post_id}/interactions does not
+        # refuse them; the UID events route does).
+        Event.actor_id != Event.owner_id,
     )
     if start is not None:
         query = query.filter(Event.created_at >= start)
@@ -1266,21 +1280,20 @@ def record_post_insight_event_by_uid(
     }
 
 
-@router.get("/api/posts/uid/{post_uid}/insights", tags=["Post Insights"])
-def post_insights_overview_by_uid(
-    post_uid: str = Path(..., min_length=1, max_length=64),
+@router.get("/api/posts/{post_id}/insights", tags=["Post Insights"])
+def post_insights_overview(
+    post_id: int = Path(..., gt=0),
     period: InsightsPeriod = Query("lifetime"),
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    post = _owned_post_by_uid(db, post_uid, user)
+    post = _owned_post(db, post_id, user)
     start = _period_start(period, datetime.now(timezone.utc))
     reach = _post_reach(db, post, start)
     interactions = _post_interactions(db, post.id, start)
     total = sum(interactions.values())
     return {
         "post_id": post.id,
-        "post_uid": post.post_uid,
         "period": period,
         "period_start": start.isoformat() if start else None,
         "views": reach["total_views"],
@@ -1298,19 +1311,18 @@ def post_insights_overview_by_uid(
     }
 
 
-@router.get("/api/posts/uid/{post_uid}/insights/engagement", tags=["Post Insights"])
-def post_insights_engagement_by_uid(
-    post_uid: str = Path(..., min_length=1, max_length=64),
+@router.get("/api/posts/{post_id}/insights/engagement", tags=["Post Insights"])
+def post_insights_engagement(
+    post_id: int = Path(..., gt=0),
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    post = _owned_post_by_uid(db, post_uid, user)
+    post = _owned_post(db, post_id, user)
     reach = _post_reach(db, post, None)
     interactions = _post_interactions(db, post.id, None)
     total = sum(interactions.values())
     return {
         "post_id": post.id,
-        "post_uid": post.post_uid,
         "reach": reach,
         "interactions": {"total_interactions": total, **interactions, "reposts": None},
         "engagement_rate": _percentage(total, reach["unique_accounts_reached"]),
@@ -1318,32 +1330,31 @@ def post_insights_engagement_by_uid(
     }
 
 
-@router.get("/api/posts/uid/{post_uid}/insights/reach", tags=["Post Insights"])
-def post_insights_reach_by_uid(
-    post_uid: str = Path(..., min_length=1, max_length=64),
+@router.get("/api/posts/{post_id}/insights/reach", tags=["Post Insights"])
+def post_insights_reach(
+    post_id: int = Path(..., gt=0),
     period: InsightsPeriod = Query("lifetime"),
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    post = _owned_post_by_uid(db, post_uid, user)
+    post = _owned_post(db, post_id, user)
     start = _period_start(period, datetime.now(timezone.utc))
-    return {"post_id": post.id, "post_uid": post.post_uid, "period": period,
+    return {"post_id": post.id, "period": period,
             **_post_reach(db, post, start)}
 
 
-@router.get("/api/posts/uid/{post_uid}/insights/interactions", tags=["Post Insights"])
-def post_insights_interactions_by_uid(
-    post_uid: str = Path(..., min_length=1, max_length=64),
+@router.get("/api/posts/{post_id}/insights/interactions", tags=["Post Insights"])
+def post_insights_interactions(
+    post_id: int = Path(..., gt=0),
     period: InsightsPeriod = Query("lifetime"),
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    post = _owned_post_by_uid(db, post_uid, user)
+    post = _owned_post(db, post_id, user)
     start = _period_start(period, datetime.now(timezone.utc))
     interactions = _post_interactions(db, post.id, start)
     return {
         "post_id": post.id,
-        "post_uid": post.post_uid,
         "period": period,
         "total_interactions": sum(interactions.values()),
         **interactions,
@@ -1352,16 +1363,16 @@ def post_insights_interactions_by_uid(
     }
 
 
-@router.get("/api/posts/uid/{post_uid}/insights/timeline", tags=["Post Insights"])
-def post_insights_timeline_by_uid(
-    post_uid: str = Path(..., min_length=1, max_length=64),
+@router.get("/api/posts/{post_id}/insights/timeline", tags=["Post Insights"])
+def post_insights_timeline(
+    post_id: int = Path(..., gt=0),
     period: InsightsPeriod = Query("7d"),
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
     """Views and interactions per bucket (hour for 12h/24h, day for 7d/30d,
     week for 6m, month for 1y/lifetime). Empty buckets are included."""
-    post = _owned_post_by_uid(db, post_uid, user)
+    post = _owned_post(db, post_id, user)
     now = datetime.now(timezone.utc)
     start = _period_start(period, now)  # None = lifetime (no SQL filter)
     granularity = _timeline_granularity(period)
@@ -1399,7 +1410,6 @@ def post_insights_timeline_by_uid(
 
     return {
         "post_id": post.id,
-        "post_uid": post.post_uid,
         "period": period,
         "granularity": granularity,
         "items": [
@@ -1409,9 +1419,9 @@ def post_insights_timeline_by_uid(
     }
 
 
-@router.get("/api/posts/uid/{post_uid}/audience/viewers", tags=["Post Insights"])
-def post_audience_viewers_by_uid(
-    post_uid: str = Path(..., min_length=1, max_length=64),
+@router.get("/api/posts/{post_id}/audience/viewers", tags=["Post Insights"])
+def post_audience_viewers(
+    post_id: int = Path(..., gt=0),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -1419,7 +1429,7 @@ def post_audience_viewers_by_uid(
 ):
     """Distinct accounts that viewed the post, most recent first (one row
     per viewer, so pages never repeat a viewer)."""
-    post = _owned_post_by_uid(db, post_uid, user)
+    post = _owned_post(db, post_id, user)
     Event = models.ContentInteractionEvent
     viewer_rows = (
         _post_view_events(db, post.id)
@@ -1445,7 +1455,6 @@ def post_audience_viewers_by_uid(
     users = {u.id: u for u in db.query(models.User).filter(models.User.id.in_(ids)).all()} if ids else {}
     return {
         "post_id": post.id,
-        "post_uid": post.post_uid,
         "total": int(total),
         "limit": limit,
         "offset": offset,
@@ -1459,3 +1468,80 @@ def post_audience_viewers_by_uid(
             for r in rows
         ],
     }
+
+
+# --------------------------------------------------------------------------
+# UID aliases of the post analytics above (added with post_uid support).
+# They resolve the post by UID, call the numeric handler and add `post_uid`
+# to the body, so existing UID clients keep the exact same response. The
+# numeric /api/posts/{post_id}/... routes are the primary API.
+# --------------------------------------------------------------------------
+
+def _with_post_uid(body: dict, post: models.Post) -> dict:
+    return {**body, "post_uid": post.post_uid}
+
+
+@router.get("/api/posts/uid/{post_uid}/insights", tags=["Post Insights"])
+def post_insights_overview_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    period: InsightsPeriod = Query("lifetime"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _post_by_uid(db, post_uid)
+    return _with_post_uid(post_insights_overview(post.id, period, db, user), post)
+
+
+@router.get("/api/posts/uid/{post_uid}/insights/engagement", tags=["Post Insights"])
+def post_insights_engagement_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _post_by_uid(db, post_uid)
+    return _with_post_uid(post_insights_engagement(post.id, db, user), post)
+
+
+@router.get("/api/posts/uid/{post_uid}/insights/reach", tags=["Post Insights"])
+def post_insights_reach_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    period: InsightsPeriod = Query("lifetime"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _post_by_uid(db, post_uid)
+    return _with_post_uid(post_insights_reach(post.id, period, db, user), post)
+
+
+@router.get("/api/posts/uid/{post_uid}/insights/interactions", tags=["Post Insights"])
+def post_insights_interactions_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    period: InsightsPeriod = Query("lifetime"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _post_by_uid(db, post_uid)
+    return _with_post_uid(post_insights_interactions(post.id, period, db, user), post)
+
+
+@router.get("/api/posts/uid/{post_uid}/insights/timeline", tags=["Post Insights"])
+def post_insights_timeline_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    period: InsightsPeriod = Query("7d"),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _post_by_uid(db, post_uid)
+    return _with_post_uid(post_insights_timeline(post.id, period, db, user), post)
+
+
+@router.get("/api/posts/uid/{post_uid}/audience/viewers", tags=["Post Insights"])
+def post_audience_viewers_by_uid(
+    post_uid: str = Path(..., min_length=1, max_length=64),
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    post = _post_by_uid(db, post_uid)
+    return _with_post_uid(post_audience_viewers(post.id, limit, offset, db, user), post)

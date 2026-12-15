@@ -566,9 +566,6 @@ class PaginatedUsersResponse(BaseModel):
 
 class PostOut(BaseModel):
     id: int
-    # Additive: public UID for the /api/posts/uid/... endpoints. `id` is kept
-    # so existing clients that read it are unaffected.
-    post_uid: str | None = None
     user_id: int
     caption: str | None
     media_url: str
@@ -1796,11 +1793,6 @@ class CommentOut(BaseModel):
     id: int
     post_id: int | None = None
     reel_id: int | None = None
-    # Additive: UID of the post/reel this comment belongs to, for the
-    # /api/posts/uid/..., /api/reels/uid/... and /api/comments/{type}/uid/...
-    # APIs. Exactly one is set (the other is null), mirroring post_id/reel_id.
-    post_uid: str | None = None
-    reel_uid: str | None = None
     user_id: int
     user: UserSummaryOut | None = None
     parent_id: int | None
@@ -2518,7 +2510,6 @@ class SharedPostOut(BaseModel):
     private/blocked author, both come back unavailable). Full detail is
     GET /api/posts/{post_id}."""
     post_id: int
-    post_uid: str | None = None  # additive: use with the /api/posts/uid/... APIs
     is_available: bool = True
     media_url: str | None = None
     media_type: MediaType | None = None
@@ -4364,7 +4355,6 @@ class ExploreMediaItemOut(BaseModel):
 class ExplorePostOut(BaseModel):
     content_type: str = "post"
     id: int
-    post_uid: str | None = None  # additive: use with the /api/posts/uid/... APIs
     media_url: str | None = None      # cover (first item)
     media_type: str | None = None
     media_count: int = 1

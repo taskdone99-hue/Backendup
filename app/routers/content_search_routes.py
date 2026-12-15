@@ -1,4 +1,3 @@
-
 """Creator-owned content search for the Content screen.
 
 GET /api/content/search?q=...&content_type=post|video|reel&page=1&limit=10
@@ -149,7 +148,6 @@ def search_creator_content(
 
             items.append({
                 "id": post.id,
-                "post_uid": post.post_uid,
                 "content_type": "post",
                 "title": None,
                 "caption": post.caption,

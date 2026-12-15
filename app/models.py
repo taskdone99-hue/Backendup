@@ -1291,9 +1291,6 @@ class Comment(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     post = relationship("Post", foreign_keys=[post_id])
-    # Read-only convenience for CommentOut.reel_uid (identity-mapped, so a
-    # page of comments on one reel loads it once).
-    reel = relationship("Reel", foreign_keys=[reel_id], viewonly=True)
     user = relationship("User", foreign_keys=[user_id])
     parent = relationship("Comment", remote_side=[id], foreign_keys=[parent_id])
 

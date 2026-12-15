@@ -196,7 +196,6 @@ def _build_shared_post_out(
         return schemas.SharedPostOut(post_id=post_id, is_available=False)
     return schemas.SharedPostOut(
         post_id=post.id,
-        post_uid=post.post_uid,
         is_available=True,
         media_url=post.media_url,
         media_type=post.media_type,

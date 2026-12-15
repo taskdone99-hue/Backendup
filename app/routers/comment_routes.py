@@ -112,8 +112,6 @@ def _to_comment_out(
 ) -> schemas.CommentOut:
     out = schemas.CommentOut.model_validate(comment)
     out.user = schemas.UserSummaryOut.model_validate(comment.user)
-    out.post_uid = comment.post.post_uid if comment.post_id and comment.post else None
-    out.reel_uid = comment.reel.video_uid if comment.reel_id and comment.reel else None
     out.likes_count = engagement.likes_count(db, models.LikeTargetType.comment, comment.id)
     out.replies_count = _visible_replies_count(db, comment, viewer_id, owner_id)
     out.like_id = engagement.get_like_id(db, viewer_id, models.LikeTargetType.comment, comment.id)
