@@ -1418,6 +1418,41 @@ def _validate_collaborator_ids(db: Session, owner: models.User, ids: list[int]) 
     return ids
 
 
+REMIX_EDIT_FIELDS = ("layout", "speed", "filter", "seconds", "max_duration_seconds", "audio_start_seconds")
+
+
+def _apply_remix_edit(reel: models.Reel, edit: dict) -> None:
+    """Remix editing: re-validate the Remix screen fields with the same rules
+    as publishing (remix_service) and store them. Fields not sent keep their
+    saved value; null resets to the default. Metadata only — the video file
+    is not re-rendered. On a reel that isn't a remix these keys are ignored,
+    exactly as before they existed, so existing Edit Info payloads keep
+    working."""
+    if reel.remixed_from_id is None:
+        return
+    audio_duration = reel.audio.duration_seconds if reel.audio is not None else None
+    layout, speed, filter_name, start = remix_service.validate_remix_params(
+        edit.get("layout", reel.remix_layout),
+        edit.get("speed", reel.remix_speed),
+        edit.get("filter", reel.remix_filter),
+        edit.get("audio_start_seconds", reel.audio_start_seconds),
+        audio_duration,
+    )
+    seconds, max_duration = remix_service.validate_remix_timing(
+        edit.get("seconds", reel.remix_seconds),
+        edit.get("max_duration_seconds", reel.remix_max_duration_seconds),
+        audio_duration, start,
+    )
+    if reel.duration_seconds and reel.duration_seconds > max_duration + remix_service.DURATION_TOLERANCE_SECONDS:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail=f"This remix is {reel.duration_seconds:.1f}s, longer than max_duration_seconds {max_duration}")
+    reel.remix_layout, reel.remix_speed, reel.remix_filter = layout, speed, filter_name
+    reel.audio_start_seconds = start
+    reel.remix_seconds = seconds if seconds is not None else (
+        round(float(reel.duration_seconds), 2) if reel.duration_seconds else None)
+    reel.remix_max_duration_seconds = max_duration
+
+
 def _apply_reel_updates(
     db: Session, reel: models.Reel, updates: dict, current_user: models.User
 ) -> list:
@@ -1566,6 +1601,9 @@ async def update_reel(
         )
 
     updates = payload.model_dump(exclude_unset=True)
+    remix_edit = {key: updates.pop(key) for key in REMIX_EDIT_FIELDS if key in updates}
+    if remix_edit:
+        _apply_remix_edit(reel, remix_edit)
     new_tags = _apply_reel_updates(db, reel, updates, current_user)
 
     db.commit()
@@ -1932,6 +1970,8 @@ def remix_reel_audio(
     speed: float | None = Form(default=None, description="Recording speed: 0.5 | 1 (default) | 2"),
     filter: str | None = Form(default=None, description="Camera filter: natural (default) | warm | neon | raw"),
     audio_start_seconds: float | None = Form(default=None, description="Where in the track the clip starts (default 0)"),
+    seconds: float | None = Form(default=None, description="Clip length picked on the Remix screen (default: the uploaded clip's length)"),
+    max_duration_seconds: int | None = Form(default=None, description="Recording limit the Remix screen used (default: the track limit from remix_options)"),
     details: dict = Depends(_remix_details_form),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -1944,7 +1984,8 @@ def remix_reel_audio(
     original = _get_reel_or_404(db, reel_id)
     return _create_audio_remix(db, original, file, caption, current_user, thumbnail,
                                layout=layout, speed=speed, filter_name=filter,
-                               audio_start_seconds=audio_start_seconds, details=details)
+                               audio_start_seconds=audio_start_seconds, seconds=seconds,
+                               max_duration_seconds=max_duration_seconds, details=details)
 
 
 @reels_router.get("/{reel_id}/remixes", response_model=schemas.PaginatedReelDetailResponse)
@@ -1975,6 +2016,8 @@ def _create_audio_remix(
     speed: float | None = None,
     filter_name: str | None = None,
     audio_start_seconds: float | None = None,
+    seconds: float | None = None,
+    max_duration_seconds: int | float | None = None,
     details: dict | None = None,
 ) -> schemas.ReelDetailOut:
     """Shared implementation for numeric and UID audio-remix endpoints.
@@ -2014,6 +2057,9 @@ def _create_audio_remix(
     layout, speed, filter_name, start = remix_service.validate_remix_params(
         layout, speed, filter_name, audio_start_seconds, audio.duration_seconds
     )
+    seconds, max_duration = remix_service.validate_remix_timing(
+        seconds, max_duration_seconds, audio.duration_seconds, start
+    )
     # Caption screen fields (title, hashtags, location, tags, collaborators,
     # settings): all validated before the upload is written.
     validated = _validate_remix_details(db, current_user, caption, details)
@@ -2028,9 +2074,16 @@ def _create_audio_remix(
     duration_seconds = get_video_duration(url)
     try:
         remix_service.validate_clip_duration(duration_seconds, audio.duration_seconds, start)
+        if duration_seconds is not None and duration_seconds > max_duration + remix_service.DURATION_TOLERANCE_SECONDS:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=f"Remix is {duration_seconds:.1f}s but max_duration_seconds is {max_duration}",
+            )
     except HTTPException:
         delete_media_file(url)  # the file just sent in this request
         raise
+    if seconds is None and duration_seconds is not None:
+        seconds = round(float(duration_seconds), 2)
 
     thumbnail_url = None
     if thumbnail is not None and thumbnail.filename:
@@ -2058,6 +2111,8 @@ def _create_audio_remix(
         remix_speed=speed,
         remix_filter=filter_name,
         audio_start_seconds=start,
+        remix_seconds=seconds,
+        remix_max_duration_seconds=max_duration,
     )
     db.add(remix)
     db.flush()
@@ -2102,6 +2157,8 @@ def remix_reel_audio_by_uid(
     speed: float | None = Form(default=None, description="Recording speed: 0.5 | 1 (default) | 2"),
     filter: str | None = Form(default=None, description="Camera filter: natural (default) | warm | neon | raw"),
     audio_start_seconds: float | None = Form(default=None, description="Where in the track the clip starts (default 0)"),
+    seconds: float | None = Form(default=None, description="Clip length picked on the Remix screen (default: the uploaded clip's length)"),
+    max_duration_seconds: int | None = Form(default=None, description="Recording limit the Remix screen used (default: the track limit from remix_options)"),
     details: dict = Depends(_remix_details_form),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -2110,7 +2167,8 @@ def remix_reel_audio_by_uid(
     original = _get_reel_by_video_uid_or_404(db, reel_uid)
     return _create_audio_remix(db, original, file, caption, current_user, thumbnail,
                                layout=layout, speed=speed, filter_name=filter,
-                               audio_start_seconds=audio_start_seconds, details=details)
+                               audio_start_seconds=audio_start_seconds, seconds=seconds,
+                               max_duration_seconds=max_duration_seconds, details=details)
 
 
 @reels_router.get(
@@ -2182,11 +2240,45 @@ def get_reel_remix_info_by_uid(
         "is_remix": reel.remixed_from_id is not None,
         "remix_of": detail.remix_of.model_dump() if detail.remix_of else None,
         "audio_id": reel.audio_id,
-        "remix_options": {
-            "layouts": list(remix_service.REMIX_LAYOUTS),
-            "speeds": list(remix_service.REMIX_SPEEDS),
-            "filters": list(remix_service.REMIX_FILTERS),
-        },
+        # Remix preview: same lists as before plus the track limit and
+        # defaults (additive keys). The track is this reel's sound, or the
+        # reel's own length when it has no sound yet (a first remix creates
+        # the sound from it).
+        "remix_options": _remix_preview_options(reel),
+        # The saved Remix screen fields when this reel is a remix, else null.
+        "remix_settings": _remix_settings(reel) if reel.remixed_from_id is not None else None,
+    }
+
+
+def _remix_preview_options(reel: models.Reel) -> dict:
+    if reel.audio is not None:
+        track = reel.audio.duration_seconds
+    else:
+        track = max(1, round(reel.duration_seconds)) if reel.duration_seconds else None
+    return {
+        "layouts": list(remix_service.REMIX_LAYOUTS),
+        "speeds": list(remix_service.REMIX_SPEEDS),
+        "filters": list(remix_service.REMIX_FILTERS),
+        "max_duration_seconds": remix_service.track_max_seconds(track),
+        "track_duration_seconds": track,
+        "default_layout": remix_service.DEFAULT_LAYOUT,
+        "default_speed": remix_service.DEFAULT_SPEED,
+        "default_filter": remix_service.DEFAULT_FILTER,
+    }
+
+
+def _remix_settings(reel: models.Reel) -> dict:
+    """The Remix screen fields as saved on a remix reel, in the screen's
+    own field names (layout, speed, seconds, ...)."""
+    return {
+        "layout": reel.remix_layout,
+        "speed": reel.remix_speed,
+        "seconds": reel.remix_seconds,
+        "max_duration_seconds": reel.remix_max_duration_seconds,
+        "filter": reel.remix_filter,
+        "audio_start_seconds": reel.audio_start_seconds,
+        "thumbnail_url": reel.thumbnail_url,
+        "caption": reel.caption,
     }
 
 
@@ -2230,7 +2322,8 @@ _VIDEO_UID_REMIX_DOC = {
                         "thumbnail": {"type": "string", "format": "binary"},
                         "caption": {"type": "string"},
                         **{name: {"type": "string"} for name in (
-                            "layout", "speed", "filter", "audio_start_seconds", "title", "hashtags",
+                            "layout", "speed", "filter", "audio_start_seconds", "seconds",
+                            "max_duration_seconds", "title", "hashtags",
                             "tag_user_ids", "collaborator_user_ids", "location_id", "location_name",
                             "location_address", "location_city", "location_state", "location_country",
                             "location_latitude", "location_longitude", "location_place_id", "audience",
@@ -2350,6 +2443,7 @@ async def remix_video_audio_by_uid(
             None if thumb is None or isinstance(thumb, str) else thumb,
             layout=_text("layout"), speed=_number("speed"), filter_name=_text("filter"),
             audio_start_seconds=_number("audio_start_seconds"),
+            seconds=_number("seconds"), max_duration_seconds=_number("max_duration_seconds"),
             details={name: _text(name) for name in REMIX_DETAIL_FIELDS},
         )
     )

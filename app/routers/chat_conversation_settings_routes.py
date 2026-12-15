@@ -81,11 +81,33 @@ def participant_disappearing_preferences(db: Session, conversation_id: int) -> d
     return {uid: (enabled is None or bool(enabled)) for uid, enabled in rows}
 
 
+def _is_group(db: Session, conversation_id: int) -> bool:
+    return bool(db.query(models.Conversation.is_group).filter(
+        models.Conversation.id == conversation_id).scalar())
+
+
 def effective_chat_mode(db: Session, conversation_id: int) -> str:
     """Disappearing only when every participant's preference is ON
-    (1:1: user_a_enabled AND user_b_enabled); any OFF -> regular."""
+    (1:1: user_a_enabled AND user_b_enabled); any OFF -> regular.
+    Group chats are always regular."""
+    if _is_group(db, conversation_id):
+        return "regular"
     prefs = participant_disappearing_preferences(db, conversation_id)
     return _mode_name(all(prefs.values()))
+
+
+def _group_mode_out(db: Session, conversation_id: int) -> dict:
+    """Group chats have no Disappearing Messages: always regular, and every
+    member reads as OFF (stored 1:1 preferences are ignored)."""
+    member_ids = sorted(participant_disappearing_preferences(db, conversation_id))
+    return {
+        "conversation_id": conversation_id,
+        "mode": "regular",
+        "my_preference": "regular",
+        "disappearing_enabled": False,
+        "participants": [{"user_id": uid, "disappearing_enabled": False} for uid in member_ids],
+        "is_group": True,
+    }
 
 
 def _mode_out(conversation_id: int, prefs: dict[int, bool], viewer_id: int) -> dict:
@@ -97,14 +119,18 @@ def _mode_out(conversation_id: int, prefs: dict[int, bool], viewer_id: int) -> d
         "my_preference": _mode_name(prefs.get(viewer_id, True)),
         "disappearing_enabled": prefs.get(viewer_id, True),
         "participants": [{"user_id": uid, "disappearing_enabled": on} for uid, on in sorted(prefs.items())],
+        "is_group": False,
     }
 
 
 @router.get("/{conversation_id}/mode")
 def get_chat_mode(conversation_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     """Effective chat mode plus each participant's own preference.
-    `mode` = 'disappearing' only when every participant has it ON."""
+    `mode` = 'disappearing' only when every participant has it ON.
+    Group chats always return mode 'regular'."""
     _participant(db, conversation_id, user.id)
+    if _is_group(db, conversation_id):
+        return _group_mode_out(db, conversation_id)
     return _mode_out(conversation_id, participant_disappearing_preferences(db, conversation_id), user.id)
 
 @router.put("/{conversation_id}/mode")
@@ -115,7 +141,8 @@ async def set_chat_mode(conversation_id: int, payload: ModeUpdate, db: Session =
     the chat becomes disappearing, only messages sent after that point are
     cleared by .../leave. Leaves the timed-expiry setting (/expiry)
     untouched. Every participant gets a `chat_mode_updated` WebSocket event
-    with their own `my_preference`."""
+    with their own `my_preference`. Group chats: always 'regular', the
+    request is accepted but changes nothing."""
 
     if payload.mode not in {"regular", "disappearing"}:
         raise HTTPException(
@@ -124,6 +151,10 @@ async def set_chat_mode(conversation_id: int, payload: ModeUpdate, db: Session =
         )
 
     me = _participant(db, conversation_id, user.id)
+    if _is_group(db, conversation_id):
+        # Groups are always regular: nothing is stored and nothing changes,
+        # so no WebSocket event is sent.
+        return {"message": "Group chats always use regular mode", **_group_mode_out(db, conversation_id)}
     before = effective_chat_mode(db, conversation_id)
     me.disappearing_enabled = payload.mode == "disappearing"
     db.flush()

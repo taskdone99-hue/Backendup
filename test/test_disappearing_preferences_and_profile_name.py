@@ -283,3 +283,93 @@ def test_profile_name_too_long_rejected(client, make_user):
     user = make_user("long_name")
     assert _update(client, user, {"full_name": "x" * 101}).status_code == 400
     assert _update(client, user, {"full_name": "x" * 100}).status_code == 200
+
+# ================================================================ Group chats
+
+@pytest.fixture()
+def group(client, make_user):
+    a, b, c = make_user("grp_admin"), make_user("grp_b"), make_user("grp_c")
+    client.login(a)
+    r = client.post("/api/chat/conversations", json={"participant_ids": [b.id, c.id], "title": "Team"})
+    assert r.status_code == 201, r.text
+    return a, b, c, r.json()["id"]
+
+
+def _member_ids(db, cid):
+    db.expire_all()
+    return {r.user_id for r in db.query(models.ConversationParticipant).filter_by(conversation_id=cid).all()}
+
+
+def test_group_mode_is_always_regular(client, db, group, ws_events):
+    a, b, c, cid = group
+    body = _get(client, a, cid)
+    assert body["mode"] == "regular" and body["is_group"] is True
+    assert body["my_preference"] == "regular" and body["disappearing_enabled"] is False
+    # turning it on is accepted but changes nothing and notifies nobody
+    r = _set(client, b, cid, True)
+    assert r["mode"] == "regular" and r["is_group"] is True
+    assert _stored_prefs(db, cid) == {a.id: None, b.id: None, c.id: None}
+    assert ws_events == []
+    assert _get(client, c, cid)["mode"] == "regular"
+
+
+def test_group_leave_only_removes_membership_and_keeps_messages(client, db, group, monkeypatch):
+    a, b, c, cid = group
+    from app.routers import chat_group_routes
+    events = []
+
+    async def fake_send_to_users(ids, payload):
+        events.append((sorted(ids), payload))
+    monkeypatch.setattr(chat_group_routes.manager, "send_to_users", fake_send_to_users)
+
+    m1 = _send_text(client, a, cid, "hello team")
+    before = {m.id for m in db.query(models.Message).filter_by(conversation_id=cid).all()}
+    assert m1 in before
+
+    client.login(b)
+    r = client.post(f"/api/chat/conversations/{cid}/leave")
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["left_group"] is True and body["mode"] == "regular"
+    assert body["deleted_count"] == 0 and body["messages_cleared"] is False
+    assert body["remaining_members"] == 2
+
+    assert _member_ids(db, cid) == {a.id, c.id}
+    assert {m.id for m in db.query(models.Message).filter_by(conversation_id=cid).all()} == before
+    # remaining members still read the full history; the leaver can't
+    client.login(c)
+    assert client.get(f"/api/chat/conversations/{cid}/messages").status_code == 200
+    client.login(b)
+    assert client.get(f"/api/chat/conversations/{cid}/messages").status_code == 403
+    # remaining members are told who left
+    assert events and events[-1][0] == sorted([a.id, c.id])
+    assert events[-1][1]["change"] == "member_left" and events[-1][1]["user_id"] == b.id
+
+
+def test_group_last_admin_leaving_hands_off_admin(client, db, group):
+    a, b, c, cid = group
+    client.login(a)
+    assert client.post(f"/api/chat/conversations/{cid}/leave").json()["left_group"] is True
+    db.expire_all()
+    roles = {r.user_id: r.role for r in db.query(models.ConversationParticipant).filter_by(conversation_id=cid)}
+    assert set(roles) == {b.id, c.id}
+    assert "admin" in {str(getattr(v, "value", v)) for v in roles.values()}
+
+
+def test_group_messages_survive_everyone_leaving(client, db, group):
+    a, b, c, cid = group
+    _send_text(client, a, cid, "keep me")
+    for user in (b, c, a):
+        client.login(user)
+        assert client.post(f"/api/chat/conversations/{cid}/leave").status_code == 200
+    db.expire_all()
+    assert db.get(models.Conversation, cid) is not None
+    assert db.query(models.Message).filter_by(conversation_id=cid).count() >= 1
+
+
+def test_group_leave_requires_membership(client, make_user, group):
+    *_, cid = group
+    client.login(make_user("grp_outsider"))
+    assert client.post(f"/api/chat/conversations/{cid}/leave").status_code == 403
+    client.login(None)
+    assert client.post(f"/api/chat/conversations/{cid}/leave").status_code == 401

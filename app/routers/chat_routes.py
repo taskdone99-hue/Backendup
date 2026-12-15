@@ -196,6 +196,7 @@ def _build_shared_post_out(
         return schemas.SharedPostOut(post_id=post_id, is_available=False)
     return schemas.SharedPostOut(
         post_id=post.id,
+        post_uid=post.post_uid,
         is_available=True,
         media_url=post.media_url,
         media_type=post.media_type,
@@ -1548,6 +1549,16 @@ async def replay_shot(
         replays_used=row.replay_count, replays_allowed=allowed, replays_left=max(0, allowed - row.replay_count))
 
 
+def _hand_off_admin_if_last(conversation: models.Conversation, leaving_user_id: int) -> None:
+    """Leaving a group: if the leaver is the last admin, hand admin to the
+    earliest-joined remaining member so the group stays manageable."""
+    admin_ids = chat_read_service.effective_admin_ids(conversation.participants)
+    remaining = [p for p in conversation.participants if p.user_id != leaving_user_id]
+    if remaining and admin_ids == {leaving_user_id}:
+        successor = min(remaining, key=lambda p: p.id)
+        successor.role = chat_read_service.ROLE_ADMIN
+
+
 @router.delete("/conversations/{conversation_id}", response_model=schemas.MessageResponse)
 def delete_conversation(
     conversation_id: int,
@@ -1585,13 +1596,7 @@ def delete_conversation(
         return schemas.MessageResponse(message="Conversation deleted")
 
     if conversation.is_group:
-        # Leaving a group: if the caller is the last admin, hand admin to the
-        # earliest-joined remaining member so the group stays manageable.
-        admin_ids = chat_read_service.effective_admin_ids(conversation.participants)
-        remaining = [p for p in conversation.participants if p.user_id != current_user.id]
-        if remaining and admin_ids == {current_user.id}:
-            successor = min(remaining, key=lambda p: p.id)
-            successor.role = chat_read_service.ROLE_ADMIN
+        _hand_off_admin_if_last(conversation, current_user.id)
 
     db.delete(my_participant)
     db.commit()
@@ -2282,11 +2287,35 @@ async def leave_chat_screen(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Call when the chat screen is closed. In disappearing mode (every
-    participant's preference ON), clear the messages sent since the chat
-    became disappearing, for everyone. Messages sent while the chat was
-    regular are never deleted. In regular mode, preserve history."""
+    """1:1 chats — call when the chat screen is closed. In disappearing mode
+    (every participant's preference ON), clear the messages sent since the
+    chat became disappearing, for everyone. Messages sent while the chat was
+    regular are never deleted. In regular mode, preserve history.
+
+    Group chats — leaves the group: removes ONLY the caller's membership
+    (last admin hands admin to the earliest-joined member). Group messages
+    are never deleted, even when the last member leaves, and the remaining
+    members keep the full history. Mode is always 'regular'."""
     from app.routers.chat_conversation_settings_routes import effective_chat_mode
+    conversation = _get_conversation_or_404(db, conversation_id)
+    if conversation.is_group:
+        from app.routers.chat_group_routes import _notify_group_updated
+        me = _get_participant_or_403(db, conversation_id, current_user.id)
+        _hand_off_admin_if_last(conversation, current_user.id)
+        db.delete(me)
+        db.commit()
+        remaining = db.query(models.ConversationParticipant).filter(
+            models.ConversationParticipant.conversation_id == conversation_id).count()
+        await _notify_group_updated(db, conversation_id, current_user.id, "member_left", user_id=current_user.id)
+        return {
+            "success": True,
+            "conversation_id": conversation_id,
+            "mode": "regular",
+            "deleted_count": 0,
+            "messages_cleared": False,
+            "left_group": True,
+            "remaining_members": remaining,
+        }
     _require_participant(db, conversation_id, current_user.id)
     setting = db.query(models.ConversationDisappearingSetting).filter_by(
         conversation_id=conversation_id

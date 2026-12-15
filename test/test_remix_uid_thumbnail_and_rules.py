@@ -172,3 +172,184 @@ def test_get_reel_by_uid_respects_privacy(client, make_user, make_reel):
     client.login(stranger)
     assert client.get(f"/api/reels/uid/{reel.video_uid}").status_code in (403, 404)
     assert client.get(f"/api/reels/uid/{uuid.uuid4()}").status_code == 404
+
+
+# ------------------------------------------- Remix screen fields end to end
+# Original reel is 20s long, so its sound is a 20s track (track limit 20).
+# The fake upload probes every clip as 3.0s.
+
+def _publish(client, uid, path="reels", thumbnail=None, **form):
+    data = {"title": "My remix", "caption": "take", **{k: str(v) for k, v in form.items()}}
+    files = {"file": ("r.mp4", b"x", "video/mp4")}
+    if thumbnail:
+        files["thumbnail"] = thumbnail
+    return client.post(f"/api/{path}/uid/{uid}/audio-remix", data=data, files=files)
+
+
+SCREEN_FIELDS = dict(layout="top_bottom", speed=2, seconds=3, max_duration_seconds=30,
+                     filter="warm", audio_start_seconds=5, caption="side by side")
+
+
+def test_remix_screen_fields_saved_and_returned(client, make_user, make_reel, fake_media):
+    creator, fan = make_user("rs_creator"), make_user("rs_fan")
+    original = _reel(make_reel, creator, duration_seconds=20)
+    client.login(fan)
+    r = _publish(client, original.video_uid, thumbnail=("t.jpg", b"img", "image/jpeg"), **SCREEN_FIELDS)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"]) == ("top_bottom", 2.0, "warm")
+    assert (body["remix_seconds"], body["remix_max_duration_seconds"]) == (3.0, 30)
+    assert body["audio_start_seconds"] == 5.0 and body["caption"] == "side by side"
+    assert body["thumbnail_url"].startswith("/static/thumbnails/") and body["thumbnail_url"] != "/static/thumbnails/gen.jpg"
+
+    # same values on the reel detail, the remixes list and the remix preview
+    remix_uid = body["video_uid"]
+    assert client.get(f"/api/reels/uid/{remix_uid}").json()["remix_max_duration_seconds"] == 30
+    listed = client.get(f"/api/reels/uid/{original.video_uid}/remixes").json()["items"]
+    assert [(i["remix_seconds"], i["remix_max_duration_seconds"]) for i in listed] == [(3.0, 30)]
+    settings = client.get(f"/api/reels/uid/{remix_uid}/remix-info").json()["remix_settings"]
+    assert settings == {"layout": "top_bottom", "speed": 2.0, "seconds": 3.0, "max_duration_seconds": 30,
+                        "filter": "warm", "audio_start_seconds": 5.0,
+                        "thumbnail_url": body["thumbnail_url"], "caption": "side by side"}
+
+
+def test_remix_screen_defaults(client, make_user, make_reel, fake_media):
+    original = _reel(make_reel, make_user("rd_creator"), duration_seconds=20)
+    client.login(make_user("rd_fan"))
+    body = _publish(client, original.video_uid).json()
+    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"]) == ("pip", 1.0, "natural")
+    assert body["remix_seconds"] == 3.0                 # the clip's own length
+    assert body["remix_max_duration_seconds"] == 20     # the track limit
+    assert body["audio_start_seconds"] == 0.0
+
+
+def test_remix_preview_options(client, make_user, make_reel, fake_media):
+    original = _reel(make_reel, make_user("rp_creator2"), duration_seconds=20)
+    client.login(make_user("rp_fan2"))
+    info = client.get(f"/api/reels/uid/{original.video_uid}/remix-info").json()
+    opts = info["remix_options"]
+    assert opts["max_duration_seconds"] == 20 and opts["track_duration_seconds"] == 20
+    assert (opts["default_layout"], opts["default_speed"], opts["default_filter"]) == ("pip", 1.0, "natural")
+    assert info["remix_settings"] is None
+
+
+@pytest.mark.parametrize("form, msg", [
+    ({"seconds": 0}, "seconds must be greater than 0"),
+    ({"seconds": 25}, "max_duration_seconds"),                       # > track limit 20
+    ({"seconds": 18, "audio_start_seconds": 5, "max_duration_seconds": 30}, "after audio_start_seconds"),
+    ({"max_duration_seconds": 0}, "max_duration_seconds"),
+    ({"max_duration_seconds": 601}, "max_duration_seconds"),
+    ({"max_duration_seconds": 1}, "max_duration_seconds is 1"),      # 3s clip
+])
+def test_remix_screen_field_validation(client, make_user, make_reel, fake_media, db, form, msg):
+    original = _reel(make_reel, make_user("rv_creator"), duration_seconds=20)
+    client.login(make_user("rv_fan"))
+    before = db.query(models.Reel).count()
+    r = _publish(client, original.video_uid, **form)
+    assert r.status_code == 400, r.text
+    assert msg in r.json()["message"]
+    assert db.query(models.Reel).count() == before      # nothing published
+
+
+def test_remix_screen_fields_on_legacy_video_uid_alias(client, make_user, make_reel, fake_media):
+    original = _reel(make_reel, make_user("ra_creator"), duration_seconds=20)
+    client.login(make_user("ra_fan"))
+    r = _publish(client, original.video_uid, path="videos", seconds=2.5, max_duration_seconds=15)
+    assert r.status_code == 201, r.text
+    assert (r.json()["remix_seconds"], r.json()["remix_max_duration_seconds"]) == (2.5, 15)
+
+
+def test_remix_editing(client, make_user, make_reel, fake_media):
+    creator, fan, other = make_user("re_creator"), make_user("re_fan"), make_user("re_other")
+    original = _reel(make_reel, creator, duration_seconds=20)
+    client.login(fan)
+    remix_uid = _publish(client, original.video_uid, **SCREEN_FIELDS).json()["video_uid"]
+    url = f"/api/reels/uid/{remix_uid}/metadata"
+
+    r = client.put(url, json={"layout": "sequence", "speed": 0.5, "filter": "neon", "seconds": 3,
+                              "max_duration_seconds": 15, "caption": "edited"})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"]) == ("sequence", 0.5, "neon")
+    assert (body["remix_seconds"], body["remix_max_duration_seconds"]) == (3.0, 15)
+    assert body["audio_start_seconds"] == 5.0 and body["caption"] == "edited"   # untouched field kept
+
+    assert client.put(url, json={"layout": "side_by_side"}).status_code == 400
+    assert client.put(url, json={"max_duration_seconds": 1}).status_code == 400   # clip is 3s
+    assert client.put(url, json={"seconds": -1}).status_code == 400
+    client.login(other)
+    assert client.put(url, json={"layout": "pip"}).status_code == 403
+    client.login(creator)   # an ordinary reel: remix keys ignored, as before
+    r = client.put(f"/api/reels/uid/{original.video_uid}/metadata", json={"layout": "pip", "caption": "orig"})
+    assert r.status_code == 200, r.text
+    assert r.json()["remix_layout"] is None and r.json()["caption"] == "orig"
+
+
+
+@pytest.mark.parametrize("form, msg", [
+    ({"seconds": "nan"}, "seconds must be greater than 0"),
+    ({"seconds": "inf"}, "seconds must be greater than 0"),
+    ({"audio_start_seconds": "nan"}, "audio_start_seconds must be a number"),
+    ({"audio_start_seconds": "inf"}, "audio_start_seconds must be a number"),
+])
+def test_remix_screen_rejects_non_finite_numbers(client, make_user, make_reel, fake_media, db, form, msg):
+    """NaN / infinity used to slip past every comparison (and crash the
+    response): they must be a clean 400 and publish nothing."""
+    original = _reel(make_reel, make_user("rn_creator"), duration_seconds=20)
+    client.login(make_user("rn_fan"))
+    before = db.query(models.Reel).count()
+    for path in ("reels", "videos"):        # main route + legacy alias
+        r = _publish(client, original.video_uid, path=path, **form)
+        assert r.status_code == 400, (path, r.text)
+        assert msg in r.json()["message"], path
+    assert db.query(models.Reel).count() == before
+
+
+def test_remix_legacy_alias_rejects_infinite_max_duration(client, make_user, make_reel, fake_media):
+    original = _reel(make_reel, make_user("ri_creator"), duration_seconds=20)
+    client.login(make_user("ri_fan"))
+    r = _publish(client, original.video_uid, path="videos", max_duration_seconds="inf")
+    assert r.status_code == 400 and "whole number" in r.json()["message"]
+
+
+# ------------------------------------------- remix_service timing rules (unit)
+
+@pytest.mark.parametrize("track, expected", [
+    (20, 20), (20.7, 20), (0.4, 1), ("20", 20),                    # rounded down, at least 1
+    (None, 90), (0, 90), (-5, 90), (float("nan"), 90), (float("inf"), 90), ("abc", 90),  # unusable -> default
+])
+def test_track_max_seconds(track, expected):
+    from app.services.remix_service import track_max_seconds
+    assert track_max_seconds(track) == expected
+
+
+@pytest.mark.parametrize("seconds, max_d, track, start, expected", [
+    (None, None, 20, 0.0, (None, 20)),          # defaults to the track limit
+    (3, 30, 20, 5.0, (3.0, 30)),                # max saved as sent, even above the track
+    (15, 30, 20, 5.0, (15.0, 30)),              # start + seconds == track
+    (16, 30, 20, 5.0, (16.0, 30)),              # +1s tolerance
+    (80, None, None, 0.0, (80.0, 90)),          # unknown track -> 90s rules
+    (10, None, "oops", 0.0, (10.0, 90)),        # invalid track handled safely
+])
+def test_validate_remix_timing_accepts(seconds, max_d, track, start, expected):
+    from app.services.remix_service import validate_remix_timing
+    assert validate_remix_timing(seconds, max_d, track, start) == expected
+
+
+@pytest.mark.parametrize("seconds, max_d, track, start, msg", [
+    (16.01, 30, 20, 5.0, "after audio_start_seconds"),   # start + seconds > track + 1s
+    (25, None, 20, 0.0, "max_duration_seconds (20)"),
+    (0, None, 20, 0.0, "greater than 0"),
+    (float("nan"), None, 20, 0.0, "greater than 0"),
+    (None, 0, 20, 0.0, "1 to 600"),
+    (None, 601, 20, 0.0, "1 to 600"),
+    (None, 1.5, 20, 0.0, "whole number"),
+    (None, float("inf"), 20, 0.0, "whole number"),
+    (92, 600, None, 0.0, "after audio_start_seconds"),   # unknown track: 90s (+1s)
+])
+def test_validate_remix_timing_rejects(seconds, max_d, track, start, msg):
+    from fastapi import HTTPException
+    from app.services.remix_service import validate_remix_timing
+    with pytest.raises(HTTPException) as err:
+        validate_remix_timing(seconds, max_d, track, start)
+    assert err.value.status_code == 400 and msg in err.value.detail

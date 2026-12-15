@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import logging
+import math
 import subprocess
 
 from fastapi import HTTPException, status
@@ -31,6 +32,7 @@ WAVEFORM_BARS = 48
 # a recorded clip may run this much past the track (encoder padding)
 DURATION_TOLERANCE_SECONDS = 1.0
 MAX_REMIX_SECONDS_WITHOUT_TRACK_LENGTH = 90
+MAX_REMIX_SCREEN_LIMIT_SECONDS = 600  # same ceiling as a reel recording (recording_duration_seconds)
 
 
 def remix_options(audio: models.Audio) -> dict:
@@ -66,11 +68,67 @@ def validate_remix_params(
     if filter_name not in REMIX_FILTERS:
         raise _bad(f"filter must be one of: {', '.join(REMIX_FILTERS)}")
     start = float(audio_start_seconds or 0)
+    if not math.isfinite(start):
+        raise _bad("audio_start_seconds must be a number")
     if start < 0:
         raise _bad("audio_start_seconds can't be negative")
     if audio_duration and start >= float(audio_duration):
         raise _bad(f"audio_start_seconds must be less than the track length ({audio_duration}s)")
     return layout, speed, filter_name, start
+
+
+def _track_seconds(audio_duration) -> float | None:
+    """The track length as a positive finite number of seconds, or None when
+    it is missing or unusable (None, 0, negative, NaN/inf, not a number)."""
+    try:
+        value = float(audio_duration)
+    except (TypeError, ValueError):
+        return None
+    return value if math.isfinite(value) and value > 0 else None
+
+
+def track_max_seconds(audio_duration) -> int:
+    """The longest remix the Remix screen may offer for this track (the
+    `max_duration_seconds` in remix_options, used by preview and as the
+    publish default). Whole seconds, rounded down so it never promises more
+    than the track holds, at least 1. Unknown track -> the 90s default."""
+    track = _track_seconds(audio_duration)
+    if track is None:
+        return MAX_REMIX_SECONDS_WITHOUT_TRACK_LENGTH
+    return max(1, math.floor(track))
+
+
+def validate_remix_timing(
+    seconds: float | None, max_duration_seconds: int | float | None,
+    audio_duration: int | float | None, start: float,
+) -> tuple[float | None, int]:
+    """Check the Remix screen's `seconds` (chosen clip length) and
+    `max_duration_seconds` (recording limit). max_duration_seconds defaults
+    to the track limit (remix_options) and is 1-600; seconds must be > 0, within
+    max_duration_seconds and within what's left of the track after
+    audio_start_seconds (1s tolerance, as for the uploaded clip)."""
+    if max_duration_seconds is None:
+        max_d = track_max_seconds(audio_duration)
+    else:
+        value = float(max_duration_seconds)
+        if (not math.isfinite(value) or value != int(value)
+                or not 1 <= value <= MAX_REMIX_SCREEN_LIMIT_SECONDS):
+            raise _bad(f"max_duration_seconds must be a whole number from 1 to {MAX_REMIX_SCREEN_LIMIT_SECONDS}")
+        # Saved as sent (the screen's 15/30/60/90 choice). It can be longer
+        # than the track: the clip itself is still held to the track below.
+        max_d = int(value)
+    if seconds is not None:
+        seconds = float(seconds)
+        if not math.isfinite(seconds) or seconds <= 0:
+            raise _bad("seconds must be greater than 0")
+        if seconds > max_d + DURATION_TOLERANCE_SECONDS:
+            raise _bad(f"seconds can be at most max_duration_seconds ({max_d})")
+        # audio_start_seconds + seconds must fit in the track (1s tolerance).
+        track = _track_seconds(audio_duration)
+        available = track if track is not None else start + MAX_REMIX_SECONDS_WITHOUT_TRACK_LENGTH
+        if start + seconds > available + DURATION_TOLERANCE_SECONDS:
+            raise _bad(f"seconds can be at most {available - start:g} after audio_start_seconds")
+    return seconds, max_d
 
 
 def validate_clip_duration(clip_seconds: float | None, audio_duration: int | float | None, start: float) -> None:

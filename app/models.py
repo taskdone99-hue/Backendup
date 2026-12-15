@@ -813,6 +813,8 @@ class Reel(Base):
     remix_speed = Column(Float, nullable=True)         # 0.5 | 1 | 2
     remix_filter = Column(String(20), nullable=True)   # natural | warm | neon | raw
     audio_start_seconds = Column(Float, nullable=True) # where in the audio the clip starts
+    remix_seconds = Column(Float, nullable=True)       # clip length picked on the Remix screen
+    remix_max_duration_seconds = Column(Integer, nullable=True)  # recording limit the Remix screen used
     # The sound this reel uses — set directly on creation ("use this audio")
     # or copied from the original when remixing (see
     # content_routes.remix_reel_audio). SET NULL rather than a hard FK
@@ -1289,6 +1291,9 @@ class Comment(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     post = relationship("Post", foreign_keys=[post_id])
+    # Read-only convenience for CommentOut.reel_uid (identity-mapped, so a
+    # page of comments on one reel loads it once).
+    reel = relationship("Reel", foreign_keys=[reel_id], viewonly=True)
     user = relationship("User", foreign_keys=[user_id])
     parent = relationship("Comment", remote_side=[id], foreign_keys=[parent_id])
 

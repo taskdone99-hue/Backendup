@@ -87,13 +87,22 @@ def test_event_recording_counts_views_reach_and_watch_time(client, db, scene, ma
     assert sum(p["views"] for p in client.get(f"/api/videos/{video.id}/insights/timeline").json()["items"]) == 3
 
 
-def test_duplicate_client_event_id_is_idempotent_and_not_500(client, scene):
+def test_duplicate_client_event_id_is_idempotent_and_not_500(client, db, scene):
     owner, viewer, video = scene
     client.login(viewer)
     body = {"event_type": "view", "client_event_id": "evt-1"}
     assert client.post(f"/api/videos/{video.id}/insights/events", json=body).json()["recorded"] is True
+    # Same event again through the UID route: still a duplicate, and the UID
+    # route echoes the video's UID (additive key on every UID response).
     again = client.post(f"/api/videos/uid/{video.video_uid}/insights/events", json=body)
-    assert again.status_code == 201 and again.json() == {"recorded": False, "duplicate": True}
+    assert again.status_code == 201
+    assert again.json() == {"recorded": False, "duplicate": True, "video_uid": video.video_uid}
+    # ...and through the numeric route: same duplicate answer, no video_uid key there.
+    numeric_again = client.post(f"/api/videos/{video.id}/insights/events", json=body)
+    assert numeric_again.status_code == 201 and numeric_again.json() == {"recorded": False, "duplicate": True}
+    # the duplicate never created another row
+    assert db.query(models.VideoInsightEvent).filter_by(
+        video_id=video.id, viewer_id=viewer.id, client_event_id="evt-1").count() == 1
     client.login(owner)
     assert client.get(f"/api/videos/{video.id}/insights").json()["views"] == 1
 
@@ -136,3 +145,34 @@ def test_retention_returns_latest_100_in_stable_order_with_sql_aggregates(client
     assert r["average_progress_percent"] == round(sum(i % 100 for i in range(120)) / 120, 2)
     pcts = [it["progress_percent"] for it in r["items"]]
     assert pcts == [float(i % 100) for i in range(20, 120)]        # latest 100, oldest first
+
+
+# ------------------------------------------- video_uid round trip (video screen)
+
+def test_video_uid_from_detail_drives_views_apis(client, scene, make_user):
+    owner, viewer, video = scene
+    client.login(viewer)
+    detail = client.get(f"/api/videos/uid/{video.video_uid}")
+    assert detail.status_code == 200, detail.text
+    uid = detail.json()["video_uid"]
+    assert uid == video.video_uid and detail.json()["views_count"] == 0
+
+    r = client.post(f"/api/videos/uid/{uid}/insights/events",
+                    json={"event_type": "view", "source": "feed", "watched_seconds": 4})
+    assert r.status_code == 201, r.text
+    assert r.json()["video_uid"] == uid and r.json()["video_id"] == video.id
+
+    # public count on the video screen, for anyone who can see the video
+    assert client.get(f"/api/videos/uid/{uid}").json()["views_count"] == 1
+    numeric = client.get(f"/api/videos/{video.id}").json()
+    assert numeric["video_uid"] == uid and numeric["views_count"] == 1
+
+    client.login(owner)
+    views = client.get(f"/api/videos/uid/{uid}/insights/views").json()
+    assert views["total_views"] == 1 and views["video_uid"] == uid and views["video_id"] == video.id
+    for suffix in SUFFIXES:
+        body = client.get(f"/api/videos/uid/{uid}{suffix}").json()
+        assert body["video_uid"] == uid, suffix
+    # numeric routes are unchanged (no video_uid key added)
+    assert "video_uid" not in client.get(f"/api/videos/{video.id}/insights/views").json()
+    assert client.get(f"/api/videos/uid/{uid}").json()["views_count"] == 1

@@ -9,6 +9,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models
@@ -135,6 +136,14 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
     saves_count = None
     if db is not None and not save_count_hidden:
         saves_count = db.query(models.VideoSavedItem).filter_by(video_id=row.id).count()
+    # Public view count for the video screen: the same "view" events that
+    # POST /api/videos/uid/{video_uid}/insights/events records and the
+    # owner's .../insights/views reports as total_views.
+    views_count = (
+        db.query(func.count(models.VideoInsightEvent.id))
+        .filter(models.VideoInsightEvent.video_id == row.id, models.VideoInsightEvent.event_type == "view")
+        .scalar() or 0
+    ) if db is not None else None
     return {
         "id": row.id, "video_uid": row.video_uid, "upload_status": row.upload_status,
         "upload_progress": row.upload_progress, "user_id": row.user_id, "title": row.title,
@@ -152,6 +161,7 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
             if row.location_latitude is not None or row.location_longitude is not None else None
         ),
         "category": row.category, "tags": row.tags or [],
+        "views_count": views_count,
         "share_count": None,
         "share_count_hidden": share_count_hidden,
         "saved_count": saves_count,

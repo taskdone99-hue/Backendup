@@ -149,6 +149,7 @@ def search_creator_content(
 
             items.append({
                 "id": post.id,
+                "post_uid": post.post_uid,
                 "content_type": "post",
                 "title": None,
                 "caption": post.caption,

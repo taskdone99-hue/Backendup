@@ -116,7 +116,8 @@ def test_remix_info_for_owner_and_viewer(client, db, make_user, make_reel):
     assert body["reel_uid"] == original.video_uid
     assert body["can_remix"] is True and body["reason"] is None
     assert body["remix_count"] == 1 and body["is_remix"] is False
-    assert set(body["remix_options"]) == {"layouts", "speeds", "filters"}
+    assert {"layouts", "speeds", "filters", "max_duration_seconds", "default_layout"} <= set(body["remix_options"])
+    assert body["remix_settings"] is None  # not a remix
 
     r = client.get(f"/api/reels/uid/{remix.video_uid}/remix-info")
     assert r.json()["is_remix"] is True
@@ -426,3 +427,75 @@ def test_global_comments_respect_reel_comments_off(client, db, make_user, make_r
     client.login(fan)
     r = client.post(f"/api/comments/reel/uid/{reel.video_uid}", json={"content": "x"})
     assert r.status_code == 403
+
+# ================================================== post_uid in responses
+
+@pytest.fixture()
+def fake_post_upload(monkeypatch):
+    from app.routers import content_routes
+    monkeypatch.setattr(content_routes, "save_upload_file",
+                        lambda f, folder, allow_video=False: (f"/static/{folder}/fake.jpg", "image"))
+
+
+def test_create_post_returns_post_uid_that_works_everywhere(client, db, make_user, fake_post_upload):
+    owner = make_user("create_owner")
+    viewer = make_user("create_viewer")
+    client.login(owner)
+    r = client.post("/api/posts", files={"file": ("a.jpg", b"x", "image/jpeg")}, data={"caption": "uid post"})
+    assert r.status_code == 201, r.text
+    created = r.json()
+    uid = created["post_uid"]
+    assert uid and isinstance(created["id"], int)          # numeric id kept
+    assert db.get(models.Post, created["id"]).post_uid == uid
+
+    # same UID in detail (numeric + UID) and listings
+    assert client.get(f"/api/posts/{created['id']}").json()["post_uid"] == uid
+    assert client.get(f"/api/posts/uid/{uid}").json()["id"] == created["id"]
+    listed = client.get(f"/api/users/{owner.id}/posts").json()["items"]
+    assert [p["post_uid"] for p in listed if p["id"] == created["id"]] == [uid]
+
+    # the returned UID drives Post Insights
+    client.login(viewer)
+    assert client.post(f"/api/posts/uid/{uid}/insights/events", json={"event_type": "view"}).status_code == 201
+    client.login(owner)
+    overview = client.get(f"/api/posts/uid/{uid}/insights").json()
+    assert overview["post_uid"] == uid and overview["views"] == 1 and overview["reach"] == 1
+
+
+def test_explore_posts_carry_post_uid(client, make_user, make_post):
+    owner = make_user("explore_owner")
+    post = make_post(owner, caption="explore me")
+    client.login(make_user("explore_viewer"))
+    r = client.get("/api/explore/search", params={"tab": "posts", "sort": "latest"})
+    assert r.status_code == 200, r.text
+    items = r.json()["posts"]["items"]
+    assert [i["post_uid"] for i in items if i["id"] == post.id] == [post.post_uid]
+
+
+# ============================================== comment items carry UIDs
+
+def test_comment_items_carry_content_uids(client, make_user, make_post, make_reel):
+    owner = make_user("cu_owner")
+    fan = make_user("cu_fan")
+    post = make_post(owner)
+    reel = make_reel(owner, video_uid=str(uuid.uuid4()))
+    client.login(fan)
+
+    pc = client.post(f"/api/comments/post/uid/{post.post_uid}", json={"content": "on post"}).json()
+    assert (pc["post_uid"], pc["reel_uid"]) == (post.post_uid, None)
+    rc = client.post(f"/api/comments/reel/uid/{reel.video_uid}", json={"content": "on reel"}).json()
+    assert (rc["post_uid"], rc["reel_uid"]) == (None, reel.video_uid)
+
+    listed = client.get(f"/api/comments/reel/uid/{reel.video_uid}").json()["items"]
+    assert listed[0]["reel_uid"] == reel.video_uid
+    numeric = client.get(f"/api/posts/{post.id}/comments").json()["items"]
+    assert numeric[0]["post_uid"] == post.post_uid
+
+    # a reply (numeric comment id API) also tells the client which content it's on
+    reply = client.post(f"/api/comments/{pc['id']}/reply", json={"content": "reply"})
+    assert reply.status_code == 201, reply.text
+    assert reply.json()["post_uid"] == post.post_uid
+
+    # and the UID from a comment item is accepted by the follow-up APIs
+    assert client.delete(f"/api/comments/post/uid/{pc['post_uid']}/{pc['id']}").status_code == 200
+    assert client.delete(f"/api/comments/reel/uid/{rc['reel_uid']}/{rc['id']}").status_code == 200

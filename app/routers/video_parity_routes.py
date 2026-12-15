@@ -31,6 +31,15 @@ def _video_by_uid(db: Session, video_uid: str):
         raise HTTPException(404, "Video not found")
     return row
 
+def _with_video_uid(result, video):
+    """UID aliases echo the video's public UID next to the numeric
+    `video_id` (additive), so the video screen can keep using one UID for
+    events, views and insights."""
+    if isinstance(result, dict):
+        result = {**result, "video_uid": video.video_uid}
+    return result
+
+
 def _owned(db: Session, video_id: int, user):
     row = _video(db, video_id)
     if row.user_id != user.id:
@@ -603,88 +612,88 @@ def video_audience_gender(video_id: int, db: Session = Depends(get_db), user=Dep
 @router.post("/api/videos/uid/{video_uid}/insights/events", status_code=201)
 def record_video_insight_by_uid(video_uid: str, payload: VideoInsightIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return record_video_insight(video.id, payload, db, user)
+    return _with_video_uid(record_video_insight(video.id, payload, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights")
 def video_insights_by_uid(video_uid: str, period: Literal["12h", "24h", "7d", "30d", "6m", "1y", "lifetime"] = "lifetime", db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insights(video.id, period, db, user)
+    return _with_video_uid(video_insights(video.id, period, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights/engagement")
 def video_insight_engagement_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insight_engagement(video.id, db, user)
+    return _with_video_uid(video_insight_engagement(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights/reach")
 def video_insight_reach_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insight_reach(video.id, db, user)
+    return _with_video_uid(video_insight_reach(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights/views")
 def video_insight_views_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insight_views(video.id, db, user)
+    return _with_video_uid(video_insight_views(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights/interactions")
 def video_insight_interactions_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insight_interactions(video.id, db, user)
+    return _with_video_uid(video_insight_interactions(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights/timeline")
 def video_insight_timeline_by_uid(video_uid: str, period: Literal["12h", "24h", "7d", "30d", "6m", "1y", "lifetime"] = "30d", db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insight_timeline(video.id, period, db, user)
+    return _with_video_uid(video_insight_timeline(video.id, period, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights/impact-rates")
 def video_insight_impact_rates_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insight_impact_rates(video.id, db, user)
+    return _with_video_uid(video_insight_impact_rates(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights/retention")
 def video_insight_retention_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insight_retention(video.id, db, user)
+    return _with_video_uid(video_insight_retention(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/insights/sources")
 def video_insight_sources_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_insight_sources(video.id, db, user)
+    return _with_video_uid(video_insight_sources(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/audience")
 def video_audience_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_audience(video.id, db, user)
+    return _with_video_uid(video_audience(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/audience/viewers")
 def video_audience_viewers_by_uid(video_uid: str, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_audience_viewers(video.id, limit, offset, db, user)
+    return _with_video_uid(video_audience_viewers(video.id, limit, offset, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/audience/age")
 def video_audience_age_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_audience_age(video.id, db, user)
+    return _with_video_uid(video_audience_age(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/audience/countries")
 def video_audience_countries_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_audience_countries(video.id, db, user)
+    return _with_video_uid(video_audience_countries(video.id, db, user), video)
 
 
 @router.get("/api/videos/uid/{video_uid}/audience/gender")
 def video_audience_gender_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video_by_uid(db, video_uid)
-    return video_audience_gender(video.id, db, user)
+    return _with_video_uid(video_audience_gender(video.id, db, user), video)

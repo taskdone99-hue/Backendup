@@ -1022,6 +1022,15 @@ class ReelUpdate(BaseModel):
     remixing_enabled: bool | None = None
     downloads_enabled: bool | None = None
 
+    # Remix screen fields (remix reels only; ignored on other reels). Same
+    # names and rules as POST .../audio-remix; null resets to the default.
+    layout: str | None = None
+    speed: float | None = None
+    filter: str | None = None
+    seconds: float | None = None
+    max_duration_seconds: int | None = None
+    audio_start_seconds: float | None = None
+
     @field_validator("title")
     @classmethod
     def title_not_blank(cls, value):
@@ -1435,6 +1444,8 @@ class ReelDetailOut(ReelOut):
     remix_speed: float | None = None
     remix_filter: str | None = None
     audio_start_seconds: float | None = None
+    remix_seconds: float | None = None               # Remix screen `seconds`
+    remix_max_duration_seconds: int | None = None    # Remix screen `max_duration_seconds`
     # Filled by GET /api/audio/{id}/reels (null elsewhere)
     plays_count: int | None = None
     is_original_audio: bool = False  # the reel the sound came from (ORIGINAL tile)
@@ -1785,6 +1796,11 @@ class CommentOut(BaseModel):
     id: int
     post_id: int | None = None
     reel_id: int | None = None
+    # Additive: UID of the post/reel this comment belongs to, for the
+    # /api/posts/uid/..., /api/reels/uid/... and /api/comments/{type}/uid/...
+    # APIs. Exactly one is set (the other is null), mirroring post_id/reel_id.
+    post_uid: str | None = None
+    reel_uid: str | None = None
     user_id: int
     user: UserSummaryOut | None = None
     parent_id: int | None
@@ -2502,6 +2518,7 @@ class SharedPostOut(BaseModel):
     private/blocked author, both come back unavailable). Full detail is
     GET /api/posts/{post_id}."""
     post_id: int
+    post_uid: str | None = None  # additive: use with the /api/posts/uid/... APIs
     is_available: bool = True
     media_url: str | None = None
     media_type: MediaType | None = None
@@ -4347,6 +4364,7 @@ class ExploreMediaItemOut(BaseModel):
 class ExplorePostOut(BaseModel):
     content_type: str = "post"
     id: int
+    post_uid: str | None = None  # additive: use with the /api/posts/uid/... APIs
     media_url: str | None = None      # cover (first item)
     media_type: str | None = None
     media_count: int = 1

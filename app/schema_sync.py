@@ -76,6 +76,9 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("remix_speed", "FLOAT NULL"),
         ("remix_filter", "VARCHAR(20) NULL"),
         ("audio_start_seconds", "FLOAT NULL"),
+        # Remix screen `seconds` / `max_duration_seconds`.
+        ("remix_seconds", "FLOAT NULL"),
+        ("remix_max_duration_seconds", "INTEGER NULL"),
     ],
     "video_comments": [
         ("media_url", "VARCHAR(1000) NULL"),
