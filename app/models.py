@@ -930,8 +930,19 @@ class ReelDraft(Base):
     remixing_enabled = Column(Boolean, nullable=False, default=True, server_default=expression.true())
     downloads_enabled = Column(Boolean, nullable=False, default=True, server_default=expression.true())
     editor_state = Column(JSON(none_as_null=True), nullable=True)
+    # ---- Share Reel screen (additive, all nullable; added on existing DBs by
+    # app/schema_sync.py). Copied onto the reel by POST /api/videos/drafts/{id}/publish.
+    hashtags = Column(JSON, nullable=True)
+    tag_user_ids = Column(JSON, nullable=True)        # tagged people (user ids)
+    location_name = Column(String(150), nullable=True)
+    location_id = Column(Integer, nullable=True)      # locations.id (validated in the route)
+    scheduled_at = Column(DateTime, nullable=True)    # naive UTC, like Reel.scheduled_at
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    @property
+    def schedule_enabled(self) -> bool:
+        return self.scheduled_at is not None
 
 
 class ReelCollaborator(Base):

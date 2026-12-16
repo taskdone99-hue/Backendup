@@ -9,6 +9,8 @@ python-multipart==0.0.9
 phonenumbers==8.13.45
 bcrypt==4.2.0
 requests==2.32.3
+# Imported at startup by app/services/media_service.py (thumbnails, image checks).
+Pillow>=10.4
 
 # Testing
 pytest==8.3.3

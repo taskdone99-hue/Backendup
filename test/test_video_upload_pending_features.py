@@ -91,6 +91,92 @@ def test_reel_draft_is_private_until_published(client, make_user, monkeypatch):
     assert client.get("/api/videos/drafts").json() == []
 
 
+# ---------------------------------------------------------------- Share Reel fields on drafts
+
+def _fake_draft_media(monkeypatch):
+    monkeypatch.setattr(video_routes, "save_upload_file", lambda *args, **kwargs: ("/static/reels/share.mp4", "video"))
+    monkeypatch.setattr(video_routes, "generate_video_thumbnail", lambda *args, **kwargs: "/static/thumbnails/share.jpg")
+
+
+def test_reel_draft_share_fields_save_edit_and_publish(client, db, make_user, monkeypatch):
+    from app import models
+    owner, friend = make_user("share_owner"), make_user("share_friend")
+    loc = models.Location(name="Marine Drive", city="Mumbai", country="India")
+    db.add(loc)
+    db.commit()
+    client.login(owner)
+    _fake_draft_media(monkeypatch)
+
+    created = client.post(
+        "/api/videos/drafts/upload",
+        data={"title": "Sunset", "description": "Evening walk #sea", "hashtags": "#Sea, sunset",
+              "tagged_people": f"[{friend.id}]", "location_id": str(loc.id),
+              "scheduled_at": "2030-01-01T15:30:00+05:30", "audience": "followers", "age_restriction": "18+"},
+        files={"file": ("d.mp4", b"x", "video/mp4")},
+    )
+    assert created.status_code == 201, created.text
+    d = created.json()
+    assert d["hashtags"] == ["Sea", "sunset"]
+    assert d["tag_user_ids"] == [friend.id]
+    assert d["location_id"] == loc.id and d["location_name"] == "Marine Drive"
+    assert d["schedule_enabled"] is True and d["scheduled_at"].startswith("2030-01-01T10:00:00")
+    assert d["audience"] == "followers" and d["age_restriction"] == "18_plus"
+
+    edited = client.put(f"/api/videos/drafts/{d['id']}", json={
+        "title": "Sunset at the sea", "hashtags": ["sea", "goa"], "location_id": None,
+        "location_name": "Goa", "scheduled_at": None})
+    assert edited.status_code == 200, edited.text
+    e = edited.json()
+    assert e["hashtags"] == ["sea", "goa"] and e["location_id"] is None and e["location_name"] == "Goa"
+    assert e["schedule_enabled"] is False and e["scheduled_at"] is None
+    assert e["tag_user_ids"] == [friend.id]  # untouched
+
+    published = client.post(f"/api/videos/drafts/{d['id']}/publish")
+    assert published.status_code == 201, published.text
+    reel = published.json()["reel"]
+    assert reel["title"] == "Sunset at the sea"
+    assert reel["hashtags"] == ["sea", "goa"]
+    assert reel["location_name"] == "Goa"
+    assert [t["id"] for t in reel["tags"]] == [friend.id]
+    assert reel["schedule_enabled"] is False
+
+
+def test_reel_draft_publish_keeps_future_schedule(client, make_user, monkeypatch):
+    client.login(make_user("share_sched"))
+    _fake_draft_media(monkeypatch)
+    d = client.post("/api/videos/drafts/upload",
+                    data={"title": "Later", "scheduled_at": "2031-06-01T09:00:00Z"},
+                    files={"file": ("d.mp4", b"x", "video/mp4")}).json()
+    reel = client.post(f"/api/videos/drafts/{d['id']}/publish").json()["reel"]
+    assert reel["schedule_enabled"] is True and reel["scheduled_at"].startswith("2031-06-01T09:00:00")
+
+
+@pytest.mark.parametrize("data, status, message", [
+    ({"scheduled_at": "2001-01-01T00:00:00Z"}, 400, "future"),
+    ({"scheduled_at": "tomorrow"}, 400, "ISO 8601"),
+    ({"tagged_people": "[999999]"}, 404, "not found"),
+    ({"location_id": "999999"}, 404, "Location"),
+    ({"hashtags": ",".join(f"t{i}" for i in range(31))}, 400, "30 hashtags"),
+    ({"description": "x" * 2201}, 400, ""),
+])
+def test_reel_draft_share_fields_validation(client, make_user, monkeypatch, data, status, message):
+    client.login(make_user("share_bad"))
+    _fake_draft_media(monkeypatch)
+    r = client.post("/api/videos/drafts/upload", data={"title": "t", **data},
+                    files={"file": ("d.mp4", b"x", "video/mp4")})
+    assert r.status_code == status, r.text
+    assert message in r.json()["message"]
+    assert client.get("/api/videos/drafts").json() == []
+
+
+def test_reel_initiate_rejects_overlong_title_and_caption(client, make_user):
+    client.login(make_user("share_init"))
+    assert client.post("/api/reels/initiate", data={"title": "x" * 151}).status_code == 422
+    assert client.post("/api/reels/initiate", data={"caption": "x" * 2201}).status_code == 422
+    ok = client.post("/api/reels/initiate", data={"title": "x" * 100, "caption": "x" * 2200})
+    assert ok.status_code == 201, ok.text
+
+
 # ---------------------------------------------------------------- regressions (QA 2026-12-12)
 
 _VTT = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n"

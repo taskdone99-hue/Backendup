@@ -155,17 +155,31 @@ def compute_waveform(public_url: str, bars: int = WAVEFORM_BARS) -> list[float] 
         return None
     if not raw:
         return None
-    import numpy as np
+    # Standard library only: numpy is not in requirements.txt, and importing
+    # it here made the Remix action and GET /api/audio/{id} fail with 500 on
+    # servers without it. Same result as the previous numpy version.
+    import sys
+    from array import array
 
-    samples = np.abs(np.frombuffer(raw[: len(raw) // 2 * 2], dtype=np.int16).astype(np.float32))
-    if samples.size == 0:
+    samples = array("h")
+    samples.frombytes(raw[: len(raw) // 2 * 2])
+    if sys.byteorder == "big":
+        samples.byteswap()  # ffmpeg s16le is little-endian
+    n = len(samples)
+    if n == 0:
         return None
-    chunks = np.array_split(samples, bars)
-    peaks = np.array([c.max() if c.size else 0.0 for c in chunks])
-    top = peaks.max()
+    # Same split as numpy.array_split: the first n % bars chunks get one extra sample.
+    base, extra = divmod(n, bars)
+    peaks, start = [], 0
+    for i in range(bars):
+        size = base + (1 if i < extra else 0)
+        chunk = samples[start:start + size]
+        start += size
+        peaks.append(float(max(max(chunk), -min(chunk))) if size else 0.0)
+    top = max(peaks)
     if top <= 0:
         return [0.0] * bars
-    return [round(float(p / top), 3) for p in peaks]
+    return [round(p / top, 3) for p in peaks]
 
 
 def ensure_audio_media_info(db: Session, audio: models.Audio) -> list[float] | None:

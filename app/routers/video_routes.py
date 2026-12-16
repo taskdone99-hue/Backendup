@@ -32,11 +32,14 @@ that module's docstring for how to swap it for a real S3 `put_object` call
 in production — nothing in the routes below needs to change either way).
 """
 
+from datetime import datetime
 from pathlib import Path
 import re
 import uuid
+from types import SimpleNamespace
 
 from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request, UploadFile, status
+from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
 from app.services.video_settings_service import normalize_age_restriction
@@ -96,7 +99,7 @@ def _get_owned_video_or_404(
     return video
 
 
-from app.routers.content_routes import _to_reel_detail
+from app.routers.content_routes import _to_reel_detail, _apply_reel_updates
 
 
 @router.get("/audience-options")
@@ -832,6 +835,75 @@ def _get_owned_draft_or_404(db: Session, draft_id: int, current_user: models.Use
     return draft
 
 
+def _apply_draft_share_fields(db: Session, draft: models.ReelDraft, current_user: models.User, values: dict) -> None:
+    """Share Reel fields on a draft: hashtags, tagged people, location, scheduled_at.
+    Only keys present in `values` change; None / [] clears. Same rules as
+    POST /api/reels/initiate (tag permissions) and the reel schedule API."""
+    if "hashtags" in values:
+        draft.hashtags = values["hashtags"] or None
+    if "tag_user_ids" in values:
+        ids = list(dict.fromkeys(values["tag_user_ids"] or []))
+        if ids:
+            # 404 unknown users / 403 not allowed to tag them — before saving.
+            from app.services import tag_service
+            tag_service.assert_can_tag(db, current_user, "reel",
+                                       SimpleNamespace(user=current_user, visibility="public"), ids)
+        draft.tag_user_ids = ids or None
+    if "location_id" in values and values["location_id"] is not None:
+        loc = db.get(models.Location, values["location_id"])
+        if loc is None:
+            raise HTTPException(status_code=404, detail=f"Location {values['location_id']} not found")
+        draft.location_id = loc.id
+        draft.location_name = loc.name
+    elif "location_id" in values or "location_name" in values:
+        name = (values.get("location_name") or "").strip()
+        draft.location_id = None
+        draft.location_name = name or None
+    if "scheduled_at" in values:
+        when = values["scheduled_at"]
+        if when is None:
+            draft.scheduled_at = None
+        else:
+            try:
+                in_the_past = vss.as_utc(when) <= vss.utcnow()
+                stored = vss.to_storage_utc(when)
+            except (OverflowError, ValueError):
+                raise HTTPException(status_code=400, detail="scheduled_at is out of range")
+            if in_the_past:
+                raise HTTPException(status_code=400, detail="scheduled_at must be in the future")
+            draft.scheduled_at = stored
+
+
+def _draft_share_form_values(hashtags, tagged_people, location_name, location_id, scheduled_at) -> dict:
+    """Multipart form -> values for _apply_draft_share_fields (lists accept a
+    JSON array or comma-separated text, like POST /api/reels/initiate)."""
+    from app.routers.upload_lifecycle_routes import _parse_form_list
+    values: dict = {}
+    try:
+        if hashtags not in (None, ""):
+            values["hashtags"] = schemas.ReelUpdate.normalize_hashtags(_parse_form_list(hashtags, "hashtags"))
+        if tagged_people not in (None, ""):
+            ids = _parse_form_list(tagged_people, "tagged_people", numeric=True)
+            if len(ids) > 20:
+                raise HTTPException(400, "A maximum of 20 tagged people is allowed")
+            values["tag_user_ids"] = ids
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except HTTPException as exc:
+        raise HTTPException(status_code=400, detail=exc.detail)
+    if location_id is not None:
+        values["location_id"] = location_id
+    if location_name not in (None, ""):
+        values["location_name"] = location_name
+    if scheduled_at not in (None, ""):
+        try:
+            values["scheduled_at"] = TypeAdapter(datetime).validate_python(scheduled_at)
+        except ValidationError:
+            raise HTTPException(status_code=400,
+                                detail="scheduled_at must be an ISO 8601 date-time, e.g. 2030-01-01T10:00:00Z")
+    return values
+
+
 _CAPTION_CUE_RE = re.compile(r"\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}\s*-->\s*\d{1,2}:\d{2}(?::\d{2})?[.,]\d{3}")
 
 
@@ -959,10 +1031,16 @@ def create_reel_draft(
     remixing_enabled: bool = Form(default=True),
     downloads_enabled: bool = Form(default=True),
     editor_state: str | None = Form(default=None, description=editor_state_service.EDITOR_STATE_FORM_DESCRIPTION),
+    hashtags: str | None = Form(default=None, description="JSON array or comma-separated, max 30"),
+    tagged_people: str | None = Form(default=None, description="User ids: JSON array or comma-separated, max 20"),
+    location_name: str | None = Form(default=None, max_length=150),
+    location_id: int | None = Form(default=None, ge=1, description="A saved location; overrides location_name"),
+    scheduled_at: str | None = Form(default=None, description="ISO 8601, future; no offset = UTC"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
+    share_values = _draft_share_form_values(hashtags, tagged_people, location_name, location_id, scheduled_at)
     if audience not in {"everyone", "followers", "close_friends"}:
         raise HTTPException(status_code=400, detail="audience must be everyone, followers or close_friends")
     age_restriction = normalize_age_restriction(age_restriction)
@@ -970,17 +1048,21 @@ def create_reel_draft(
         raise HTTPException(status_code=400, detail="age_restriction must be 18_plus (18+) or below_18 (All ages)")
     if visibility not in {"public", "private", "members"}:
         raise HTTPException(status_code=400, detail="visibility must be public, private or members")
-    video_url, kind = save_upload_file(file, "reels", allow_video=True)
-    if kind != "video":
-        raise HTTPException(status_code=400, detail="File must be a video")
     draft = models.ReelDraft(
-        user_id=current_user.id, video_url=video_url, thumbnail_url=generate_video_thumbnail(video_url),
+        user_id=current_user.id,
         title=title, caption=description, language=language, ai_generated=ai_generated, audience=audience,
         age_restriction=age_restriction, visibility=visibility, comments_enabled=comments_enabled,
         hide_like_count=hide_like_count, hide_comments=hide_comments,
         remixing_enabled=remixing_enabled, downloads_enabled=downloads_enabled,
         editor_state=parsed_editor_state,
     )
+    # Validate share fields before the file is stored (nothing saved on a 4xx).
+    _apply_draft_share_fields(db, draft, current_user, share_values)
+    video_url, kind = save_upload_file(file, "reels", allow_video=True)
+    if kind != "video":
+        raise HTTPException(status_code=400, detail="File must be a video")
+    draft.video_url = video_url
+    draft.thumbnail_url = generate_video_thumbnail(video_url)
     db.add(draft)
     db.commit()
     db.refresh(draft)
@@ -1016,6 +1098,8 @@ def update_reel_draft(
 ):
     draft = _get_owned_draft_or_404(db, draft_id, current_user)
     values = payload.model_dump(exclude_unset=True)
+    share_keys = ("hashtags", "tag_user_ids", "location_name", "location_id", "scheduled_at")
+    _apply_draft_share_fields(db, draft, current_user, {k: values.pop(k) for k in share_keys if k in values})
     for key, value in values.items():
         target = "caption" if key == "description" else key
         if target in {"audience", "age_restriction", "visibility"} and value is not None:
@@ -1054,10 +1138,30 @@ def publish_reel_draft(draft_id: int, db: Session = Depends(get_db), current_use
     )
     db.add(reel)
     db.flush()
+    # Share Reel fields go through the same code as the Edit Info screen
+    # (PUT /api/reels/{id}): hashtag registration, tag permissions, locations.
+    share_updates: dict = {}
+    if draft.hashtags:
+        share_updates["hashtags"] = list(draft.hashtags)
+    if draft.tag_user_ids:
+        share_updates["tag_user_ids"] = list(draft.tag_user_ids)
+    if draft.location_id:
+        share_updates["location_id"] = draft.location_id
+    elif draft.location_name:
+        share_updates["location"] = {"name": draft.location_name}
+    new_tags = _apply_reel_updates(db, reel, share_updates, current_user) if share_updates else []
+    # A schedule still in the future goes on the reel (hidden until then);
+    # one that has already passed publishes now.
+    if draft.scheduled_at is not None and vss.as_utc(draft.scheduled_at) > vss.utcnow():
+        reel.schedule_enabled = True
+        reel.scheduled_at = draft.scheduled_at
     draft_id_value = draft.id
     db.delete(draft)
     db.commit()
     db.refresh(reel)
+    if new_tags:
+        from app.services import tag_service
+        tag_service.notify_new_tags_sync(db, "reel", reel.id, current_user, new_tags)
     return schemas.ReelDraftPublishResponse(message="Draft published", draft_id=draft_id_value, reel=_to_reel_detail(db, reel, current_user.id))
 
 

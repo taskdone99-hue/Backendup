@@ -1,4 +1,3 @@
-
 """Stable-ID upload lifecycle endpoints for separate Reel and Video records."""
 import json
 import uuid
@@ -84,6 +83,12 @@ def _init(
     db, model, user, title=None, caption=None, location=None,
     tagged_people=None, hashtags=None, age_restriction=None,
 ):
+    # Same limits as the other reel endpoints: title column is VARCHAR(150),
+    # captions max 2,200 characters (Share Reel screen).
+    if title is not None and len(title) > 150:
+        raise HTTPException(422, "title must be at most 150 characters")
+    if caption is not None and len(caption) > 2200:
+        raise HTTPException(422, "caption must be at most 2200 characters")
     tagged_ids = _parse_form_list(tagged_people, "tagged_people", numeric=True)
     hashtag_names = _parse_form_list(hashtags, "hashtags", lower=True)
 

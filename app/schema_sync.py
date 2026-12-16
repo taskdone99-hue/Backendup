@@ -80,6 +80,14 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("remix_seconds", "FLOAT NULL"),
         ("remix_max_duration_seconds", "INTEGER NULL"),
     ],
+    # Share Reel screen on drafts: hashtags, tagged people, location, schedule.
+    "reel_drafts": [
+        ("hashtags", "JSON NULL"),
+        ("tag_user_ids", "JSON NULL"),
+        ("location_name", "VARCHAR(150) NULL"),
+        ("location_id", "INTEGER NULL"),
+        ("scheduled_at", "DATETIME NULL"),
+    ],
     "video_comments": [
         ("media_url", "VARCHAR(1000) NULL"),
         ("media_type", "VARCHAR(20) NULL"),

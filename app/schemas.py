@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import os
 import re
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Annotated, Any, Literal
 
 import phonenumbers
@@ -3944,10 +3944,30 @@ class ReelDraftOut(BaseModel):
     remixing_enabled: bool = True
     downloads_enabled: bool = True
     editor_state: dict[str, Any] | None = None
+    # Share Reel screen (additive)
+    hashtags: list[str] = Field(default_factory=list)
+    tag_user_ids: list[int] = Field(default_factory=list)
+    location_name: str | None = None
+    location_id: int | None = None
+    schedule_enabled: bool = False
+    scheduled_at: datetime | None = Field(default=None, description="UTC. Null = publish immediately.")
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
     model_config = {"from_attributes": True}
+
+    @field_validator("hashtags", "tag_user_ids", mode="before")
+    @classmethod
+    def _null_list_as_empty(cls, value):
+        return [] if value is None else value
+
+    @field_validator("scheduled_at", mode="before")
+    @classmethod
+    def _naive_scheduled_at_is_utc(cls, value):
+        # Stored naive UTC (see video_settings_service.to_storage_utc).
+        if isinstance(value, datetime) and value.tzinfo is None:
+            return value.replace(tzinfo=timezone.utc)
+        return value
 
 
 class ReelDraftUpdate(BaseModel):
@@ -3964,6 +3984,19 @@ class ReelDraftUpdate(BaseModel):
     remixing_enabled: bool | None = None
     downloads_enabled: bool | None = None
     editor_state: dict[str, Any] | None = None
+    # Share Reel screen (additive). null / [] clears.
+    hashtags: list[str] | None = Field(default=None, max_length=30)
+    tag_user_ids: list[int] | None = Field(default=None, max_length=20)
+    location_name: str | None = Field(default=None, max_length=150)
+    location_id: int | None = Field(default=None, ge=1)
+    scheduled_at: datetime | None = Field(
+        default=None, description="ISO 8601, future; no offset = UTC. null = publish immediately."
+    )
+
+    @field_validator("hashtags")
+    @classmethod
+    def normalize_draft_hashtags(cls, values):
+        return ReelUpdate.normalize_hashtags(values)
 
     @model_validator(mode="after")
     def reject_null_for_required_settings(self):
