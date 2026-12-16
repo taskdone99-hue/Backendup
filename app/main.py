@@ -80,7 +80,31 @@ sync_schema(engine)
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 os.makedirs(STATIC_DIR, exist_ok=True)
 
-app = FastAPI(title="Phone OTP Auth API")
+_INSIGHTS_TAGS = [
+    {
+        "name": "Post Insights",
+        "description": (
+            "Owner-only post analytics. Every endpoint exists twice with the same response: "
+            "by numeric id `/api/posts/{post_id}/...` and by UID `/api/posts/uid/{post_uid}/...`. "
+            "Both bodies carry `post_id` and `post_uid`. `period`: 12h, 24h, 7d, 30d, 6m, 1y, lifetime. "
+            "Viewers record views with `POST .../insights/events` (the owner's own views are refused). "
+            "Errors: 401 no token, 403 not the owner, 404 unknown id/UID; validation errors are 400 "
+            "on the id routes and 422 on the UID routes."
+        ),
+    },
+    {
+        "name": "Video Insights",
+        "description": (
+            "Owner-only long-video analytics. Every endpoint exists twice with the same response: "
+            "by numeric id `/api/videos/{video_id}/...` and by UID `/api/videos/uid/{video_uid}/...`. "
+            "Both bodies carry `video_id` and `video_uid`. `period`: 12h, 24h, 7d, 30d, 6m, 1y, lifetime. "
+            "A repeated `client_event_id` is counted once, whichever route it is sent to. "
+            "Errors: 401 no token, 403 not the owner, 404 unknown id/UID, 400 validation."
+        ),
+    },
+]
+
+app = FastAPI(title="Phone OTP Auth API", openapi_tags=_INSIGHTS_TAGS)
 
 
 @app.on_event("startup")

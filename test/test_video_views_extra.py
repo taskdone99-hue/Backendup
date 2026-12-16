@@ -92,14 +92,15 @@ def test_duplicate_client_event_id_is_idempotent_and_not_500(client, db, scene):
     client.login(viewer)
     body = {"event_type": "view", "client_event_id": "evt-1"}
     assert client.post(f"/api/videos/{video.id}/insights/events", json=body).json()["recorded"] is True
-    # Same event again through the UID route: still a duplicate, and the UID
-    # route echoes the video's UID (additive key on every UID response).
+    # Same event again through the UID route: still a duplicate. ID and UID
+    # routes give the same answer (both ids).
+    duplicate = {"recorded": False, "duplicate": True, "video_id": video.id, "video_uid": video.video_uid}
     again = client.post(f"/api/videos/uid/{video.video_uid}/insights/events", json=body)
     assert again.status_code == 201
-    assert again.json() == {"recorded": False, "duplicate": True, "video_uid": video.video_uid}
-    # ...and through the numeric route: same duplicate answer, no video_uid key there.
+    assert again.json() == duplicate
+    # ...and through the numeric route: the same duplicate answer.
     numeric_again = client.post(f"/api/videos/{video.id}/insights/events", json=body)
-    assert numeric_again.status_code == 201 and numeric_again.json() == {"recorded": False, "duplicate": True}
+    assert numeric_again.status_code == 201 and numeric_again.json() == duplicate
     # the duplicate never created another row
     assert db.query(models.VideoInsightEvent).filter_by(
         video_id=video.id, viewer_id=viewer.id, client_event_id="evt-1").count() == 1
@@ -173,6 +174,6 @@ def test_video_uid_from_detail_drives_views_apis(client, scene, make_user):
     for suffix in SUFFIXES:
         body = client.get(f"/api/videos/uid/{uid}{suffix}").json()
         assert body["video_uid"] == uid, suffix
-    # numeric routes are unchanged (no video_uid key added)
-    assert "video_uid" not in client.get(f"/api/videos/{video.id}/insights/views").json()
+    # numeric and UID insights return the same body (both carry video_id and video_uid)
+    assert client.get(f"/api/videos/{video.id}/insights/views").json() == views
     assert client.get(f"/api/videos/uid/{uid}").json()["views_count"] == 1

@@ -32,9 +32,9 @@ def _video_by_uid(db: Session, video_uid: str):
     return row
 
 def _with_video_uid(result, video):
-    """UID aliases echo the video's public UID next to the numeric
-    `video_id` (additive), so the video screen can keep using one UID for
-    events, views and insights."""
+    """Echo the video's public UID next to the numeric `video_id`. The
+    insights/audience ID handlers already return both, so for those the ID
+    and UID routes give the same body (same keys, order and numbers)."""
     if isinstance(result, dict):
         result = {**result, "video_uid": video.video_uid}
     return result
@@ -448,10 +448,10 @@ def record_video_insight(video_id: int, payload: VideoInsightIn, db: Session = D
         db.rollback()
         # A repeated client_event_id is an idempotent retry, not a second view.
         if payload.client_event_id and _events(db, video_id).filter_by(viewer_id=user.id, client_event_id=payload.client_event_id).first():
-            return {"recorded": False, "duplicate": True}
+            return {"recorded": False, "duplicate": True, "video_id": video_id, "video_uid": video.video_uid}
         raise HTTPException(409, "Could not record analytics event")
     db.refresh(row)
-    return {"recorded": True, "event_id": row.id, "video_id": video_id}
+    return {"recorded": True, "event_id": row.id, "video_id": video_id, "video_uid": video.video_uid}
 
 
 def _insight_data(db, video_id, period):
@@ -476,40 +476,40 @@ def _insight_data(db, video_id, period):
 @router.get("/api/videos/{video_id}/insights")
 def video_insights(video_id: int, period: Literal["12h","24h","7d","30d","6m","1y","lifetime"] = "lifetime",
                    db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user)
-    return _insight_data(db, video_id, period)
+    video = _owned(db, video_id, user)
+    return {"video_id": video_id, "video_uid": video.video_uid, **_insight_data(db, video_id, period)}
 
 
 @router.get("/api/videos/{video_id}/insights/engagement")
 def video_insight_engagement(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user)
+    video = _owned(db, video_id, user)
     d = _insight_data(db, video_id, "lifetime")
     e = d["engagement"]; total = e["likes"] + e["comments"] + e["saves"]
-    return {"video_id": video_id, "total_interactions": total, **e, "shares": None, "reposts": None}
+    return {"video_id": video_id, "video_uid": video.video_uid, "total_interactions": total, **e, "shares": None, "reposts": None}
 
 
 @router.get("/api/videos/{video_id}/insights/reach")
 def video_insight_reach(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
-    return {"video_id": video_id, "total_reach": d["reach"], "unique_accounts_reached": d["reach"], "total_views": d["views"]}
+    video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
+    return {"video_id": video_id, "video_uid": video.video_uid, "total_reach": d["reach"], "unique_accounts_reached": d["reach"], "total_views": d["views"]}
 
 
 @router.get("/api/videos/{video_id}/insights/views")
 def video_insight_views(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
-    return {"video_id": video_id, "total_views": d["views"], "period": "lifetime"}
+    video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
+    return {"video_id": video_id, "video_uid": video.video_uid, "total_views": d["views"], "period": "lifetime"}
 
 
 @router.get("/api/videos/{video_id}/insights/interactions")
 def video_insight_interactions(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
-    return {"video_id": video_id, "engagement": d["engagement"], "availability": d["availability"]}
+    video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
+    return {"video_id": video_id, "video_uid": video.video_uid, "engagement": d["engagement"], "availability": d["availability"]}
 
 
 @router.get("/api/videos/{video_id}/insights/timeline")
 def video_insight_timeline(video_id: int, period: Literal["12h","24h","7d","30d","6m","1y","lifetime"] = "30d",
                            db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user); start = _period_start(period)
+    video = _owned(db, video_id, user); start = _period_start(period)
     q = _events(db, video_id).filter(models.VideoInsightEvent.event_type == "view")
     if start: q = q.filter(models.VideoInsightEvent.created_at >= start)
     rows = q.order_by(models.VideoInsightEvent.created_at.asc()).all()
@@ -517,19 +517,19 @@ def video_insight_timeline(video_id: int, period: Literal["12h","24h","7d","30d"
     for r in rows:
         key = r.created_at.date().isoformat() if r.created_at else "unknown"
         buckets[key] = buckets.get(key, 0) + 1
-    return {"video_id": video_id, "period": period, "items": [{"date": k, "views": v} for k,v in sorted(buckets.items())]}
+    return {"video_id": video_id, "video_uid": video.video_uid, "period": period, "items": [{"date": k, "views": v} for k,v in sorted(buckets.items())]}
 
 
 @router.get("/api/videos/{video_id}/insights/impact-rates")
 def video_insight_impact_rates(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
-    return {"video_id": video_id, "views": d["views"], "reach": d["reach"], "engagement_rate": None,
+    video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
+    return {"video_id": video_id, "video_uid": video.video_uid, "views": d["views"], "reach": d["reach"], "engagement_rate": None,
             "availability": "engagement_rate_not_calculated_without_impression_denominator"}
 
 
 @router.get("/api/videos/{video_id}/insights/retention")
 def video_insight_retention(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user)
+    video = _owned(db, video_id, user)
     base = _events(db, video_id).filter(models.VideoInsightEvent.progress_percent.isnot(None))
     samples, average = base.with_entities(
         func.count(models.VideoInsightEvent.id), func.avg(models.VideoInsightEvent.progress_percent)
@@ -537,23 +537,23 @@ def video_insight_retention(video_id: int, db: Session = Depends(get_db), user=D
     # Latest 100 samples in a stable order (oldest first), aggregated in SQL.
     latest = base.order_by(models.VideoInsightEvent.created_at.desc(), models.VideoInsightEvent.id.desc()).limit(100).all()
     latest.reverse()
-    return {"video_id": video_id, "average_progress_percent": round(float(average), 2) if samples else None,
+    return {"video_id": video_id, "video_uid": video.video_uid, "average_progress_percent": round(float(average), 2) if samples else None,
             "samples": int(samples), "items": [{"progress_percent": r.progress_percent, "watched_seconds": r.watched_seconds, "created_at": r.created_at} for r in latest]}
 
 
 @router.get("/api/videos/{video_id}/insights/sources")
 def video_insight_sources(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user)
+    video = _owned(db, video_id, user)
     rows = _events(db, video_id).filter(models.VideoInsightEvent.event_type == "view").all()
     counts = {}
     for r in rows: counts[r.source or "unknown"] = counts.get(r.source or "unknown", 0) + 1
-    return {"video_id": video_id, "total_views": len(rows), "items": [{"source": k, "views": v} for k,v in sorted(counts.items())]}
+    return {"video_id": video_id, "video_uid": video.video_uid, "total_views": len(rows), "items": [{"source": k, "views": v} for k,v in sorted(counts.items())]}
 
 
 @router.get("/api/videos/{video_id}/audience")
 def video_audience(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user)
-    return {"video_id": video_id, "unique_viewers": _events(db, video_id).filter_by(event_type="view").with_entities(func.count(func.distinct(models.VideoInsightEvent.viewer_id))).scalar() or 0,
+    video = _owned(db, video_id, user)
+    return {"video_id": video_id, "video_uid": video.video_uid, "unique_viewers": _events(db, video_id).filter_by(event_type="view").with_entities(func.count(func.distinct(models.VideoInsightEvent.viewer_id))).scalar() or 0,
             "demographics": {"age": None, "gender": None, "countries": None},
             "availability": {"age": "not_collected", "gender": "not_collected", "countries": "not_collected"}}
 
@@ -567,7 +567,7 @@ def video_audience_viewers(video_id: int, limit: int = Query(20, ge=1, le=100), 
     and could repeat a viewer on later pages when that viewer watched more
     than once. Aggregate to one row per viewer before counting and paging.
     """
-    _owned(db, video_id, user)
+    video = _owned(db, video_id, user)
     q = _events(db, video_id).filter_by(event_type="view")
     viewer_rows = (
         q.with_entities(
@@ -589,22 +589,22 @@ def video_audience_viewers(video_id: int, limit: int = Query(20, ge=1, le=100), 
         {"user_id": row.viewer_id, "last_viewed_at": row.last_viewed_at}
         for row in rows
     ]
-    return {"video_id": video_id, "total": total, "limit": limit, "offset": offset, "items": items}
+    return {"video_id": video_id, "video_uid": video.video_uid, "total": total, "limit": limit, "offset": offset, "items": items}
 
 
 @router.get("/api/videos/{video_id}/audience/age")
 def video_audience_age(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user); return {"video_id": video_id, "available": False, "reason": "Viewer age demographics are not collected"}
+    video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, "available": False, "reason": "Viewer age demographics are not collected"}
 
 
 @router.get("/api/videos/{video_id}/audience/countries")
 def video_audience_countries(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user); return {"video_id": video_id, "available": False, "reason": "Viewer country analytics are not collected"}
+    video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, "available": False, "reason": "Viewer country analytics are not collected"}
 
 
 @router.get("/api/videos/{video_id}/audience/gender")
 def video_audience_gender(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _owned(db, video_id, user); return {"video_id": video_id, "available": False, "reason": "Viewer gender analytics are not collected"}
+    video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, "available": False, "reason": "Viewer gender analytics are not collected"}
 
 
 # UID analytics aliases delegate to the numeric handlers so response formats,

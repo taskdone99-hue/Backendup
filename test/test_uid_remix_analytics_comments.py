@@ -525,8 +525,11 @@ def test_same_post_id_across_create_feed_like_save_share_and_analytics(
                        json={"event_type": "view"}).status_code == 201
 
     base = f"/api/posts/{post_id}"
+    post_uid = db.get(models.Post, post_id).post_uid
     overview = client.get(f"{base}/insights").json()
-    assert overview["post_id"] == post_id and "post_uid" not in overview
+    # Insights by post_id and by post_uid return the same body (both ids).
+    assert overview["post_id"] == post_id and overview["post_uid"] == post_uid
+    assert client.get(f"/api/posts/uid/{post_uid}/insights").json() == overview
     assert (overview["views"], overview["reach"]) == (1, 1)
     assert overview["engagement"] == {"likes": 1, "comments": 1, "shares": 1, "saves": 1, "reposts": None}
     assert overview["total_interactions"] == 4
@@ -543,7 +546,7 @@ def test_same_post_id_across_create_feed_like_save_share_and_analytics(
     viewers = client.get(f"{base}/audience/viewers").json()
     assert [v["user_id"] for v in viewers["items"]] == [fan.id] and viewers["items"][0]["is_follower"] is True
     for body in (engagement, reach, interactions, timeline, viewers):
-        assert body["post_id"] == post_id and "post_uid" not in body
+        assert body["post_id"] == post_id and body["post_uid"] == post_uid
 
     # The existing generic analytics endpoint takes the same id.
     generic = client.get(f"/api/analytics/content/post/{post_id}/interactions").json()
@@ -581,5 +584,6 @@ def test_post_uid_analytics_aliases_match_numeric(client, make_user, make_post):
     for suffix in NUMERIC_POST_SUFFIXES:
         numeric = client.get(f"/api/posts/{post.id}/{suffix}").json()
         by_uid = client.get(f"/api/posts/uid/{post.post_uid}/{suffix}").json()
-        assert by_uid.pop("post_uid") == post.post_uid, suffix
+        # Same body by id and by UID: both carry post_id and post_uid.
         assert by_uid == numeric, suffix
+        assert numeric["post_id"] == post.id and numeric["post_uid"] == post.post_uid, suffix

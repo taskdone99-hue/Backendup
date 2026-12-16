@@ -1100,9 +1100,11 @@ def reel_audience_gender_by_uid(
 #
 # Every endpoint takes the same numeric `post_id` that POST /api/posts
 # returns as `id` and that feed, like (/api/likes), save
-# (/api/posts/{post_id}/save) and share (/api/share/internal) use. Views are
-# recorded with the existing POST /api/analytics/content/post/{post_id}/interactions
-# ({"event_type": "view"}); no separate post events API is needed.
+# (/api/posts/{post_id}/save) and share (/api/share/internal) use. Viewer
+# apps record views with POST /api/posts/{post_id}/insights/events (or its
+# /api/posts/uid/{post_uid}/... twin), which adds the visibility and
+# owner-view rules below; the generic POST
+# /api/analytics/content/post/{post_id}/interactions writes the same table.
 #
 # Posts had no analytics API. Rather than adding a new events table, view
 # events reuse `content_interaction_events` (models.ContentInteractionEvent,
@@ -1250,9 +1252,32 @@ def record_post_insight_event_by_uid(
     user: models.User = Depends(get_current_user),
 ):
     """Record that the current user viewed this post. Body optional
-    (defaults to `{"event_type": "view"}`)."""
+    (defaults to `{"event_type": "view"}`). Same as
+    POST /api/posts/{post_id}/insights/events."""
+    return _record_post_view(db, _post_by_uid(db, post_uid), data, user)
+
+
+@router.post(
+    "/api/posts/{post_id}/insights/events",
+    status_code=status.HTTP_201_CREATED,
+    tags=["Post Insights"],
+)
+def record_post_insight_event(
+    post_id: int = Path(..., gt=0),
+    data: PostInsightEventIn | None = None,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Record that the current user viewed this post, by numeric post_id.
+    Same rules, table and response as POST /api/posts/uid/{post_uid}/insights/events."""
+    post = db.query(models.Post).filter(models.Post.id == post_id).first()
+    if post is None:
+        raise HTTPException(status_code=404, detail="Post not found")
+    return _record_post_view(db, post, data, user)
+
+
+def _record_post_view(db: Session, post: models.Post, data: PostInsightEventIn | None, user: models.User) -> dict:
     data = data or PostInsightEventIn()
-    post = _post_by_uid(db, post_uid)
     require_author_visible(db, post.user, user.id)
     if post.user_id == user.id:
         raise HTTPException(status_code=400, detail="Creator views are not counted in insights")
@@ -1293,7 +1318,7 @@ def post_insights_overview(
     interactions = _post_interactions(db, post.id, start)
     total = sum(interactions.values())
     return {
-        "post_id": post.id,
+        "post_id": post.id, "post_uid": post.post_uid,
         "period": period,
         "period_start": start.isoformat() if start else None,
         "views": reach["total_views"],
@@ -1322,7 +1347,7 @@ def post_insights_engagement(
     interactions = _post_interactions(db, post.id, None)
     total = sum(interactions.values())
     return {
-        "post_id": post.id,
+        "post_id": post.id, "post_uid": post.post_uid,
         "reach": reach,
         "interactions": {"total_interactions": total, **interactions, "reposts": None},
         "engagement_rate": _percentage(total, reach["unique_accounts_reached"]),
@@ -1339,7 +1364,7 @@ def post_insights_reach(
 ):
     post = _owned_post(db, post_id, user)
     start = _period_start(period, datetime.now(timezone.utc))
-    return {"post_id": post.id, "period": period,
+    return {"post_id": post.id, "post_uid": post.post_uid, "period": period,
             **_post_reach(db, post, start)}
 
 
@@ -1354,7 +1379,7 @@ def post_insights_interactions(
     start = _period_start(period, datetime.now(timezone.utc))
     interactions = _post_interactions(db, post.id, start)
     return {
-        "post_id": post.id,
+        "post_id": post.id, "post_uid": post.post_uid,
         "period": period,
         "total_interactions": sum(interactions.values()),
         **interactions,
@@ -1409,7 +1434,7 @@ def post_insights_timeline(
         models.SavedItem.target_id == post.id), models.SavedItem.created_at).all())
 
     return {
-        "post_id": post.id,
+        "post_id": post.id, "post_uid": post.post_uid,
         "period": period,
         "granularity": granularity,
         "items": [
@@ -1454,7 +1479,7 @@ def post_audience_viewers(
     } if ids else set()
     users = {u.id: u for u in db.query(models.User).filter(models.User.id.in_(ids)).all()} if ids else {}
     return {
-        "post_id": post.id,
+        "post_id": post.id, "post_uid": post.post_uid,
         "total": int(total),
         "limit": limit,
         "offset": offset,
@@ -1472,9 +1497,10 @@ def post_audience_viewers(
 
 # --------------------------------------------------------------------------
 # UID aliases of the post analytics above (added with post_uid support).
-# They resolve the post by UID, call the numeric handler and add `post_uid`
-# to the body, so existing UID clients keep the exact same response. The
-# numeric /api/posts/{post_id}/... routes are the primary API.
+# They resolve the post by UID and call the numeric handler, so ID and UID
+# return the same body: both carry `post_id` and `post_uid` (same keys, same
+# order, same numbers). The numeric /api/posts/{post_id}/... routes are the
+# primary API.
 # --------------------------------------------------------------------------
 
 def _with_post_uid(body: dict, post: models.Post) -> dict:
