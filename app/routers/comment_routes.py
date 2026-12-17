@@ -687,8 +687,21 @@ def get_reel_likes(
 # UID-based Reel engagement endpoints
 # ==========================================================================
 
+def _find_reel_by_uid(db: Session, reel_uid: str) -> models.Reel | None:
+    """Reel by its public `video_uid`, falling back to the numeric reel id."""
+    uid = (reel_uid or "").strip()
+    if not uid:
+        return None
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == uid).first()
+    if reel is None:
+        reel_id = _numeric_id(uid)
+        if reel_id is not None:
+            reel = db.query(models.Reel).filter(models.Reel.id == reel_id).first()
+    return reel
+
+
 def _get_reel_by_uid_or_404(db: Session, reel_uid: str) -> models.Reel:
-    reel = db.query(models.Reel).filter(models.Reel.video_uid == reel_uid).first()
+    reel = _find_reel_by_uid(db, reel_uid)
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
     return reel
@@ -922,9 +935,33 @@ def _uid_path():
     return Path(..., min_length=1, max_length=64, description="Public UID of the content")
 
 
-def _get_post_by_uid_or_404(db: Session, post_uid: str) -> models.Post:
+def _numeric_id(value: str) -> int | None:
+    """`value` as a numeric primary key, or None. Public UIDs are uuid4
+    strings (always contain '-'), so an all-digit value can never be a UID."""
+    if value and value.isascii() and value.isdigit() and len(value) <= 18:
+        return int(value)
+    return None
+
+
+def _find_post_by_uid(db: Session, post_uid: str) -> models.Post | None:
+    """Shared post resolver for every /uid/ comment route.
+
+    Post create/feed/detail responses carry only the numeric `id` (post_uid is
+    deliberately not exposed), so clients only ever have that id. Accept the
+    real `post_uid` first, then fall back to the numeric post id."""
     uid = (post_uid or "").strip()
-    post = db.query(models.Post).filter(models.Post.post_uid == uid).first() if uid else None
+    if not uid:
+        return None
+    post = db.query(models.Post).filter(models.Post.post_uid == uid).first()
+    if post is None:
+        post_id = _numeric_id(uid)
+        if post_id is not None:
+            post = db.query(models.Post).filter(models.Post.id == post_id).first()
+    return post
+
+
+def _get_post_by_uid_or_404(db: Session, post_uid: str) -> models.Post:
+    post = _find_post_by_uid(db, post_uid)
     if post is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Post not found")
     return post
@@ -1024,9 +1061,29 @@ def delete_post_comment_by_uid(
 # per-type route applies. The item shape is the per-type one (post/reel:
 # CommentOut; video: the video-comment shape) and two keys are added to every
 # response: `content_type` and `content_uid`.
+#
+# Identifiers: post -> post_uid or the numeric post `id` (the only id post
+# responses expose); reel -> video_uid or numeric reel id; video -> video_uid.
+# A Reel's video_uid sent under `post` is routed to the reel handler.
 # ==========================================================================
 
 GlobalCommentContentType = Literal["post", "reel", "video"]
+
+
+def _resolve_content_type(db: Session, content_type: str, content_uid: str) -> str:
+    """Shared resolver for the global routes. A Reel's `video_uid` sent under
+    `post` (Reels live in their own table) is routed to the reel handler, so
+    the comment is stored on that Reel and the response says
+    `content_type: "reel"`. Numeric ids never cross over (post 5 and reel 5
+    are different rows), and an unknown UID still 404s with "Post not found"."""
+    if content_type != "post" or _find_post_by_uid(db, content_uid) is not None:
+        return content_type
+    uid = (content_uid or "").strip()
+    if uid and _numeric_id(uid) is None and db.query(models.Reel.id).filter(
+        models.Reel.video_uid == uid
+    ).first() is not None:
+        return "reel"
+    return content_type
 
 
 def _with_content(result, content_type: str, content_uid: str) -> dict:
@@ -1047,6 +1104,7 @@ def list_global_comments(
 ):
     """Top-level comments of a post, reel or long video, paginated
     (`{total, limit, offset, items, content_type, content_uid}`)."""
+    content_type = _resolve_content_type(db, content_type, content_uid)
     if content_type == "post":
         result = get_post_comments_by_uid(content_uid, limit, offset, db, current_user)
     elif content_type == "reel":
@@ -1069,6 +1127,7 @@ async def add_global_comment(
 ):
     """Add a text comment (`{"content": "..."}`, 1–2200 chars) to a post,
     reel or long video."""
+    content_type = _resolve_content_type(db, content_type, content_uid)
     if content_type == "post":
         result = await add_post_comment_by_uid(payload, content_uid, db, current_user)
     elif content_type == "reel":
@@ -1092,6 +1151,7 @@ async def add_global_media_comment(
 ):
     """Photo/GIF comment (multipart: `media` JPEG/PNG/WebP/GIF + optional
     `caption`) on a post, reel or long video."""
+    content_type = _resolve_content_type(db, content_type, content_uid)
     if content_type == "post":
         result = await add_post_media_comment_by_uid(content_uid, media, caption, db, current_user)
     elif content_type == "reel":
@@ -1114,6 +1174,7 @@ def delete_global_comment(
     """Delete a comment. Post/reel: the comment's author only (same as
     DELETE /api/comments/{comment_id}). Video: the comment's author or the
     video's owner (same as DELETE /api/videos/uid/{video_uid}/comments/{id})."""
+    content_type = _resolve_content_type(db, content_type, content_uid)
     if content_type == "post":
         result = delete_post_comment_by_uid(comment_id, content_uid, db, current_user)
     elif content_type == "reel":

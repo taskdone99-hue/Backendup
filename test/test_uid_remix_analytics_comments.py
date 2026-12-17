@@ -427,6 +427,95 @@ def test_global_comments_respect_reel_comments_off(client, db, make_user, make_r
     r = client.post(f"/api/comments/reel/uid/{reel.video_uid}", json={"content": "x"})
     assert r.status_code == 403
 
+
+# ===================== Global comments: identifiers clients actually have
+# Post responses expose only the numeric `id`, so the post resolver accepts
+# it as well as the stored post_uid; Reels accept video_uid or numeric id.
+
+def test_global_comments_on_newly_created_post_by_its_id(
+        client, db, make_user, fake_post_upload, tmp_static):
+    owner, fan = make_user("gcn_owner"), make_user("gcn_fan")
+    client.login(owner)
+    post_id = client.post("/api/posts", files={"file": ("a.jpg", b"x", "image/jpeg")},
+                          data={"caption": "fresh"}).json()["id"]
+
+    client.login(fan)
+    text = client.post(f"/api/comments/post/uid/{post_id}", json={"content": "text on new post"})
+    assert text.status_code == 201, text.text
+    assert text.json()["post_id"] == post_id and text.json()["content_type"] == "post"
+    photo = client.post(f"/api/comments/post/uid/{post_id}/media",
+                        files={"media": ("p.png", PNG, "image/png")}, data={"caption": "pic"})
+    assert photo.status_code == 201, photo.text
+    assert photo.json()["post_id"] == post_id and photo.json()["media_type"] == "photo"
+    assert photo.json()["media_url"]
+
+    # Shows under the right post, via the numeric route and the stored UID.
+    ids = [c["id"] for c in client.get(f"/api/posts/{post_id}/comments").json()["items"]]
+    assert ids == [text.json()["id"], photo.json()["id"]]
+    stored_uid = db.get(models.Post, post_id).post_uid
+    assert client.post(f"/api/comments/post/uid/{stored_uid}", json={"content": "by uid"}).status_code == 201
+    assert client.get(f"/api/comments/post/uid/{post_id}").json()["total"] == 3
+    assert client.delete(f"/api/comments/post/uid/{post_id}/{text.json()['id']}").status_code == 200
+
+
+def test_global_comments_on_reel_by_uid_and_numeric_id(client, make_user, make_reel, tmp_static):
+    owner, fan = make_user("gcr_owner"), make_user("gcr_fan")
+    reel = make_reel(owner, video_uid=str(uuid.uuid4()))
+    client.login(fan)
+    for ref in (reel.video_uid, str(reel.id)):
+        r = client.post(f"/api/comments/reel/uid/{ref}", json={"content": f"on {ref}"})
+        assert r.status_code == 201, r.text
+        assert (r.json()["reel_id"], r.json()["post_id"]) == (reel.id, None)
+        m = client.post(f"/api/comments/reel/uid/{ref}/media",
+                        files={"media": ("p.png", PNG, "image/png")})
+        assert m.status_code == 201, m.text
+        assert m.json()["reel_id"] == reel.id
+    assert client.get(f"/api/reels/{reel.id}/comments").json()["total"] == 4
+
+
+def test_global_post_route_given_a_reel_uid_comments_on_that_reel(
+        client, make_user, make_reel, tmp_static):
+    owner, fan = make_user("gcx_owner"), make_user("gcx_fan")
+    reel = make_reel(owner, video_uid=str(uuid.uuid4()))
+    client.login(fan)
+    r = client.post(f"/api/comments/post/uid/{reel.video_uid}", json={"content": "reel via post"})
+    assert r.status_code == 201, r.text
+    assert r.json()["content_type"] == "reel"
+    assert (r.json()["reel_id"], r.json()["post_id"]) == (reel.id, None)
+    m = client.post(f"/api/comments/post/uid/{reel.video_uid}/media",
+                    files={"media": ("p.png", PNG, "image/png")})
+    assert m.status_code == 201 and m.json()["reel_id"] == reel.id
+    assert client.get(f"/api/reels/uid/{reel.video_uid}/comments").json()["total"] == 2
+
+
+def test_global_comments_invalid_ids_still_404(client, make_user, make_reel, tmp_static):
+    owner = make_user("gci_owner")
+    reel = make_reel(owner, video_uid=str(uuid.uuid4()))   # a reel, but no post with that id
+    client.login(make_user("gci_fan"))
+    for path in ("post/uid/999999", "post/uid/not-a-real-uid", f"post/uid/{reel.id}",
+                 "reel/uid/999999", "reel/uid/not-a-real-uid", "post/uid/%20"):
+        assert client.post(f"/api/comments/{path}", json={"content": "x"}).status_code == 404, path
+        assert client.post(f"/api/comments/{path}/media",
+                           files={"media": ("p.png", PNG, "image/png")}).status_code == 404, path
+    assert client.post("/api/comments/post/uid/999999", json={"content": "x"}).json() == {
+        "message": "Post not found"}
+
+
+def test_global_comments_numeric_id_keeps_visibility_rules(client, db, make_user, make_post, block):
+    owner, fan = make_user("gcv_owner"), make_user("gcv_fan")
+    post = make_post(owner)
+    owner.is_private = True
+    db.commit()
+    client.login(fan)
+    assert client.post(f"/api/comments/post/uid/{post.id}", json={"content": "x"}).status_code == 403
+    client.login(owner)   # owner can always comment on their own private post
+    assert client.post(f"/api/comments/post/uid/{post.id}", json={"content": "x"}).status_code == 201
+    owner.is_private = False
+    db.commit()
+    block(owner, fan)
+    client.login(fan)
+    assert client.post(f"/api/comments/post/uid/{post.id}", json={"content": "x"}).status_code == 404
+
 # ================================================== post_uid in responses
 
 @pytest.fixture()
