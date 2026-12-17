@@ -4,6 +4,7 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func
+from app.services.engagement import shares_count
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app import models
@@ -456,22 +457,99 @@ def record_video_insight(video_id: int, payload: VideoInsightIn, db: Session = D
 
 def _insight_data(db, video_id, period):
     start = _period_start(period)
-    q = _events(db, video_id)
-    if start:
-        q = q.filter(models.VideoInsightEvent.created_at >= start)
-    rows = q.all()
-    views = [r for r in rows if r.event_type == "view"]
-    watch = [r.watched_seconds for r in views if r.watched_seconds is not None]
-    reach = len({r.viewer_id for r in views})
-    likes = db.query(models.VideoLike).filter_by(video_id=video_id).count()
-    comments = db.query(models.VideoComment).filter_by(video_id=video_id).count()
-    saves = db.query(models.VideoSavedItem).filter_by(video_id=video_id).count()
-    return {"video_id": video_id, "period": period, "period_start": start.isoformat() if start else None,
-            "views": len(views), "reach": reach, "total_watch_time_seconds": round(sum(watch), 2),
-            "average_watch_time_seconds": round(sum(watch)/len(watch), 2) if watch else None,
-            "watch_time_events": len(watch), "engagement": {"likes": likes, "comments": comments, "shares": None, "saves": saves, "reposts": None},
-            "availability": {"shares": "not_tracked_for_videos", "reposts": "not_tracked_for_videos", "followers_gained": "not_attributed", "revenue": "no_video_earnings_ledger"}}
 
+    q = _events(db, video_id)
+
+    if start:
+        q = q.filter(
+            models.VideoInsightEvent.created_at >= start
+        )
+
+    rows = q.all()
+
+    # Views
+    views = [
+        row for row in rows
+        if row.event_type == "view"
+    ]
+
+    # Watch time
+    watch = [
+        row.watched_seconds
+        for row in views
+        if row.watched_seconds is not None
+    ]
+
+    # Unique viewers
+    reach = len({
+        row.viewer_id
+        for row in views
+    })
+
+    # Likes
+    likes = (
+        db.query(models.VideoLike)
+        .filter_by(video_id=video_id)
+        .count()
+    )
+
+    # Comments
+    comments = (
+        db.query(models.VideoComment)
+        .filter_by(video_id=video_id)
+        .count()
+    )
+
+    # Saves
+    saves = (
+        db.query(models.VideoSavedItem)
+        .filter_by(video_id=video_id)
+        .count()
+    )
+
+    # Shares from existing shares table
+    shares = shares_count(
+        db,
+        models.ShareContentType.video,
+        video_id
+    )
+
+    total_interactions = likes + comments + shares + saves
+
+    return {
+        "video_id": video_id,
+        "period": period,
+        "period_start": start.isoformat() if start else None,
+
+        "views": len(views),
+        "reach": reach,
+
+        "total_watch_time_seconds": round(
+            sum(watch), 2
+        ),
+
+        "average_watch_time_seconds": (
+            round(sum(watch) / len(watch), 2)
+            if watch else None
+        ),
+
+        "watch_time_events": len(watch),
+
+        "engagement": {
+            "likes": likes,
+            "comments": comments,
+            "shares": shares,
+            "saves": saves,
+            "reposts": None
+        },
+
+        "availability": {
+            "shares": "tracked",
+            "reposts": "not_tracked_for_videos",
+            "followers_gained": "not_attributed",
+            "revenue": "no_video_earnings_ledger"
+        }
+    }
 
 @router.get("/api/videos/{video_id}/insights")
 def video_insights(video_id: int, period: Literal["12h","24h","7d","30d","6m","1y","lifetime"] = "lifetime",
@@ -481,12 +559,38 @@ def video_insights(video_id: int, period: Literal["12h","24h","7d","30d","6m","1
 
 
 @router.get("/api/videos/{video_id}/insights/engagement")
-def video_insight_engagement(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
+def video_insight_engagement(
+    video_id: int,
+    db: Session = Depends(get_db),
+    user=Depends(get_current_user)
+):
     video = _owned(db, video_id, user)
-    d = _insight_data(db, video_id, "lifetime")
-    e = d["engagement"]; total = e["likes"] + e["comments"] + e["saves"]
-    return {"video_id": video_id, "video_uid": video.video_uid, "total_interactions": total, **e, "shares": None, "reposts": None}
 
+    data = _insight_data(
+        db,
+        video_id,
+        "lifetime"
+    )
+
+    engagement = data["engagement"]
+
+    total_interactions = (
+        engagement["likes"]
+        + engagement["comments"]
+        + engagement["shares"]
+        + engagement["saves"]
+    )
+
+    return {
+        "video_id": video_id,
+        "video_uid": video.video_uid,
+        "total_interactions": total_interactions,
+        "likes": engagement["likes"],
+        "comments": engagement["comments"],
+        "shares": engagement["shares"],
+        "saves": engagement["saves"],
+        "reposts": None
+    }
 
 @router.get("/api/videos/{video_id}/insights/reach")
 def video_insight_reach(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
