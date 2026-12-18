@@ -355,3 +355,28 @@ def test_worker_thread_processes_jobs(tmp_path, clips, media_root):
     assert s.get(models.MediaProcessingJob, job.id).status == "completed"
     assert s.get(models.Reel, reel.id).upload_status == "PUBLISHED"
     s.close()
+
+
+def test_lifecycle_retry_reprocesses_a_failed_job_once(client, db, make_user, clips, media_root, run_jobs):
+    """POST /api/reels/{uid}/retry on a FAILED upload whose file is still stored
+    re-queues its processing job (no re-upload), then a second retry is a 409."""
+    client.login(make_user("u"))
+    uid = client.post("/api/reels/initiate").json()["reel_uid"]
+    up = client.put(f"/api/reels/{uid}/upload", headers=ASYNC,
+                    files={"file": ("a.mp4", clips["portrait"], "video/mp4")}).json()
+    job = db.query(models.MediaProcessingJob).filter_by(upload_id=up["upload_id"]).one()
+    job.status, job.error = "failed", "ffmpeg crashed"          # a transient failure
+    reel = db.query(models.Reel).filter_by(video_uid=uid).one()
+    reel.upload_status = "FAILED"
+    db.commit()
+
+    r = client.post(f"/api/reels/{uid}/retry")
+    assert r.status_code == 200, r.text
+    assert r.json()["upload_status"] == "PROCESSING"
+    db.expire_all()
+    assert db.query(models.MediaProcessingJob).filter_by(upload_id=up["upload_id"]).one().status == "queued"
+    assert client.post(f"/api/reels/{uid}/retry").status_code == 409   # no double retry
+    run_jobs()
+    st = client.get(f"/api/reels/{uid}/status").json()
+    assert st["processing"]["status"] == "completed" and st["upload_status"] == "PROCESSING"
+    assert client.post(f"/api/reels/{uid}/complete").json()["upload_status"] == "READY"

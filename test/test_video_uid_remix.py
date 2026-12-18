@@ -94,3 +94,57 @@ def test_reel_uid_on_video_path_keeps_old_reel_remix_behaviour(client, make_user
     assert client.get(f"/api/reels/uid/{reel.video_uid}/remixes").json()["total"] == 1
     missing = client.post(f"/api/videos/uid/{reel.video_uid}/audio-remix", data={"title": "Test title", "caption": "no file"})
     assert missing.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Complete reel remix flow with real media (FFmpeg probes run for real):
+# pick a sound -> reel uses it -> someone remixes that reel -> DB row and
+# API responses carry the original, the sound and the camera settings.
+# ---------------------------------------------------------------------------
+
+def test_reel_remix_complete_flow_real_media(client, db, make_user, monkeypatch, tmp_path):
+    import shutil
+    import sys
+    from pathlib import Path
+
+    for name, module in list(sys.modules.items()):
+        if name.startswith("app") and hasattr(module, "STATIC_ROOT"):
+            monkeypatch.setattr(module, "STATIC_ROOT", tmp_path)
+    media = Path(__file__).parent / "sweep_media"
+    for sub in ("reels", "audio", "thumbnails"):
+        (tmp_path / sub).mkdir()
+    shutil.copy(media / "audio.m4a", tmp_path / "audio" / "song.m4a")
+    shutil.copy(media / "clip.mp4", tmp_path / "reels" / "orig.mp4")
+
+    creator, fan = make_user("rf_creator"), make_user("rf_fan")
+    sound = models.Audio(title="Song", audio_url="/static/audio/song.m4a")
+    db.add(sound); db.commit()
+    original = models.Reel(user_id=creator.id, video_url="/static/reels/orig.mp4", title="Orig",
+                           video_uid=str(uuid.uuid4()), audio_id=sound.id)
+    db.add(original); db.commit()
+
+    client.login(fan)
+    info = client.get(f"/api/reels/uid/{original.video_uid}/remix-info")
+    assert info.status_code == 200, info.text
+    assert info.json()["can_remix"] is True and info.json()["audio_id"] == sound.id
+    r = client.post(
+        f"/api/reels/uid/{original.video_uid}/audio-remix",
+        data={"title": "My remix", "caption": "take 1", "layout": "top_bottom", "speed": "2",
+              "filter": "warm", "audio_start_seconds": "0.5", "seconds": "1"},
+        files={"file": ("remix.mp4", (media / "clip.mp4").read_bytes(), "video/mp4")},
+    )
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["remixed_from_id"] == original.id and body["remix_of"]["video_uid"] == original.video_uid
+    assert body["audio"]["id"] == sound.id and body["video_uid"] and body["video_uid"] != original.video_uid
+    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == \
+        ("top_bottom", 2.0, "warm", 0.5)
+
+    row = db.query(models.Reel).filter_by(video_uid=body["video_uid"]).one()
+    assert (row.user_id, row.remixed_from_id, row.audio_id, row.remix_seconds) == (fan.id, original.id, sound.id, 1.0)
+    assert row.duration_seconds and row.thumbnail_url                  # probed + frame grabbed
+    assert db.get(models.Audio, sound.id).duration_seconds              # track length filled in
+
+    listed = client.get(f"/api/reels/uid/{original.video_uid}/remixes").json()
+    assert [i["video_uid"] for i in listed["items"]] == [body["video_uid"]]
+    assert client.get(f"/api/audio/{sound.id}/reels").json()["total"] == 2

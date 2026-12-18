@@ -3002,6 +3002,10 @@ class Video(Base):
     audio_start_seconds = Column(Float, nullable=True)
     tag_user_ids = Column(JSON, nullable=False, default=list)
     source = Column(String(30), nullable=True)
+    # Scheduled publishing (naive UTC, like Reel.scheduled_at). NULL = no
+    # schedule. While it is in the future the video is visible only to its
+    # owner (see app/services/long_video_visibility.py).
+    scheduled_at = Column(DateTime, nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     user = relationship("User", foreign_keys=[user_id])

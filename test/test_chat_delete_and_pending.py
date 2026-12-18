@@ -10,6 +10,15 @@
 from app import models
 
 
+def _real_png() -> bytes:
+    """A real (tiny) PNG: wallpaper uploads are fully decoded, so a bare
+    PNG signature followed by filler bytes is correctly rejected."""
+    from PIL import Image
+    buf = io.BytesIO()
+    Image.new("RGB", (2, 2), (10, 120, 200)).save(buf, format="PNG")
+    return buf.getvalue()
+
+
 def _dm(client, me, other):
     client.login(me)
     r = client.post("/api/chat/conversations", json={"participant_ids": [other.id]})
@@ -300,7 +309,7 @@ def test_wallpaper_presets_select_upload_and_remove(client, make_user, follow, t
     assert r.status_code == 200 and r.json()["type"] == "preset" and r.json()["preset"] == "sage"
     assert client.put(f"/api/chat/conversations/{cid}/wallpaper", json={"preset": "nope"}).status_code == 400
 
-    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    png = _real_png()
     r = client.post(f"/api/chat/conversations/{cid}/wallpaper", files={"file": ("bg.png", io.BytesIO(png), "image/png")})
     assert r.status_code == 200, r.text
     body = r.json()
@@ -702,7 +711,7 @@ def test_chat_theme_tint_wallpaper_photo_and_reset(client, make_user, follow, tm
     assert r.json()["wallpaper"] | {} == {"type": "preset", "preset": "mist", "preset_name": "Mist", "url": None, "solid_color": None}
     assert client.put(url, json={"wallpaper": {"type": "photo"}}).status_code == 400   # nothing uploaded yet
 
-    png = b"\x89PNG\r\n\x1a\n" + b"0" * 64
+    png = _real_png()
     up = client.post(f"/api/chat/conversations/{cid}/wallpaper", files={"file": ("bg.png", io.BytesIO(png), "image/png")})
     assert up.json()["type"] == "photo"
     assert client.get(url).json()["wallpaper"]["url"] == up.json()["url"]

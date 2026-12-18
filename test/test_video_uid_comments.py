@@ -178,3 +178,142 @@ def test_numeric_video_comment_routes_respect_visibility_and_settings(client, db
     assert client.get(f"/api/videos/uid/{public.video_uid}/comments").json()["total"] == 2   # author sees it
     client.login(owner)
     assert client.get(f"/api/videos/{public.id}/comments").json()["total"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Following-only / followers-only comments (owner's allow_comments_from).
+# "following" = accounts the OWNER follows; "followers" = accounts that
+# follow the owner — same meaning as the owner's mention setting. These used
+# to be swapped, so "following" let anyone who followed the creator comment.
+# ---------------------------------------------------------------------------
+
+def _audience(db, owner, value):
+    db.add(models.UserCommentSettings(user_id=owner.id, allow_comments_from=value))
+    db.commit()
+
+
+def _comment_everywhere(client, db, owner, uid):
+    """Status codes of every comment-creating API for one commenter."""
+    from app.routers import comment_routes
+    reel = models.Reel(user_id=owner.id, video_url="/static/reels/r.mp4", video_uid=f"reel-{uid}")
+    post = models.Post(user_id=owner.id, media_url="/static/posts/p.jpg", caption="p", post_uid=f"post-{uid}")
+    db.add_all([reel, post]); db.commit()
+    img = {"media": ("a.png", b"x", "image/png")}
+    return {
+        "video_uid": client.post(f"/api/videos/uid/{uid}/comments", json={"content": "a"}).status_code,
+        "video_id": client.post(f"/api/videos/{db.query(models.Video).filter_by(video_uid=uid).one().id}/comments",
+                                json={"content": "a"}).status_code,
+        "video_media": client.post(f"/api/videos/uid/{uid}/comments/media", files=img).status_code,
+        "global_video": client.post(f"/api/comments/video/uid/{uid}", json={"content": "a"}).status_code,
+        "reel_uid": client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "a"}).status_code,
+        "reel_id": client.post(f"/api/reels/{reel.id}/comments", json={"content": "a"}).status_code,
+        "post_id": client.post(f"/api/posts/{post.id}/comments", json={"content": "a"}).status_code,
+        "post_uid": client.post(f"/api/posts/uid/{post.post_uid}/comments", json={"content": "a"}).status_code,
+    }
+
+
+@pytest.fixture()
+def _no_media_disk(monkeypatch):
+    from app.routers import comment_routes
+    monkeypatch.setattr(comment_routes, "save_upload_file",
+                        lambda file, subfolder, **kw: (f"/static/{subfolder}/fake.png", "image"))
+
+
+def test_following_only_rejects_people_who_merely_follow_the_creator(
+        client, db, make_user, make_video, follow, _no_media_disk):
+    owner, fan = make_user("fo_owner"), make_user("fo_fan")
+    make_video(owner, uid="fo-vid")
+    _audience(db, owner, "following")
+    follow(fan, owner)          # fan follows the creator, creator does not follow fan
+    client.login(fan)
+    codes = _comment_everywhere(client, db, owner, "fo-vid")
+    assert set(codes.values()) == {403}, codes
+    r = client.post("/api/videos/uid/fo-vid/comments", json={"content": "a"})
+    assert r.json()["message"] == "Only people this creator follows can comment"
+
+
+def test_following_only_allows_people_the_creator_follows(
+        client, db, make_user, make_video, follow, _no_media_disk):
+    owner, friend = make_user("fo2_owner"), make_user("fo2_friend")
+    make_video(owner, uid="fo2-vid")
+    _audience(db, owner, "following")
+    follow(owner, friend)       # the creator follows them
+    client.login(friend)
+    codes = _comment_everywhere(client, db, owner, "fo2-vid")
+    assert set(codes.values()) == {201}, codes
+
+
+def test_following_only_rejects_strangers(client, db, make_user, make_video, _no_media_disk):
+    owner, stranger = make_user("fo3_owner"), make_user("fo3_stranger")
+    make_video(owner, uid="fo3-vid")
+    _audience(db, owner, "following")
+    client.login(stranger)
+    codes = _comment_everywhere(client, db, owner, "fo3-vid")
+    assert set(codes.values()) == {403}, codes
+
+
+def test_followers_only_allows_followers_and_rejects_others(client, db, make_user, make_video, follow):
+    owner, fan, followed = make_user("fl_owner"), make_user("fl_fan"), make_user("fl_followed")
+    video = make_video(owner, uid="fl-vid")
+    _audience(db, owner, "followers")
+    follow(fan, owner)
+    follow(owner, followed)     # followed by the creator but not a follower
+    client.login(fan)
+    assert client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "a"}).status_code == 201
+    client.login(followed)
+    r = client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "a"})
+    assert r.status_code == 403 and r.json()["message"] == "Only followers of this creator can comment"
+
+
+def test_everyone_allows_anyone_who_can_see_the_video(client, db, make_user, make_video):
+    owner, stranger = make_user("ev_owner"), make_user("ev_stranger")
+    video = make_video(owner, uid="ev-vid")
+    _audience(db, owner, "everyone")
+    client.login(stranger)
+    assert client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "a"}).status_code == 201
+    private = make_video(owner, uid="ev-private", visibility="private")
+    assert client.post(f"/api/videos/uid/{private.video_uid}/comments", json={"content": "a"}).status_code == 404
+
+
+def test_reply_follows_the_same_rule(client, db, make_user, follow):
+    owner, fan, friend = make_user("rp_owner"), make_user("rp_fan"), make_user("rp_friend")
+    reel = models.Reel(user_id=owner.id, video_url="/static/reels/r.mp4", video_uid="rp-reel")
+    db.add(reel); db.commit()
+    parent = models.Comment(reel_id=reel.id, user_id=owner.id, content="top")
+    db.add(parent); db.commit()
+    _audience(db, owner, "following")
+    follow(fan, owner)
+    follow(owner, friend)
+    client.login(fan)
+    assert client.post(f"/api/comments/{parent.id}/reply", json={"content": "r"}).status_code == 403
+    client.login(friend)
+    assert client.post(f"/api/comments/{parent.id}/reply", json={"content": "r"}).status_code == 201
+
+
+def test_owner_can_always_comment_and_off_blocks_everyone_else(client, db, make_user, make_video, follow):
+    owner, friend = make_user("off_owner"), make_user("off_friend")
+    video = make_video(owner, uid="off-vid")
+    _audience(db, owner, "off")
+    follow(owner, friend)
+    client.login(friend)
+    r = client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "a"})
+    assert r.status_code == 403 and r.json()["message"] == "Comments are turned off for this account"
+    client.login(owner)
+    assert client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "a"}).status_code == 201
+
+
+# ---------------------------------------------------------------------------
+# Timestamps are returned timezone-aware (UTC), so clients can show IST.
+# ---------------------------------------------------------------------------
+
+def test_comment_and_video_timestamps_are_timezone_aware(client, make_user, make_video):
+    from datetime import datetime
+    owner, fan = make_user("tz_owner"), make_user("tz_fan")
+    video = make_video(owner, uid="tz-vid")
+    client.login(fan)
+    created = client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "a"}).json()["created_at"]
+    listed = client.get(f"/api/videos/uid/{video.video_uid}/comments").json()["items"][0]["created_at"]
+    detail = client.get(f"/api/videos/uid/{video.video_uid}").json()["created_at"]
+    for value in (created, listed, detail):
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        assert parsed.utcoffset() is not None and parsed.utcoffset().total_seconds() == 0, value

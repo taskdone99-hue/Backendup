@@ -88,6 +88,10 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("location_id", "INTEGER NULL"),
         ("scheduled_at", "DATETIME NULL"),
     ],
+    # Long-video scheduled publishing (PUT /api/videos/uid/{video_uid}/schedule).
+    "videos": [
+        ("scheduled_at", "DATETIME NULL"),
+    ],
     "video_comments": [
         ("media_url", "VARCHAR(1000) NULL"),
         ("media_type", "VARCHAR(20) NULL"),
@@ -128,6 +132,7 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
 
 _REQUIRED_INDEXES: list[tuple[str, str, str]] = [
     ("messages", "ix_messages_shared_video_id", "shared_video_id"),
+    ("videos", "ix_videos_scheduled_at", "scheduled_at"),
 ]
 
 # Same name SQLAlchemy gives `Column(unique=True, index=True)` on create_all,

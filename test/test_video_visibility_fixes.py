@@ -5,6 +5,7 @@
 4. Every OpenAPI operation id is unique (privacy router was included twice).
 """
 import uuid
+from datetime import datetime
 
 import pytest
 
@@ -168,3 +169,189 @@ def test_openapi_operation_ids_are_unique(client):
     ids = [op.get("operationId") for p in spec["paths"].values() for op in p.values() if isinstance(op, dict)]
     dupes = {i for i in ids if i and ids.count(i) > 1}
     assert not any("privacy" in d for d in dupes), dupes
+
+
+# ---------------------------------------------------------------------------
+# Long-video settings on the existing UID routes: schedule, engagement
+# (comments on/off), collaborators, revenue split, cover, audio, share count.
+# ---------------------------------------------------------------------------
+
+def _ready(db, owner, **kw):
+    return _video(db, owner, status="READY", **kw)
+
+
+def test_scheduled_long_video_stays_hidden_until_its_time(client, db, make_user):
+    owner, viewer = make_user("sch_owner"), make_user("sch_viewer")
+    video = _ready(db, owner)
+    client.login(owner)
+    r = client.put(f"/api/videos/uid/{video.video_uid}/schedule",
+                   json={"schedule_enabled": True, "scheduled_at": "2999-01-01T10:00:00Z"})
+    assert r.status_code == 200, r.text
+    assert client.post(f"/api/videos/{video.video_uid}/publish").status_code == 200
+    mine = client.get(f"/api/videos/uid/{video.video_uid}").json()
+    assert mine["is_scheduled"] is True and mine["scheduled_at"].startswith("2999-01-01T10:00:00")
+
+    client.login(viewer)
+    assert client.get(f"/api/videos/uid/{video.video_uid}").status_code == 404
+    for path in LIST_PATHS:
+        assert video.video_uid not in _uids(client, path), path
+    assert client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "x"}).status_code == 404
+
+    # time passes: it is live without any further call
+    row = db.get(models.Video, video.id)
+    row.scheduled_at = datetime(2000, 1, 1)
+    db.commit()
+    assert client.get(f"/api/videos/uid/{video.video_uid}").status_code == 200
+    assert video.video_uid in _uids(client, "/api/videos")
+
+
+def test_schedule_can_be_updated_and_cancelled_after_publish(client, db, make_user):
+    owner, viewer = make_user("sch2_owner"), make_user("sch2_viewer")
+    video = _ready(db, owner)
+    client.login(owner)
+    client.put(f"/api/videos/uid/{video.video_uid}/schedule",
+               json={"schedule_enabled": True, "scheduled_at": "2999-01-01T10:00:00Z"})
+    client.post(f"/api/videos/{video.video_uid}/publish")
+    r = client.put(f"/api/videos/uid/{video.video_uid}/schedule",
+                   json={"schedule_enabled": True, "scheduled_at": "2998-06-01T08:30:00+05:30"})
+    assert r.status_code == 200, r.text
+    assert r.json()["settings"]["schedule"]["scheduled_at"] == "2998-06-01T03:00:00Z"   # IST in, UTC stored
+    assert client.delete(f"/api/videos/uid/{video.video_uid}/schedule").status_code == 200
+    client.login(viewer)
+    assert client.get(f"/api/videos/uid/{video.video_uid}").status_code == 200        # cancelled -> live now
+
+
+def test_schedule_validation_and_elapsed_schedule_is_locked(client, db, make_user):
+    owner, other = make_user("sch3_owner"), make_user("sch3_other")
+    video = _ready(db, owner)
+    client.login(owner)
+    path = f"/api/videos/uid/{video.video_uid}/schedule"
+    assert client.put(path, json={"schedule_enabled": True, "scheduled_at": "2001-01-01T00:00:00Z"}).status_code == 422
+    assert client.put(path, json={"schedule_enabled": True, "scheduled_at": "tomorrow"}).status_code == 422
+    assert client.put(path, json={"schedule_enabled": True}).status_code == 422
+    client.login(other)
+    assert client.put(path, json={"schedule_enabled": True, "scheduled_at": "2999-01-01T00:00:00Z"}).status_code == 403
+    assert client.put("/api/videos/uid/nope/schedule",
+                      json={"schedule_enabled": True, "scheduled_at": "2999-01-01T00:00:00Z"}).status_code == 404
+    # went live on its schedule -> can't be re-armed
+    client.login(owner)
+    client.post(f"/api/videos/{video.video_uid}/publish")
+    row = db.get(models.Video, video.id)
+    row.scheduled_at = datetime(2000, 1, 1)
+    db.commit()
+    assert client.put(path, json={"schedule_enabled": True, "scheduled_at": "2999-01-01T00:00:00Z"}).status_code == 409
+
+
+def test_comments_enabled_false_really_turns_comments_off(client, db, make_user):
+    owner, fan = make_user("eng_owner"), make_user("eng_fan")
+    video = _video(db, owner)       # published
+    client.login(owner)
+    r = client.put(f"/api/videos/uid/{video.video_uid}/engagement-settings", json={"comments_enabled": False})
+    assert r.status_code == 200, r.text
+    client.login(fan)
+    r = client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "x"})
+    assert r.status_code == 403 and r.json()["message"] == "Comments are disabled for this video"
+    client.login(owner)
+    client.put(f"/api/videos/uid/{video.video_uid}/engagement-settings", json={"comments_enabled": True})
+    client.login(fan)
+    assert client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "x"}).status_code == 201
+
+
+def test_long_video_collaborators_and_revenue_split(client, db, make_user):
+    owner, collab, stranger = make_user("rs_owner"), make_user("rs_collab"), make_user("rs_stranger")
+    video = _video(db, owner)       # published: these used to answer 409 / 404
+    uid = video.video_uid
+    client.login(owner)
+    assert client.post(f"/api/videos/uid/{uid}/collaborators", json={"user_id": collab.id}).status_code == 200
+    assert client.post(f"/api/videos/uid/{uid}/collaborators", json={"user_id": owner.id}).status_code == 400
+    assert client.post(f"/api/videos/uid/{uid}/collaborators", json={"user_id": 99999}).status_code == 404
+    listed = client.get(f"/api/videos/uid/{uid}/collaborators").json()
+    assert [c["id"] for c in listed["collaborators"]] == [collab.id]
+
+    split = {"splits": [{"user_id": owner.id, "percentage": 70}, {"user_id": collab.id, "percentage": 30}]}
+    r = client.put(f"/api/videos/uid/{uid}/revenue-split", json=split)
+    assert r.status_code == 200, r.text
+    assert client.get(f"/api/videos/uid/{uid}/revenue-split").json()["splits"] == split["splits"]
+    bad = {"splits": [{"user_id": owner.id, "percentage": 50}, {"user_id": stranger.id, "percentage": 50}]}
+    assert client.put(f"/api/videos/uid/{uid}/revenue-split", json=bad).status_code == 400
+    assert client.put(f"/api/videos/uid/{uid}/revenue-split",
+                      json={"splits": [{"user_id": owner.id, "percentage": 90}]}).status_code == 400
+    # can't drop a collaborator who still has a share
+    assert client.delete(f"/api/videos/uid/{uid}/collaborators/{collab.id}").status_code == 409
+
+    # permissions: only the owner manages; a collaborator can see the list
+    client.login(stranger)
+    assert client.post(f"/api/videos/uid/{uid}/collaborators", json={"user_id": stranger.id}).status_code == 403
+    assert client.get(f"/api/videos/uid/{uid}/collaborators").status_code == 403
+    assert client.get(f"/api/videos/uid/{uid}/revenue-split").status_code == 403
+    assert client.put(f"/api/videos/uid/{uid}/revenue-split", json=split).status_code == 403
+    client.login(collab)
+    assert client.get(f"/api/videos/uid/{uid}/collaborators").status_code == 200
+
+    client.login(owner)
+    client.put(f"/api/videos/uid/{uid}/revenue-split", json={"splits": [{"user_id": owner.id, "percentage": 100}]})
+    assert client.delete(f"/api/videos/uid/{uid}/collaborators/{collab.id}").status_code == 200
+    assert client.get(f"/api/videos/uid/{uid}/collaborators").json()["collaborators"] == []
+
+
+def test_cover_can_be_replaced_after_publish(client, db, make_user, monkeypatch):
+    from app.routers import upload_uid_settings_routes as routes
+    deleted = []
+    monkeypatch.setattr(routes, "save_upload_file", lambda f, sub, **kw: (f"/static/{sub}/new.jpg", "image"))
+    monkeypatch.setattr(routes, "delete_media_file", deleted.append)
+    owner, other = make_user("cv_owner"), make_user("cv_other")
+    video = _video(db, owner)
+    row = db.get(models.Video, video.id)
+    row.thumbnail_url = "/static/video_thumbnails/old.jpg"
+    db.commit()
+    client.login(owner)
+    r = client.post(f"/api/videos/uid/{video.video_uid}/thumbnail", files={"file": ("c.jpg", b"x", "image/jpeg")})
+    assert r.status_code == 200, r.text
+    assert r.json()["thumbnail_url"] == "/static/video_thumbnails/new.jpg"
+    assert deleted == ["/static/video_thumbnails/old.jpg"]
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["thumbnail_url"] == "/static/video_thumbnails/new.jpg"
+    client.login(other)
+    assert client.post(f"/api/videos/uid/{video.video_uid}/thumbnail",
+                       files={"file": ("c.jpg", b"x", "image/jpeg")}).status_code == 403
+
+
+def test_attach_change_and_remove_audio_on_long_video(client, db, make_user, make_reel):
+    owner = make_user("au_owner")
+    video = _video(db, owner)
+    a1, a2 = models.Audio(title="one", audio_url="/static/audio/1.mp3"), models.Audio(title="two", audio_url="/static/audio/2.mp3")
+    db.add_all([a1, a2]); db.commit()
+    client.login(owner)
+    path = f"/api/videos/uid/{video.video_uid}"
+    assert client.patch(path, json={"audio_id": a1.id}).json()["audio_id"] == a1.id
+    assert client.patch(path, json={"audio_id": a2.id}).json()["audio_id"] == a2.id
+    r = client.patch(path, json={"audio_id": 999999})          # used to be a 500 (foreign key)
+    assert r.status_code == 404 and r.json()["message"] == "Audio not found"
+    assert client.patch(path, json={"audio_id": None}).json()["audio_id"] is None
+    # a sound whose source reel has remixing off can't be reused by others
+    other = make_user("au_other")
+    src = make_reel(other, remixing_enabled=False)
+    locked = models.Audio(title="locked", audio_url="/static/reels/x.mp4", source_reel_id=src.id)
+    db.add(locked); db.commit()
+    assert client.patch(path, json={"audio_id": locked.id}).status_code == 403
+
+
+def test_long_video_share_count(client, db, make_user):
+    owner, fan, friend = make_user("shc_owner"), make_user("shc_fan"), make_user("shc_friend")
+    video = _video(db, owner)
+    client.login(fan)
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["share_count"] == 0
+    r = client.post("/api/share/internal", json={"content_type": "video", "content_uid": video.video_uid,
+                                                 "recipient_ids": [friend.id, owner.id]})
+    assert r.status_code == 201, r.text
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["share_count"] == 2
+    client.login(owner)
+    assert client.get(f"/api/videos/uid/{video.video_uid}/insights").json()["engagement"]["shares"] == 2
+
+
+def test_reel_and_post_timestamps_are_timezone_aware(client, db, make_user, make_reel):
+    owner = make_user("tz2_owner")
+    reel = make_reel(owner, video_uid="tz2-reel")
+    client.login(owner)
+    value = client.get(f"/api/reels/uid/{reel.video_uid}").json()["created_at"]
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    assert parsed.utcoffset() is not None and parsed.utcoffset().total_seconds() == 0, value

@@ -143,64 +143,119 @@ def validate_clip_duration(clip_seconds: float | None, audio_duration: int | flo
 # ---------------------------------------------------------------- waveform
 
 def compute_waveform(public_url: str, bars: int = WAVEFORM_BARS) -> list[float] | None:
-    """Peak level per bar (0..1) of the file's audio track, or None."""
+    """Generate exactly `bars` normalized waveform peaks from real audio samples."""
+    if not isinstance(bars, int) or bars <= 0:
+        return None
+
     path = media_service._local_path_from_url(public_url) if public_url else None
-    if path is None or not path.exists():
+    if path is None or not path.is_file():
         return None
-    cmd = ["ffmpeg", "-v", "error", "-i", str(path), "-vn", "-ac", "1", "-ar", "8000", "-f", "s16le", "-"]
+
+    cmd = [
+        "ffmpeg", "-v", "error",
+        "-i", str(path),
+        "-map", "0:a:0",
+        "-vn",
+        "-ac", "1",
+        "-ar", "8000",
+        "-c:a", "pcm_s16le",
+        "-f", "s16le",
+        "pipe:1",
+    ]
+
     try:
-        raw = subprocess.run(cmd, capture_output=True, timeout=30).stdout
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=30,
+        )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
-        logger.warning("waveform: ffmpeg failed for %s: %s", public_url, exc)
+        logger.warning("Waveform generation failed for %s: %s", public_url, exc)
         return None
-    if not raw:
+
+    if result.returncode != 0 or not result.stdout:
+        logger.warning(
+            "FFmpeg waveform failed for %s: %s",
+            public_url,
+            result.stderr.decode(errors="ignore")[-500:],
+        )
         return None
-    # Standard library only: numpy is not in requirements.txt, and importing
-    # it here made the Remix action and GET /api/audio/{id} fail with 500 on
-    # servers without it. Same result as the previous numpy version.
+
     import sys
     from array import array
 
+    raw = result.stdout[:len(result.stdout) // 2 * 2]
     samples = array("h")
-    samples.frombytes(raw[: len(raw) // 2 * 2])
+    samples.frombytes(raw)
+
     if sys.byteorder == "big":
-        samples.byteswap()  # ffmpeg s16le is little-endian
-    n = len(samples)
-    if n == 0:
+        samples.byteswap()
+
+    if not samples:
         return None
-    # Same split as numpy.array_split: the first n % bars chunks get one extra sample.
-    base, extra = divmod(n, bars)
-    peaks, start = [], 0
-    for i in range(bars):
-        size = base + (1 if i < extra else 0)
+
+    base, extra = divmod(len(samples), bars)
+    peaks = []
+    start = 0
+
+    for index in range(bars):
+        size = base + (1 if index < extra else 0)
         chunk = samples[start:start + size]
         start += size
-        peaks.append(float(max(max(chunk), -min(chunk))) if size else 0.0)
-    top = max(peaks)
-    if top <= 0:
+
+        if size:
+            peak = max(abs(min(chunk)), abs(max(chunk)))
+        else:
+            peak = 0
+
+        peaks.append(float(peak))
+
+    maximum = max(peaks)
+
+    if maximum <= 0:
         return [0.0] * bars
-    return [round(p / top, 3) for p in peaks]
+
+    normalized = [round(value / maximum, 3) for value in peaks]
+    normalized[peaks.index(maximum)] = 1.0
+
+    return normalized
+    
 
 
 def ensure_audio_media_info(db: Session, audio: models.Audio) -> list[float] | None:
-    """Fill the track length once if missing, and return the waveform peaks
-    (computed on first use, cached in audio_waveforms)."""
+    """Fill duration and cache waveform peaks for an audio track."""
     changed = False
+
     if audio.duration_seconds is None:
-        seconds = media_service.get_video_duration(audio.audio_url)  # ffprobe reads audio files too
-        if seconds:
-            audio.duration_seconds = max(1, round(seconds))
+        seconds = media_service.get_video_duration(audio.audio_url)
+
+        if seconds is not None and math.isfinite(float(seconds)) and seconds > 0:
+            # Original audio follows whole-second rounding.
+            # Uploaded sounds use floor so 1.5 seconds becomes 1.
+            is_original = bool(audio.source_reel_id or audio.source_post_id)
+
+            if is_original:
+                duration = round(float(seconds))
+            else:
+                duration = math.floor(float(seconds))
+
+            audio.duration_seconds = max(1, duration)
             db.add(audio)
             changed = True
+
     cached = db.get(models.AudioWaveform, audio.id)
     peaks = cached.peaks if cached is not None else None
+
     if peaks is None:
-        peaks = compute_waveform(audio.audio_url)
-        if peaks:
+        peaks = compute_waveform(audio.audio_url, bars=WAVEFORM_BARS)
+
+        if peaks is not None and len(peaks) == WAVEFORM_BARS:
             db.add(models.AudioWaveform(audio_id=audio.id, peaks=peaks))
             changed = True
+
     if changed:
         db.commit()
+
     return peaks
 
 

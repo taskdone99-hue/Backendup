@@ -170,22 +170,34 @@ def _enforce_owner_comment_settings(db: Session, owner_id: int, commenter_id: in
         return
     if audience == "off":
         raise HTTPException(status_code=403, detail="Comments are turned off for this account")
-    follows_owner = db.query(models.Follow).filter_by(
+    # The setting belongs to the content OWNER, so "following" / "people you
+    # follow" = accounts the owner follows, and "followers" = accounts that
+    # follow the owner. Same meaning as the owner's mention setting
+    # (privacy_service: people_you_follow -> owner follows the author).
+    # These were swapped before, so "following" let anyone who simply
+    # followed the creator comment, i.e. effectively everyone.
+    commenter_follows_owner = db.query(models.Follow).filter_by(
         follower_id=commenter_id, following_id=owner_id
     ).first() is not None
-    owner_follows = db.query(models.Follow).filter_by(
+    owner_follows_commenter = db.query(models.Follow).filter_by(
         follower_id=owner_id, following_id=commenter_id
     ).first() is not None
     allowed = {
-        "following": follows_owner,
-        "people_you_follow": follows_owner,
-        "followers": owner_follows,
-        "your_followers": owner_follows,
-        "mutuals": follows_owner and owner_follows,
-        "people_you_follow_and_your_followers": follows_owner and owner_follows,
+        "following": owner_follows_commenter,
+        "people_you_follow": owner_follows_commenter,
+        "followers": commenter_follows_owner,
+        "your_followers": commenter_follows_owner,
+        "mutuals": commenter_follows_owner and owner_follows_commenter,
+        "people_you_follow_and_your_followers": commenter_follows_owner and owner_follows_commenter,
     }.get(audience, False)
     if not allowed:
-        raise HTTPException(status_code=403, detail="You are not allowed to comment on this content")
+        detail = {
+            "following": "Only people this creator follows can comment",
+            "people_you_follow": "Only people this creator follows can comment",
+            "followers": "Only followers of this creator can comment",
+            "your_followers": "Only followers of this creator can comment",
+        }.get(audience, "You are not allowed to comment on this content")
+        raise HTTPException(status_code=403, detail=detail)
 
 
 # Comments

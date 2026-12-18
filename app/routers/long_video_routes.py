@@ -13,7 +13,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app import models
-from app.services.long_video_visibility import can_view_video, visible_videos_clause
+from app.services.long_video_visibility import can_view_video, is_schedule_pending, visible_videos_clause
 from app.auth import get_current_user
 from app.database import get_db
 from app.services.media_service import (
@@ -22,7 +22,8 @@ from app.services.media_service import (
 )
 from types import SimpleNamespace
 
-from app.services import editor_state_service, media_jobs, tag_service
+from app.services import editor_state_service, media_jobs, remix_rules, tag_service
+from app.services.engagement import shares_count
 from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/videos", tags=["long-form videos"])
@@ -162,7 +163,12 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
         ),
         "category": row.category, "tags": row.tags or [],
         "views_count": views_count,
-        "share_count": None,
+        # Same Share rows POST /api/share/internal writes and the owner's
+        # insights count (was always null before).
+        "share_count": (
+            shares_count(db, models.ShareContentType.video, row.id)
+            if db is not None and not share_count_hidden else None
+        ),
         "share_count_hidden": share_count_hidden,
         "saved_count": saves_count,
         "save_count_hidden": save_count_hidden,
@@ -177,6 +183,9 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
         "audio_start_seconds": row.audio_start_seconds,
         "tag_user_ids": tag_service.video_tag_ids(db, row, viewer_id) if db is not None else [],
         "source": row.source,
+        # UTC; set while the video waits for its scheduled publish time
+        "scheduled_at": row.scheduled_at,
+        "is_scheduled": is_schedule_pending(row),
         "created_at": row.created_at, "updated_at": row.updated_at,
     }
 
@@ -192,6 +201,18 @@ def _apply_tag_update(db: Session, row: models.Video, user: models.User, updates
     created = tag_service.replace_tags(db, "video", row, user, ids)
     row.tag_user_ids = ids
     return created
+
+
+def _check_audio(db: Session, audio_id: int | None, user: models.User, current_audio_id: int | None = None) -> None:
+    """Attach / change audio: the sound must exist (an unknown id used to fail
+    with a 500 foreign-key error) and be reusable by this user. Keeping the
+    sound the video already has is always fine; audio_id=null removes it."""
+    if audio_id is None or audio_id == current_audio_id:
+        return
+    audio = db.query(models.Audio).filter(models.Audio.id == audio_id).first()
+    if audio is None:
+        raise HTTPException(status_code=404, detail="Audio not found")
+    remix_rules.require_audio_reusable(db, audio, user.id)
 
 
 def _owned(db: Session, video_id: int, user: models.User) -> models.Video:
@@ -274,6 +295,7 @@ def create_video(
         raise HTTPException(status_code=422, detail="A maximum of 30 tags is allowed")
 
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
+    _check_audio(db, audio_id, current_user)  # before the file is saved
     parsed_tag_user_ids = []
     if tag_user_ids:
         try:
@@ -455,6 +477,8 @@ def update_video_by_uid(
 ):
     row = _owned_by_uid(db, video_uid, current_user)
     updates = payload.model_dump(exclude_unset=True)
+    if "audio_id" in updates:
+        _check_audio(db, updates["audio_id"], current_user, row.audio_id)
     coordinates = updates.pop("location_coordinates", None)
     new_tags = _apply_tag_update(db, row, current_user, updates)
 
@@ -487,6 +511,8 @@ def update_video(
 ):
     row = _owned(db, video_id, current_user)
     updates = payload.model_dump(exclude_unset=True)
+    if "audio_id" in updates:
+        _check_audio(db, updates["audio_id"], current_user, row.audio_id)
     coordinates = updates.pop("location_coordinates", None)
     new_tags = _apply_tag_update(db, row, current_user, updates)
     if "editor_state" in updates and updates["editor_state"] is not None:

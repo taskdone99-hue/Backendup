@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app import models, schemas
+from app.services.long_video_visibility import can_view_video, visible_videos_clause
 from app.auth import get_current_user
 from app.services.video_settings_service import require_reel_viewable, viewer_can_view
 
@@ -67,18 +68,12 @@ def _saved_video_visibility_clause(viewer_id: int):
     """A saved long video stays listed while the viewer may still open it:
     their own video, or a PUBLISHED public one (same rule as GET
     /api/videos/saved and the video detail APIs)."""
-    return or_(
-        models.Video.user_id == viewer_id,
-        (models.Video.visibility == "public") & (models.Video.upload_status == "PUBLISHED"),
-    )
+    return visible_videos_clause(viewer_id)  # also hides videos still waiting for their schedule
 
 
 def _save_video(db: Session, video_id: int, viewer: models.User) -> None:
     video = db.query(models.Video).filter(models.Video.id == video_id).first()
-    if video is None or (
-        video.user_id != viewer.id
-        and (video.visibility != "public" or video.upload_status != "PUBLISHED")
-    ):
+    if not can_view_video(video, viewer.id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
     exists = db.query(models.VideoSavedItem.id).filter_by(video_id=video_id, user_id=viewer.id).first()
     if exists is None:

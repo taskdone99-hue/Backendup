@@ -144,10 +144,7 @@ def get_saved_videos(
         )
         .filter(
             models.VideoSavedItem.user_id == user.id,
-            (
-                ((models.Video.visibility == "public") & (models.Video.upload_status == "PUBLISHED"))
-                | (models.Video.user_id == user.id)
-            ),
+            visible_videos_clause(user.id),
         )
     )
 

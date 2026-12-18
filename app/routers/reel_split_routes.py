@@ -23,9 +23,11 @@ from app import models, schemas
 from app.auth import get_current_user
 from app.database import get_db
 from app.routers.video_routes import (
+    _get_owned_long_video_by_uid,
     _get_owned_video_by_uid_or_404,
     _get_owned_video_or_404,
 )
+from app.services import video_settings_service as vss
 
 router = APIRouter(tags=["Reel split settings"])
 
@@ -78,6 +80,14 @@ def _reel_by_uid(db: Session, uid: str, user: models.User) -> models.Reel:
     return _get_owned_video_by_uid_or_404(db, uid, user)
 
 
+def _reel_or_long_video_by_uid(db: Session, uid: str, user: models.User):
+    """/api/videos/uid/{video_uid}/revenue-split: a reel UID, else a long video UID."""
+    if db.query(models.Reel.id).filter(models.Reel.video_uid == uid).first():
+        return _get_owned_video_by_uid_or_404(db, uid, user)
+    video = _get_owned_long_video_by_uid(db, uid, user)
+    return video if video is not None else _get_owned_video_by_uid_or_404(db, uid, user)
+
+
 def _reel_by_id(db: Session, reel_id: int, user: models.User) -> models.Reel:
     return _get_owned_video_or_404(db, reel_id, user)
 
@@ -98,6 +108,9 @@ def _register(path: str, param: str, resolve, model, request_schema, response_sc
     def _get(request: Request, db: Session = Depends(get_db),
              user: models.User = Depends(get_current_user)):
         reel = resolve(db, _key(request), user)
+        if isinstance(reel, models.Video):  # long video: kept with its settings
+            splits = [schemas.RevenueShareOut(**s) for s in vss.long_video_revenue_split(db, reel)]
+            return response_schema(message=f"{label} fetched", splits=splits)
         return response_schema(message=f"{label} fetched", splits=_read(db, model, reel))
 
     def _put(request: Request, payload: request_schema, db: Session = Depends(get_db),
@@ -131,4 +144,5 @@ _register("/api/reels/{reel_uid}/watch-time-split", "reel_uid", _reel_by_uid, **
 # Revenue split: reel UID (PUT+GET); GET only for the routes whose PUT is in video_routes.
 _register("/api/reels/{reel_uid}/revenue-split", "reel_uid", _reel_by_uid, **_REV)
 _register("/api/videos/{video_id}/revenue-split", "video_id", _reel_by_id, with_put=False, **_REV)
-_register("/api/videos/uid/{video_uid}/revenue-split", "video_uid", _reel_by_uid, with_put=False, **_REV)
+_register("/api/videos/uid/{video_uid}/revenue-split", "video_uid", _reel_or_long_video_by_uid,
+          with_put=False, **_REV)

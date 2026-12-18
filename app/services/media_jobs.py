@@ -241,8 +241,15 @@ def _run(db: Session, job: models.MediaProcessingJob, target) -> dict:
         if target.width and target.height:
             target.aspect_ratio = f"{target.width}:{target.height}"
             target.orientation = "horizontal" if target.width > target.height else "vertical"
-    if job.kind in ("reel_create", "video_create"):
-        target.upload_status = "PUBLISHED"  # was hidden from feeds while PROCESSING
+    if job.kind == "lifecycle_upload":
+        # Lifecycle contract: the upload stays PROCESSING after the background
+        # work; the app calls POST .../complete to make it READY (complete
+        # refuses while the job is still queued/processing, see
+        # upload_lifecycle_routes._require_processed).
+        pass
+    elif job.kind in ("reel_create", "video_create"):
+        target.upload_status = "PUBLISHED"
+
     target.upload_progress = 100
     db.commit()
     return {

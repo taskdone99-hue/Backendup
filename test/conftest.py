@@ -74,6 +74,26 @@ def _no_notification_sockets_or_push(monkeypatch):
     monkeypatch.setattr(notification_service, "send_push", lambda *args, **kwargs: None)
 
 
+@pytest.fixture(autouse=True)
+def _app_database_for_this_module(request):
+    """Several test modules point app.database.engine / SessionLocal at their
+    own in-memory database at import time. Imports happen during collection,
+    so the last module collected won for the whole run, and any test reading
+    database.SessionLocal / database.engine (schema_sync, "restart" checks)
+    got another module's database — those tests passed alone and failed in
+    the full suite. Select the right database before every test: the
+    module's own test_engine / TestSessionLocal if it defines them, otherwise
+    this file's."""
+    module = request.module
+    saved = database.engine, database.SessionLocal
+    database.engine = getattr(module, "test_engine", _engine)
+    database.SessionLocal = getattr(module, "TestSessionLocal", _TestingSessionLocal)
+    yield
+    # put back what was there, so tests outside this folder (the root
+    # test_smoke.py) keep the database they set up for themselves
+    database.engine, database.SessionLocal = saved
+
+
 @pytest.fixture()
 def db():
     """A fresh schema per test, so tests can't leak rows into each other."""

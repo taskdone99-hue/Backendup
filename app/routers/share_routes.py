@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app import models, schemas
+from app.services.long_video_visibility import can_view_video
 from app.auth import get_current_user, get_current_user_optional
 from app.services.privacy_service import is_blocked
 from app.routers.content_routes import _require_author_visible
@@ -62,9 +63,7 @@ def _require_video_shareable(db: Session, video: models.Video, viewer_id: int) -
     stance as GET /api/videos/uid/{uid}. The owner's "allow sharing"
     switch turns sharing off for everybody but the owner."""
     is_owner = video.user_id == viewer_id
-    if not is_owner and (
-        (video.upload_status or "PUBLISHED") != "PUBLISHED" or video.visibility != "public"
-    ):
+    if not can_view_video(video, viewer_id):  # draft / private / scheduled
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
     if not is_owner and not video.allow_sharing:
         raise HTTPException(

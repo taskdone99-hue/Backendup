@@ -81,6 +81,20 @@ def _get_owned_video_by_uid_or_404(
 
 
 
+def _get_owned_long_video_by_uid(
+    db: Session, video_uid: str, current_user: models.User
+) -> models.Video | None:
+    """Long video (models.Video) with this UID, or None if there is none.
+    Same 403 rule as the reel lookup for someone else's video."""
+    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
+    if video is not None and video.user_id != current_user.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="You can only manage your own videos",
+        )
+    return video
+
+
 def _get_owned_video_or_404(
     db: Session, video_id: int, current_user: models.User
 ) -> models.Reel:
@@ -371,7 +385,17 @@ def update_revenue_split_by_uid(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Replace the revenue split using the video's public UID."""
+    """Replace the revenue split using the video's public UID. Works for a
+    reel's video_uid and for a long video's video_uid (stored with the long
+    video's settings; before this a long-video UID answered 404)."""
+    if not db.query(models.Reel.id).filter(models.Reel.video_uid == video_uid).first():
+        long_video = _get_owned_long_video_by_uid(db, video_uid, current_user)
+        if long_video is not None:
+            splits = vss.replace_long_video_revenue_split(db, long_video, payload.splits)
+            return schemas.RevenueSplitResponse(
+                message="Revenue split updated",
+                splits=[schemas.RevenueShareOut(**s) for s in splits],
+            )
     video = _get_owned_video_by_uid_or_404(db, video_uid, current_user)
     video_id = video.id
 

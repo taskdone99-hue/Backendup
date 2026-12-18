@@ -34,15 +34,19 @@ def link_filter():
 # Presence (online / last seen) — gated by "Show activity status"
 # ---------------------------------------------------------------------------
 
-def activity_status_visible_map(db: Session, user_ids: Iterable[int], viewer_id: int | None = None) -> dict[int, bool]:
+def activity_status_visible_map(db: Session, user_ids: Iterable[int], viewer_id: int | None = None,
+                                *, restricters: set[int] | None = None) -> dict[int, bool]:
     """user_id -> whether that user lets others see their activity status.
     With viewer_id: people who restricted the viewer show as hidden to them
-    (Restrict: "They can't see when you're online")."""
+    (Restrict: "They can't see when you're online"). `restricters` = everyone
+    who restricted the viewer, when the caller already loaded it."""
     ids = {int(u) for u in user_ids}
     if not ids:
         return {}
     hidden_from_viewer: set[int] = set()
-    if viewer_id is not None:
+    if viewer_id is not None and restricters is not None:
+        hidden_from_viewer = set(restricters) & ids
+    elif viewer_id is not None:
         hidden_from_viewer = {
             r[0] for r in db.query(models.UserRestrict.restricter_id).filter(
                 models.UserRestrict.restricted_id == viewer_id, models.UserRestrict.restricter_id.in_(ids)).all()

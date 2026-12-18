@@ -310,3 +310,73 @@ def normalize_age_restriction(raw):
     if key in _AGE_ALL:
         return "below_18"
     return raw
+
+
+# ---------------------------------------------------------------------------
+# Long videos (models.Video): collaborators and revenue split
+# ---------------------------------------------------------------------------
+# Long videos have no reel_collaborators / reel_revenue_shares rows (those
+# tables point at reels.id). Their per-video settings already live in the
+# existing upload_uid_settings JSON row (content_type="video"), written by
+# /api/videos/uid/{video_uid}/... — collaborators and the revenue split are
+# kept there too, so no new table is needed.
+
+def long_video_settings(db: Session, video: models.Video) -> dict:
+    row = (
+        db.query(models.UploadUIDSettings)
+        .filter_by(content_type="video", content_id=video.id)
+        .first()
+    )
+    return dict(row.settings or {}) if row is not None else {}
+
+
+def save_long_video_setting(db: Session, video: models.Video, key: str, value) -> dict:
+    row = (
+        db.query(models.UploadUIDSettings)
+        .filter_by(content_type="video", content_id=video.id)
+        .first()
+    )
+    if row is None:
+        row = models.UploadUIDSettings(content_type="video", content_id=video.id, settings={})
+        db.add(row)
+    data = dict(row.settings or {})
+    if value is None:
+        data.pop(key, None)
+    else:
+        data[key] = value
+    row.settings = data  # reassign so the JSON change is persisted
+    db.commit()
+    return data
+
+
+def long_video_collaborator_ids(db: Session, video: models.Video) -> list[int]:
+    ids = long_video_settings(db, video).get("collaborators") or []
+    return [i for i in ids if isinstance(i, int) and not isinstance(i, bool)]
+
+
+def long_video_revenue_split(db: Session, video: models.Video) -> list[dict]:
+    splits = long_video_settings(db, video).get("revenue_split") or []
+    return [
+        {"user_id": s["user_id"], "percentage": s["percentage"]}
+        for s in splits
+        if isinstance(s, dict) and "user_id" in s and "percentage" in s
+    ]
+
+
+def replace_long_video_revenue_split(db: Session, video: models.Video, splits) -> list[dict]:
+    """Same rules as the reel revenue split: only the creator or one of the
+    video's collaborators may get a share (the request schema already checks
+    "each user once" and "sums to 100"). Replaces the whole split."""
+    allowed = set(long_video_collaborator_ids(db, video)) | {video.user_id}
+    for entry in splits:
+        if entry.user_id not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"User {entry.user_id} must be the creator or a tagged "
+                    "collaborator before getting a revenue share"
+                ),
+            )
+    value = [{"user_id": e.user_id, "percentage": e.percentage} for e in splits]
+    save_long_video_setting(db, video, "revenue_split", value)
+    return value

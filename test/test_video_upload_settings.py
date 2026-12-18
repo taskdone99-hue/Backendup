@@ -712,7 +712,8 @@ def test_schedule_enable_saves_and_returns_utc(client, make_user, make_reel, db)
     assert datetime.fromisoformat(body["scheduled_at"]) == when
     assert body["video"]["schedule_enabled"] is True
     db.refresh(reel)
-    assert reel.schedule_enabled is True and reel.scheduled_at == when.replace(tzinfo=None)
+    # stored as naive UTC; loaded values are marked UTC (app/database.py)
+    assert reel.schedule_enabled is True and vss.as_utc(reel.scheduled_at) == when
     detail = client.get(f"/api/reels/{reel.id}").json()  # owner sees it
     assert detail["schedule_enabled"] is True
     assert datetime.fromisoformat(detail["scheduled_at"]) == when

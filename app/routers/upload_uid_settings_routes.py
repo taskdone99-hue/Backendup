@@ -10,10 +10,13 @@ from sqlalchemy.orm import Session
 
 from app.services.video_settings_service import normalize_age_restriction
 from app import models
+from app.schemas import UserSummaryOut
 from app.auth import get_current_user
 from app.services import video_settings_service as vss
 from app.database import get_db
-from app.services.media_service import save_upload_file
+from app.services import long_video_visibility
+from app.services.media_service import delete_media_file, save_upload_file
+from app.services.privacy_service import is_blocked
 
 
 router = APIRouter(tags=["UID upload settings"])
@@ -24,8 +27,12 @@ ALLOWED = {
 }
 
 
-def _record(db: Session, model, uid: str, user):
-    """Fetch an upload by its stored UID and enforce ownership/pre-publish state."""
+def _record(db: Session, model, uid: str, user, *, allow_published: bool = False):
+    """Fetch an upload by its stored UID and enforce ownership/pre-publish state.
+
+    `allow_published` is used for long videos (models.Video): they have no
+    separate published-ID settings API, so schedule / collaborators / cover /
+    engagement settings keep working on these UID routes after publish."""
     row = db.query(model).filter(model.video_uid == uid).first()
 
     if row is None:
@@ -37,7 +44,7 @@ def _record(db: Session, model, uid: str, user):
             detail="You can only manage your own uploads",
         )
 
-    if row.upload_status == "PUBLISHED":
+    if row.upload_status == "PUBLISHED" and not allow_published:
         raise HTTPException(
             status_code=409,
             detail="Upload is already published; use the published-ID settings API",
@@ -90,8 +97,10 @@ def _uid_from_request(request: Request, uid_name: str) -> str:
 
 
 def _register(kind: str, model, uid_name: str, base: str):
-    def get_row(db: Session, uid: str, user):
-        return _record(db, model, uid, user)
+    def get_row(db: Session, uid: str, user, *, after_publish: bool = False):
+        # after_publish only applies to long videos; reels keep the 409 and
+        # use their published-ID APIs.
+        return _record(db, model, uid, user, allow_published=after_publish and kind == "video")
 
     @router.get(f"{base}/{{{uid_name}}}/editor-state")
     def get_editor_state(
@@ -212,7 +221,7 @@ def _register(kind: str, model, uid_name: str, base: str):
         user=Depends(get_current_user),
     ):
         uid = _uid_from_request(request, uid_name)
-        row = get_row(db, uid, user)
+        row = get_row(db, uid, user, after_publish=True)
 
         enabled = payload.get("schedule_enabled", True)
         scheduled_at = payload.get("scheduled_at")
@@ -227,6 +236,20 @@ def _register(kind: str, model, uid_name: str, base: str):
             raise HTTPException(
                 status_code=422,
                 detail="scheduled_at is required when schedule_enabled is true",
+            )
+
+        if (
+            enabled
+            and kind == "video"
+            and row.upload_status == "PUBLISHED"
+            and row.scheduled_at is not None
+            and not long_video_visibility.is_schedule_pending(row)
+        ):
+            # Same rule as PUT /api/videos/{id}/schedule for reels: once a
+            # video went live on its schedule, the schedule is history.
+            raise HTTPException(
+                status_code=409,
+                detail="This video was already published on its schedule; the schedule can't be changed",
             )
 
         stored_at = None
@@ -258,6 +281,12 @@ def _register(kind: str, model, uid_name: str, base: str):
             row.schedule_enabled = enabled
             row.scheduled_at = stored_at
             db.commit()
+        else:
+            # Long video: the column is what hides it until the time comes
+            # (long_video_visibility); before this, the schedule was only
+            # stored in the settings JSON and the video went live on publish.
+            row.scheduled_at = stored_at
+            db.commit()
 
         return _settings_response(kind, uid, data)
 
@@ -268,13 +297,17 @@ def _register(kind: str, model, uid_name: str, base: str):
         user=Depends(get_current_user),
     ):
         uid = _uid_from_request(request, uid_name)
-        row = get_row(db, uid, user)
+        row = get_row(db, uid, user, after_publish=True)
 
         value = {"schedule_enabled": False, "scheduled_at": None}
         data = _save(db, kind, row, "schedule", value)
 
         if kind == "reel":
             row.schedule_enabled = False
+            row.scheduled_at = None
+            db.commit()
+        else:
+            # A published video that was still waiting goes live now.
             row.scheduled_at = None
             db.commit()
 
@@ -319,7 +352,7 @@ def _register(kind: str, model, uid_name: str, base: str):
         user=Depends(get_current_user),
     ):
         uid = _uid_from_request(request, uid_name)
-        row = get_row(db, uid, user)
+        row = get_row(db, uid, user, after_publish=True)
 
         collaborator_id = payload.get("user_id")
         if (
@@ -342,6 +375,16 @@ def _register(kind: str, model, uid_name: str, base: str):
                 status_code=404,
                 detail="Collaborator user not found",
             )
+        if collaborator_id == row.user_id:
+            raise HTTPException(
+                status_code=400,
+                detail="You can't add yourself as a collaborator",
+            )
+        if is_blocked(db, row.user_id, collaborator_id):
+            raise HTTPException(
+                status_code=403,
+                detail="You can't add this user as a collaborator",
+            )
 
         obj = _get_settings(db, kind, row)
         current = (
@@ -356,6 +399,66 @@ def _register(kind: str, model, uid_name: str, base: str):
         data = _save(db, kind, row, "collaborators", current)
         return _settings_response(kind, uid, data)
 
+    if kind == "video":
+        def _video_and_collaborators(db: Session, uid: str, user):
+            row = db.query(model).filter(model.video_uid == uid).first()
+            if row is None:
+                raise HTTPException(status_code=404, detail="Upload UID not found")
+            ids = vss.long_video_collaborator_ids(db, row)
+            return row, ids
+
+        @router.get(f"{base}/{{{uid_name}}}/collaborators")
+        def list_collaborators(
+            request: Request,
+            db: Session = Depends(get_db),
+            user=Depends(get_current_user),
+        ):
+            """Owner and the video's collaborators can see who is credited."""
+            uid = _uid_from_request(request, uid_name)
+            row, ids = _video_and_collaborators(db, uid, user)
+            if user.id != row.user_id and user.id not in ids:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only the owner or a collaborator can view collaborators",
+                )
+            users = {
+                u.id: u for u in db.query(models.User).filter(models.User.id.in_(ids)).all()
+            } if ids else {}
+            return {
+                uid_name: uid,
+                "owner_id": row.user_id,
+                "collaborators": [
+                    UserSummaryOut.model_validate(users[i]).model_dump()
+                    for i in ids if i in users
+                ],
+            }
+
+        @router.delete(f"{base}/{{{uid_name}}}/collaborators/{{user_id}}")
+        def remove_collaborator(
+            request: Request,
+            user_id: int,
+            db: Session = Depends(get_db),
+            user=Depends(get_current_user),
+        ):
+            """The owner removes a collaborator, or a collaborator leaves."""
+            uid = _uid_from_request(request, uid_name)
+            row, ids = _video_and_collaborators(db, uid, user)
+            if user.id != row.user_id and user.id != user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="Only the owner can remove other collaborators",
+                )
+            if user_id not in ids:
+                raise HTTPException(status_code=404, detail="Collaborator not found")
+            if any(s["user_id"] == user_id for s in vss.long_video_revenue_split(db, row)):
+                raise HTTPException(
+                    status_code=409,
+                    detail="This collaborator has a revenue share; update the revenue split first",
+                )
+            remaining = [i for i in ids if i != user_id]
+            data = vss.save_long_video_setting(db, row, "collaborators", remaining)
+            return _settings_response(kind, uid, data)
+
     @router.put(f"{base}/{{{uid_name}}}/engagement-settings")
     def set_engagement(
         request: Request,
@@ -364,7 +467,7 @@ def _register(kind: str, model, uid_name: str, base: str):
         user=Depends(get_current_user),
     ):
         uid = _uid_from_request(request, uid_name)
-        row = get_row(db, uid, user)
+        row = get_row(db, uid, user, after_publish=True)
 
         allowed = {
             "comments_enabled",
@@ -389,6 +492,12 @@ def _register(kind: str, model, uid_name: str, base: str):
         if kind == "reel":
             for key, value in payload.items():
                 setattr(row, key, value)
+            db.commit()
+        elif "comments_enabled" in payload:
+            # Long video: models.Video.allow_comments is what the comment APIs
+            # check. Before this it was only stored in the settings JSON, so
+            # turning comments off had no effect.
+            row.allow_comments = payload["comments_enabled"]
             db.commit()
 
         return _settings_response(kind, uid, data)
@@ -431,7 +540,7 @@ def _register(kind: str, model, uid_name: str, base: str):
         user=Depends(get_current_user),
     ):
         uid = _uid_from_request(request, uid_name)
-        row = get_row(db, uid, user)
+        row = get_row(db, uid, user, after_publish=True)
 
         url, media_kind = save_upload_file(
             file,
@@ -440,14 +549,18 @@ def _register(kind: str, model, uid_name: str, base: str):
         )
 
         if media_kind != "image":
+            delete_media_file(url)  # don't keep the rejected upload on disk
             raise HTTPException(
                 status_code=400,
                 detail="Cover must be an image",
             )
 
+        old_url = row.thumbnail_url
         row.thumbnail_url = url
         data = _save(db, kind, row, "thumbnail_url", url)
         db.commit()
+        if kind == "video" and old_url and old_url != url:
+            delete_media_file(old_url)  # replaced cover (same as PUT /api/videos/{id}/thumbnail)
 
         return {
             **_settings_response(kind, uid, data),

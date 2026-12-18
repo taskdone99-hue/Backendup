@@ -13,6 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.database import get_db, SessionLocal
 from app import models, schemas
+from app.services.long_video_visibility import can_view_video
 from app.auth import get_current_user, get_user_from_raw_token
 from app.ws_manager import manager
 from app.services.notification_service import notify_user
@@ -220,7 +221,7 @@ def _video_visible_to(db: Session, video: models.Video, viewer_id: int | None) -
     account-level block / private-account rule used for posts and reels."""
     if viewer_id is not None and viewer_id == video.user_id:
         return True
-    if (video.upload_status or "PUBLISHED") != "PUBLISHED" or video.visibility != "public":
+    if not can_view_video(video, viewer_id):  # draft / private / scheduled
         return False
     try:
         _require_author_visible(db, video.user, viewer_id)
@@ -388,7 +389,8 @@ def _is_shot(message: models.Message) -> bool:
     return bool(message.media_url) and kind in ("image", "video") and not message.is_deleted
 
 
-def _message_extras(db: Session, messages: list[models.Message], viewer_id: int | None) -> dict:
+def _message_extras(db: Session, messages: list[models.Message], viewer_id: int | None,
+                    restricters: set[int] | None = None) -> dict:
     """Viewer-specific bits for a batch of messages, a fixed number of queries:
     stars, Shot replays, Shot Replays settings, and who restricted the viewer."""
     from app.routers.chat_conversation_settings_routes import shot_replay_allowance, shot_replay_alerts
@@ -411,14 +413,17 @@ def _message_extras(db: Session, messages: list[models.Message], viewer_id: int 
             models.ConversationThemePreference.conversation_id.in_(conv_ids)).all()}
         extras["allowances"] = {cid: shot_replay_allowance(settings.get(cid)) for cid in conv_ids}
         extras["alerts"] = {cid: shot_replay_alerts(prefs.get(cid)) for cid in conv_ids}
-    if any(m.sender_id == viewer_id for m in messages):
+    if restricters is not None:
+        extras["restricters"] = set(restricters)  # already loaded by the caller
+    elif any(m.sender_id == viewer_id for m in messages):
         extras["restricters"] = {r[0] for r in db.query(models.UserRestrict.restricter_id).filter(
             models.UserRestrict.restricted_id == viewer_id).all()}
     return extras
 
 
 def _to_message_outs(
-    db: Session, messages: list[models.Message], viewer_id: int | None
+    db: Session, messages: list[models.Message], viewer_id: int | None,
+    restricters: set[int] | None = None,
 ) -> dict[int, schemas.MessageOut]:
     """Bulk version of _to_message_out: delivery statuses and reply previews
     for every message come from two queries total instead of two per
@@ -436,7 +441,7 @@ def _to_message_outs(
         {o.id: o for o in db.query(models.Message).filter(models.Message.id.in_(reply_ids)).all()}
         if reply_ids else {}
     )
-    extras = _message_extras(db, messages, viewer_id)
+    extras = _message_extras(db, messages, viewer_id, restricters)
     return {
         m.id: _to_message_out(
             db, m, viewer_id,
@@ -512,6 +517,7 @@ def _build_conversation_outs(
             }
 
     muted_ids: set[int] = set()
+    restricters: set[int] = set()
     streak_rows: dict[int, models.ChatStreak] = {}
     visible: dict[int, bool] = {}
     story_ids: set[int] = set()
@@ -525,12 +531,17 @@ def _build_conversation_outs(
                 mute_active_clause(),
             ).all()
         }
-        visible = chat_read_service.activity_status_visible_map(db, user_ids, viewer_id)
+        # Who restricted the viewer: loaded once, used for presence and for
+        # the last messages' read receipts below.
+        restricters = {r[0] for r in db.query(models.UserRestrict.restricter_id).filter(
+            models.UserRestrict.restricted_id == viewer_id).all()}
+        visible = chat_read_service.activity_status_visible_map(db, user_ids, viewer_id, restricters=restricters)
         story_ids = chat_read_service.users_with_visible_active_story(db, viewer_id, user_ids)
         direct_ids = [c.id for c in conversations if not c.is_group]
         streak_rows = chat_streak_service.streaks_by_conversation(db, direct_ids)
 
-    message_outs = _to_message_outs(db, list(last_messages.values()), viewer_id)
+    message_outs = _to_message_outs(db, list(last_messages.values()), viewer_id,
+                                     restricters if viewer_id is not None else None)
     today = chat_streak_service.streak_day()
 
     items: list[schemas.ConversationOut] = []
@@ -1045,11 +1056,19 @@ def _chat_list_count(db: Session, viewer_id: int, filter: str, direction: str = 
 
 
 def _badge_counts(db: Session, viewer_id: int) -> dict:
-    return {
-        "unread_conversations_count": _chat_list_count(db, viewer_id, "unread"),
-        "requests_count": _chat_list_count(db, viewer_id, "requests", "incoming"),
-        "outgoing_requests_count": _chat_list_count(db, viewer_id, "requests", "outgoing"),
+    """The three tab badges in ONE query (three scalar sub-selects) instead of
+    one query each; each uses the same query as its list."""
+    specs = {
+        "unread_conversations_count": ("unread", "incoming"),
+        "requests_count": ("requests", "incoming"),
+        "outgoing_requests_count": ("requests", "outgoing"),
     }
+    columns = []
+    for name, (list_filter, direction) in specs.items():
+        base, _ = _chat_list_query(viewer_id, list_filter, direction)
+        columns.append(select(func.count()).select_from(base.subquery()).scalar_subquery().label(name))
+    row = db.execute(select(*columns)).one()
+    return {name: int(getattr(row, name) or 0) for name in specs}
 
 
 @router.get("/conversations", response_model=schemas.ConversationsResponse)

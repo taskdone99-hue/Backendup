@@ -37,7 +37,7 @@ def original(static_dir, make_user, make_reel):
     """priya.ux's reel with a real 1.5s video (its sound becomes the original audio)."""
     owner = make_user("priya_ux")
     name = f"{uuid.uuid4().hex}.mp4"
-    shutil.copy(MEDIA / "clip.mp4", static_dir / "reels" / name)
+    shutil.copy(MEDIA / "clip_with_audio.mp4", static_dir / "reels" / name)
     reel = make_reel(owner, video_url=f"/static/reels/{name}", video_uid=str(uuid.uuid4()),
                      caption="120Hz OLED Pulse", thumbnail_url="/static/thumbnails/pulse.jpg",
                      duration_seconds=1.5)
@@ -208,7 +208,7 @@ def test_uploaded_sound_gets_duration_waveform_and_audio_target(client, make_use
     assert r.status_code == 201, r.text
     audio_id = r.json()["id"]
     d = client.get(f"/api/audio/{audio_id}").json()
-    assert d["duration_seconds"] == 1 and len(d["waveform"]) == 48
+    assert d["duration_seconds"] == 2 and len(d["waveform"]) == 48
     assert d["is_original"] is False and d["label"] is None and d["original_reel"] is None
     assert d["owner"]["username"] == "beatmaker"
     assert d["can_remix"] is True

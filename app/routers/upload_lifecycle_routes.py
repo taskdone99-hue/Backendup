@@ -507,38 +507,69 @@ def publish_video(
 
 
 def _retry(db, model, uid, user, *, failed_only=False):
-    row = _get(db, model, uid, user)
+    """Retry an upload.
 
-    if failed_only:
-        # Only a FAILED upload may be retried. The status check is part of
-        # the UPDATE itself, so two concurrent retries can't both succeed:
-        # the loser matches 0 rows and gets a 409.
-        claimed = (
-            db.query(model)
-            .filter(model.id == row.id, func.upper(model.upload_status) == "FAILED")
-            .update(
-                {"upload_status": "PENDING", "upload_progress": 0},
-                synchronize_session=False,
-            )
+    * If the latest media-processing job belongs to the current file and its
+      file is still on disk, that job is re-queued (status PROCESSING) so the
+      upload is processed again without a re-upload.
+    * Otherwise the upload goes back to PENDING / 0% so the app uploads the
+      file again (the original contract of this endpoint).
+
+    Reels (failed_only=True) can only be retried while FAILED. The status check
+    is part of the UPDATE itself, so two concurrent or repeated retries can't
+    both succeed: the second matches 0 rows and gets a 409.
+    """
+    row = _get(db, model, uid, user)
+    status = (row.upload_status or "").upper()
+    retryable = ("FAILED",) if failed_only else ("PENDING", "FAILED", "PROCESSING")
+    if status not in retryable:
+        detail = (
+            f"Only failed uploads can be retried (current status: {row.upload_status})"
+            if failed_only else f"Upload cannot be retried (current status: {row.upload_status})"
         )
-        db.commit()
-        if claimed == 0:
-            db.refresh(row)
-            raise HTTPException(
-                409,
-                f"Only failed uploads can be retried (current status: {row.upload_status})",
-            )
+        raise HTTPException(409, detail)
+
+    job = media_jobs.latest_job_for(
+        db,
+        "reel" if model is models.Reel else "video",
+        row.id,
+    )
+    job_matches = job is not None and row.video_url and job.source_url == row.video_url
+    if job_matches and job.status in ("queued", "processing"):
+        raise HTTPException(
+            409,
+            f"Only failed or completed jobs can be retried (current status: {job.status})",
+        )
+
+    # Claim the retry atomically (FAILED -> PENDING for reels).
+    claimed = (
+        db.query(model)
+        .filter(model.id == row.id, func.upper(model.upload_status).in_(retryable))
+        .update({"upload_status": "PENDING", "upload_progress": 0}, synchronize_session=False)
+    )
+    db.commit()
+    if claimed == 0:
         db.refresh(row)
-    else:
-        row.upload_status = "PENDING"
-        row.upload_progress = 0
-        db.commit()
+        raise HTTPException(
+            409,
+            f"Only failed uploads can be retried (current status: {row.upload_status})",
+        )
+    db.refresh(row)
+
+    message = "Retry initialized"
+    if job_matches:
+        try:
+            media_jobs.retry(db, job)  # re-process the stored file (PROCESSING)
+            message = "Retry initialized; processing the uploaded file again"
+        except FileNotFoundError:
+            # The file is gone: stay PENDING so the app uploads it again.
+            db.rollback()
+            message = "Retry initialized; upload the file again"
 
     return {
-        "message": "Retry initialized",
+        "message": message,
         **_status(db, model, uid, user),
     }
-
 
 @router.post("/api/reels/{reel_uid}/retry")
 def retry_reel(

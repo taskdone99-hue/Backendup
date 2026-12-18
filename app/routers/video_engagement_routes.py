@@ -102,7 +102,8 @@ def _check_video_for_comments(db: Session, video: models.Video | None, viewer_id
     if video is None or video.upload_status != "PUBLISHED":
         raise HTTPException(404, "Video not found")
     if viewer_id != video.user_id:
-        if video.visibility != "public":
+        # not public, or still waiting for its scheduled publish time
+        if not can_view_video(video, viewer_id):
             raise HTTPException(404, "Video not found")
         if viewer_id is not None and is_blocked(db, viewer_id, video.user_id):
             raise HTTPException(404, "Video not found")

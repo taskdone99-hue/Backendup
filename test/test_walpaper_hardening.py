@@ -21,7 +21,13 @@ def _png():
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
-JPEG = b"\xff\xd8\xff\xe0" + b"0" * 40
+def _jpeg() -> bytes:
+    buf = io.BytesIO()
+    Image.new("RGB", (4, 4), (200, 30, 30)).save(buf, format="JPEG")
+    return buf.getvalue()
+
+
+JPEG = _jpeg()  # a real JPEG: uploads are fully decoded, a bare header is rejected
 
 
 def _post(client, cid, name, ctype, data):
@@ -53,6 +59,13 @@ def test_dangerous_filename_extension_is_never_stored(client, dm):
     r = _post(client, cid, "evil.html", "image/png", _png())
     assert r.status_code == 200
     assert r.json()["url"].endswith(".png")
+
+
+def test_header_only_png_is_rejected(client, dm):
+    a, b, cid = dm
+    client.login(a)
+    r = _post(client, cid, "fake.png", "image/png", b"\x89PNG\r\n\x1a\n" + b"0" * 64)
+    assert r.status_code == 400 and "not a valid image" in r.json()["message"]
 
 
 def test_stored_extension_follows_real_content(client, dm):
@@ -121,7 +134,8 @@ def test_user_who_deleted_the_chat_cannot_change_wallpaper(client, db, dm):
 def test_truncated_jpeg_is_rejected(client, dm):
     a, b, cid = dm
     client.login(a)
-    response = _post(client, cid, "broken.jpg", "image/jpeg", b"\\xff\\xd8\\xff\\xe0" + b"broken")
+    # real JPEG signature, then garbage instead of the rest of the image
+    response = _post(client, cid, "broken.jpg", "image/jpeg", b"\xff\xd8\xff\xe0" + b"broken")
     assert response.status_code == 400
     assert "not a valid image" in response.json()["message"]
 
