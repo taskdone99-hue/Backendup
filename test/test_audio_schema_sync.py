@@ -173,6 +173,9 @@ def test_migration_does_not_duplicate_an_index_someone_already_created():
             "ALTER TABLE audio_tracks ADD COLUMN duration_seconds INTEGER",
             "ALTER TABLE audio_tracks ADD COLUMN created_by_user_id INTEGER",
             "CREATE INDEX my_hand_made_index ON audio_tracks (created_by_user_id)",
+            # audio-source columns (library / original / voice), already present
+            "ALTER TABLE audio_tracks ADD COLUMN source_type VARCHAR(20)",
+            "ALTER TABLE audio_tracks ADD COLUMN source_video_id INTEGER",
         )
     )
     assert migration.migrate(engine) == []
@@ -326,6 +329,9 @@ def test_mysql_plan_for_the_production_state_adds_column_index_and_foreign_key(m
 
     assert statements == [
         "ALTER TABLE audio_tracks ADD COLUMN created_by_user_id INT NULL",
+        # audio sources (library / original / voice), added after production's state
+        "ALTER TABLE audio_tracks ADD COLUMN source_type VARCHAR(20) NULL",
+        "ALTER TABLE audio_tracks ADD COLUMN source_video_id INT NULL",
         "CREATE INDEX ix_audio_tracks_created_by_user_id ON audio_tracks (created_by_user_id)",
         "ALTER TABLE audio_tracks ADD CONSTRAINT fk_audio_tracks_created_by_user "
         "FOREIGN KEY (created_by_user_id) REFERENCES users(id)",

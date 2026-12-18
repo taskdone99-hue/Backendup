@@ -50,6 +50,7 @@ from app.services.location_service import resolve_location_from_form, find_or_cr
 from app.services.hashtag_service import extract_hashtags, register_hashtags, sync_post_hashtags
 from app.services.mention_service import sync_mentions
 from app.services import remix_rules, remix_service
+from app.services import content_audio_service
 from app.services.notification_service import notify_user
 from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_blocked
 
@@ -221,6 +222,7 @@ def _to_reel_detail(
     detail.tags = [schemas.UserSummaryOut.model_validate(t.user) for t in reel_tags]
     if reel.audio_id and reel.audio is not None:
         detail.audio = schemas.AudioOut.model_validate(reel.audio)
+        detail.audio_source = reel.audio.audio_source
     detail.remix_of = _remix_original_out(db, reel, viewer_id)
     return detail
 
@@ -1085,7 +1087,9 @@ async def create_reel(
         audio = db.query(models.Audio).filter(models.Audio.id == audio_id).first()
         if audio is None:
             raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio not found")
-        remix_rules.require_audio_reusable(db, audio, current_user.id)
+        # library / original sounds as before; voice recordings: your own, or
+        # one already used on its owner's published content
+        content_audio_service.require_audio_usable(db, audio, current_user.id)
 
     try:
         location = resolve_location_from_form(
@@ -1972,6 +1976,10 @@ def remix_reel_audio(
     audio_start_seconds: float | None = Form(default=None, description="Where in the track the clip starts (default 0)"),
     seconds: float | None = Form(default=None, description="Clip length picked on the Remix screen (default: the uploaded clip's length)"),
     max_duration_seconds: int | None = Form(default=None, description="Recording limit the Remix screen used (default: the track limit from remix_options)"),
+    audio_source: str | None = Form(default=None, description="original (default: the original reel's sound) | library | voice"),
+    audio_id: int | None = Form(default=None, gt=0, description="library: the sound's id. voice: your voice recording's id (or send voice_file)"),
+    voice_file: UploadFile | None = File(default=None, description="voice: record / upload a voice clip (audio file, max 25 MB, 10 min)"),
+    voice_title: str | None = Form(default=None, max_length=150),
     details: dict = Depends(_remix_details_form),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -1985,7 +1993,9 @@ def remix_reel_audio(
     return _create_audio_remix(db, original, file, caption, current_user, thumbnail,
                                layout=layout, speed=speed, filter_name=filter,
                                audio_start_seconds=audio_start_seconds, seconds=seconds,
-                               max_duration_seconds=max_duration_seconds, details=details)
+                               max_duration_seconds=max_duration_seconds, details=details,
+                               audio_source=audio_source, audio_id=audio_id,
+                               voice_file=voice_file, voice_title=voice_title)
 
 
 @reels_router.get("/{reel_id}/remixes", response_model=schemas.PaginatedReelDetailResponse)
@@ -2019,8 +2029,22 @@ def _create_audio_remix(
     seconds: float | None = None,
     max_duration_seconds: int | float | None = None,
     details: dict | None = None,
+    audio_source: str | None = None,
+    audio_id: int | None = None,
+    voice_file: UploadFile | None = None,
+    voice_title: str | None = None,
 ) -> schemas.ReelDetailOut:
     """Shared implementation for numeric and UID audio-remix endpoints.
+
+    Audio source (`audio_source`, default `original` = the behaviour before
+    this field existed):
+      * original - the original reel's sound (its own soundtrack is
+                   extracted with FFmpeg the first time it is remixed)
+      * library  - `audio_id` of any sound you may use
+      * voice    - your voice recording: `voice_file` upload, or `audio_id`
+                   of one from POST /api/audio/voice
+    Whatever the sound, the remix keeps `remixed_from_id` -> the original
+    reel, so the original creator stays credited (remix_of).
 
     Remix Camera metadata: layout / speed / filter / audio_start_seconds are
     validated against remix_service (the same lists the camera gets in the
@@ -2036,38 +2060,60 @@ def _create_audio_remix(
     remix_rules.require_author_visible(db, original.user, current_user.id)
     require_reel_viewable(db, original, current_user.id)
     remix_rules.require_reel_remixable(original, current_user.id)
-    if original.audio_id is not None:
-        # a remix of a remix: the sound's source reel may have remixing off
-        remix_rules.require_audio_reusable(db, original.audio, current_user.id)
+    source = content_audio_service.normalize_source(audio_source, default="original")
+    if source == "original" and (audio_id is not None or (voice_file is not None and voice_file.filename)):
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="audio_id / voice_file need audio_source=library or voice")
+    if source == "library" and voice_file is not None and voice_file.filename:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="voice_file needs audio_source=voice")
 
-    if original.audio_id is None:
-        audio = models.Audio(
-            title=original.title or original.caption or f"Original audio · reel {original.id}",
-            audio_url=original.video_url,
-            source_reel_id=original.id,
-            created_by_user_id=original.user_id,
-            duration_seconds=max(1, round(original.duration_seconds)) if original.duration_seconds else None,
+    new_voice = None  # a voice clip uploaded with this request (removed again on failure)
+    if source == "original":
+        if original.audio_id is not None:
+            # a remix of a remix: the sound's source reel may have remixing off
+            content_audio_service.require_audio_usable(db, original.audio, current_user.id)
+        else:
+            # First remix of this reel: its own soundtrack becomes the
+            # "Original Audio" sound (FFmpeg; falls back to the video file).
+            created = content_audio_service.get_or_create_original_audio(db, reel=original, strict=False)
+            original.audio_id = created.id
+            db.add(original)
+        audio = db.get(models.Audio, original.audio_id)
+    else:
+        audio = content_audio_service.resolve_audio(
+            db, current_user, source, audio_id=audio_id, voice_file=voice_file, voice_title=voice_title)
+        if source == "voice" and voice_file is not None and voice_file.filename:
+            new_voice = audio
+
+    def _discard_new_voice():
+        if new_voice is not None:
+            voice_url = new_voice.audio_url
+            db.query(models.AudioWaveform).filter(models.AudioWaveform.audio_id == new_voice.id).delete()
+            db.delete(new_voice)
+            db.commit()
+            delete_media_file(voice_url)
+
+    try:
+        remix_service.ensure_audio_media_info(db, audio)  # track length + waveform (commits)
+        layout, speed, filter_name, start = remix_service.validate_remix_params(
+            layout, speed, filter_name, audio_start_seconds, audio.duration_seconds
         )
-        db.add(audio)
-        db.flush()
-        original.audio_id = audio.id
-        db.add(original)
-    audio = db.get(models.Audio, original.audio_id)
-    remix_service.ensure_audio_media_info(db, audio)  # track length + waveform (commits)
-    layout, speed, filter_name, start = remix_service.validate_remix_params(
-        layout, speed, filter_name, audio_start_seconds, audio.duration_seconds
-    )
-    seconds, max_duration = remix_service.validate_remix_timing(
-        seconds, max_duration_seconds, audio.duration_seconds, start
-    )
-    # Caption screen fields (title, hashtags, location, tags, collaborators,
-    # settings): all validated before the upload is written.
-    validated = _validate_remix_details(db, current_user, caption, details)
+        seconds, max_duration = remix_service.validate_remix_timing(
+            seconds, max_duration_seconds, audio.duration_seconds, start
+        )
+        # Caption screen fields (title, hashtags, location, tags, collaborators,
+        # settings): all validated before the upload is written.
+        validated = _validate_remix_details(db, current_user, caption, details)
+    except HTTPException:
+        _discard_new_voice()
+        raise
     caption = validated["updates"].get("caption", caption)
 
     url, kind = save_upload_file(file, "reels", allow_video=True)
     if kind != "video":
         delete_media_file(url)  # the file just sent in this request, not stored content
+        _discard_new_voice()
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST, detail="Reels must be a video file"
         )
@@ -2081,6 +2127,7 @@ def _create_audio_remix(
             )
     except HTTPException:
         delete_media_file(url)  # the file just sent in this request
+        _discard_new_voice()
         raise
     if seconds is None and duration_seconds is not None:
         seconds = round(float(duration_seconds), 2)
@@ -2091,6 +2138,7 @@ def _create_audio_remix(
         if thumb_kind != "image":
             delete_media_file(url)
             delete_media_file(thumbnail_url)
+            _discard_new_voice()
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Thumbnail must be an image file"
             )
@@ -2106,7 +2154,7 @@ def _create_audio_remix(
         thumbnail_url=thumbnail_url,
         duration_seconds=duration_seconds,
         remixed_from_id=original.id,
-        audio_id=original.audio_id,
+        audio_id=audio.id,
         remix_layout=layout,
         remix_speed=speed,
         remix_filter=filter_name,
@@ -2159,6 +2207,10 @@ def remix_reel_audio_by_uid(
     audio_start_seconds: float | None = Form(default=None, description="Where in the track the clip starts (default 0)"),
     seconds: float | None = Form(default=None, description="Clip length picked on the Remix screen (default: the uploaded clip's length)"),
     max_duration_seconds: int | None = Form(default=None, description="Recording limit the Remix screen used (default: the track limit from remix_options)"),
+    audio_source: str | None = Form(default=None, description="original (default: the original reel's sound) | library | voice"),
+    audio_id: int | None = Form(default=None, gt=0, description="library: the sound's id. voice: your voice recording's id (or send voice_file)"),
+    voice_file: UploadFile | None = File(default=None, description="voice: record / upload a voice clip (audio file, max 25 MB, 10 min)"),
+    voice_title: str | None = Form(default=None, max_length=150),
     details: dict = Depends(_remix_details_form),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -2168,7 +2220,9 @@ def remix_reel_audio_by_uid(
     return _create_audio_remix(db, original, file, caption, current_user, thumbnail,
                                layout=layout, speed=speed, filter_name=filter,
                                audio_start_seconds=audio_start_seconds, seconds=seconds,
-                               max_duration_seconds=max_duration_seconds, details=details)
+                               max_duration_seconds=max_duration_seconds, details=details,
+                               audio_source=audio_source, audio_id=audio_id,
+                               voice_file=voice_file, voice_title=voice_title)
 
 
 @reels_router.get(
@@ -2341,8 +2395,12 @@ _VIDEO_UID_REMIX_DOC = {
 
 def _long_video_remix_out(row, video, db: Session | None = None) -> dict:
     out = {"id": row.id, "video_id": video.id, "video_uid": video.video_uid, "user_id": row.user_id,
-           "audio_id": row.audio_id, "created_at": row.created_at}
+           "audio_id": row.audio_id, "created_at": row.created_at,
+           # additive: which source was picked (older rows: library)
+           "audio_source": getattr(row, "audio_source", None) or "library",
+           "audio_start_seconds": getattr(row, "audio_start_seconds", None)}
     if db is not None:
+        out["audio"] = content_audio_service.audio_summary(db, db.get(models.Audio, row.audio_id))
         # attribution: the video stays its owner's; the remix is the remixer's
         remixer = db.get(models.User, row.user_id)
         owner = db.get(models.User, video.user_id)
@@ -2370,6 +2428,78 @@ def _reel_for_video_uid_path_or_404(db: Session, video_uid: str) -> models.Reel:
     return reel
 
 
+async def _long_video_audio_remix(db: Session, video: models.Video, request: Request,
+                                  current_user: models.User) -> models.VideoAudioRemix:
+    """Long video remix with any of the three audio sources.
+
+    JSON (unchanged contract): {"audio_id": n} = library sound, plus the
+    optional {"audio_source": "library" | "original" | "voice",
+    "audio_start_seconds": s}. `original` = this video's own soundtrack
+    (extracted with FFmpeg, credited to the video's creator); `voice` =
+    audio_id of your voice recording. multipart/form-data takes the same
+    fields plus `voice_file` to record / upload the voice clip in one call."""
+    content_type = (request.headers.get("content-type") or "").lower()
+    voice_file = None
+    if content_type.startswith("multipart/form-data") or content_type.startswith("application/x-www-form-urlencoded"):
+        form = await request.form()
+        payload = {k: v for k, v in form.items() if isinstance(v, str) and v.strip() != ""}
+        candidate = form.get("voice_file")
+        voice_file = None if candidate is None or isinstance(candidate, str) else candidate
+        if "audio_id" in payload:
+            try:
+                payload["audio_id"] = int(payload["audio_id"])
+            except ValueError:
+                payload["audio_id"] = None
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                    detail="audio_id must be a positive integer")
+    else:
+        try:
+            payload = await request.json()
+        except Exception:  # noqa: BLE001
+            payload = None
+        if not isinstance(payload, dict):
+            payload = {}
+
+    source = content_audio_service.normalize_source(payload.get("audio_source"), default="library")
+    audio_id = payload.get("audio_id")
+    if source == "library" or (source == "voice" and voice_file is None):
+        if isinstance(audio_id, bool) or not isinstance(audio_id, int) or audio_id < 1:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="audio_id is required and must be a positive integer")
+    elif source == "original" and audio_id is not None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                            detail="audio_id is not used with audio_source=original")
+    if is_blocked(db, current_user.id, video.user_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    remix_rules.require_author_visible(db, video.user, current_user.id)
+
+    def _work():
+        audio = content_audio_service.resolve_audio(
+            db, current_user, source, audio_id=audio_id if source != "original" else None,
+            voice_file=voice_file, voice_title=payload.get("voice_title"), original_video=video,
+        )
+        try:
+            start = content_audio_service.validate_start(audio, payload.get("audio_start_seconds"))
+        except HTTPException:
+            db.rollback()
+            if voice_file is not None:
+                delete_media_file(audio.audio_url)
+            raise
+        row = db.query(models.VideoAudioRemix).filter_by(video_id=video.id, user_id=current_user.id).first()
+        if row is None:
+            row = models.VideoAudioRemix(video_id=video.id, user_id=current_user.id, audio_id=audio.id)
+            db.add(row)
+        else:
+            row.audio_id = audio.id
+        row.audio_source = source
+        row.audio_start_seconds = start
+        db.commit()
+        db.refresh(row)
+        return row
+
+    return await run_in_threadpool(_work)
+
+
 @video_uid_remix_router.post(
     "/{video_uid}/audio-remix",
     status_code=status.HTTP_201_CREATED,
@@ -2391,28 +2521,7 @@ async def remix_video_audio_by_uid(
     original reel's sound."""
     video = _visible_long_video_by_uid(db, video_uid, current_user.id)
     if video is not None:
-        try:
-            payload = await request.json()
-        except Exception:  # noqa: BLE001
-            payload = None
-        audio_id = payload.get("audio_id") if isinstance(payload, dict) else None
-        if isinstance(audio_id, bool) or not isinstance(audio_id, int) or audio_id < 1:
-            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                                detail="audio_id is required and must be a positive integer")
-        audio = db.query(models.Audio).filter(models.Audio.id == audio_id).first()
-        if audio is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Audio not found")
-        if is_blocked(db, current_user.id, video.user_id):
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
-        remix_rules.require_audio_reusable(db, audio, current_user.id)
-        row = db.query(models.VideoAudioRemix).filter_by(video_id=video.id, user_id=current_user.id).first()
-        if row is None:
-            row = models.VideoAudioRemix(video_id=video.id, user_id=current_user.id, audio_id=audio_id)
-            db.add(row)
-        else:
-            row.audio_id = audio_id
-        db.commit()
-        db.refresh(row)
+        row = await _long_video_audio_remix(db, video, request, current_user)
         return JSONResponse(status_code=status.HTTP_201_CREATED,
                             content=jsonable_encoder(_long_video_remix_out(row, video, db)))
 
@@ -2423,6 +2532,7 @@ async def remix_video_audio_by_uid(
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="file is required (form-data)")
     caption = form.get("caption")
     thumb = form.get("thumbnail")
+    voice = form.get("voice_file")
 
     def _text(name):
         value = form.get(name)
@@ -2437,6 +2547,18 @@ async def remix_video_audio_by_uid(
         except ValueError:
             raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{name} must be a number")
 
+    def _int(name):
+        value = _text(name)
+        if value is None:
+            return None
+        try:
+            number = int(value)
+        except ValueError:
+            number = 0
+        if number < 1:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=f"{name} must be a positive integer")
+        return number
+
     remix = await run_in_threadpool(
         lambda: _create_audio_remix(
             db, original, file, caption if isinstance(caption, str) else None, current_user,
@@ -2445,6 +2567,9 @@ async def remix_video_audio_by_uid(
             audio_start_seconds=_number("audio_start_seconds"),
             seconds=_number("seconds"), max_duration_seconds=_number("max_duration_seconds"),
             details={name: _text(name) for name in REMIX_DETAIL_FIELDS},
+            audio_source=_text("audio_source"), audio_id=_int("audio_id"),
+            voice_file=None if voice is None or isinstance(voice, str) else voice,
+            voice_title=_text("voice_title"),
         )
     )
     return JSONResponse(status_code=status.HTTP_201_CREATED, content=jsonable_encoder(remix))

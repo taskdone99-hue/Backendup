@@ -1203,9 +1203,30 @@ class Audio(Base):
     # reel remix) have no explicit duration/uploader.
     duration_seconds = Column(Integer, nullable=True)
     created_by_user_id = Column(Integer, ForeignKey("users.id"), nullable=True, index=True)
+    # Where the sound came from (additive, NULL on older rows — see
+    # `audio_source` below for how NULL is read):
+    #   library  - uploaded with POST /api/audio
+    #   original - a reel's / long video's own soundtrack, extracted with FFmpeg
+    #   voice    - a voice recording (POST /api/audio/voice), private to its
+    #              owner until it is used on a published reel / long video
+    source_type = Column(String(20), nullable=True)
+    # Long video an original audio was extracted from. Informal reference
+    # (no FK), same reasoning as Reel.remixed_from_id; cleared when the
+    # video is deleted.
+    source_video_id = Column(Integer, nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     created_by = relationship("User", foreign_keys=[created_by_user_id])
+
+    @property
+    def audio_source(self) -> str:
+        """library | original | voice. Rows created before source_type
+        existed: traced back to a reel/post -> original, else library."""
+        if self.source_type in ("library", "original", "voice"):
+            return self.source_type
+        if self.source_reel_id or self.source_post_id or self.source_video_id:
+            return "original"
+        return "library"
 
 
 class AudioWaveform(Base):
@@ -1984,6 +2005,10 @@ class Message(Base):
     # Story mention / story-share card in chat; intentionally not a FK so the
     # conversation history survives story expiry/deletion.
     shared_story_id = Column(Integer, nullable=True, index=True)
+    # Structured chat attachment (gallery album, location, contact, document,
+    # poll, gif) — see app/routers/chat_attachment_routes.py. NULL on every
+    # ordinary text / media / share message.
+    attachment = Column(JSON(none_as_null=True), nullable=True)
     # True for the one-time auto-intro DM sent on a brand-new 1:1
     # conversation (see chat_routes.create_conversation) — lets a client
     # style/skip it differently from a message the sender actually typed.
@@ -3009,6 +3034,7 @@ class Video(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     user = relationship("User", foreign_keys=[user_id])
+    audio = relationship("Audio", foreign_keys=[audio_id])
 
 
 # ---------------------------------------------------------------------------
@@ -3082,6 +3108,10 @@ class VideoAudioRemix(Base):
     video_id = Column(Integer, ForeignKey("videos.id", ondelete="CASCADE"), nullable=False, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     audio_id = Column(Integer, ForeignKey("audio_tracks.id", ondelete="CASCADE"), nullable=False, index=True)
+    # Which of the three sources the remixer picked: library | original |
+    # voice. NULL on rows created before this column (= library).
+    audio_source = Column(String(20), nullable=True)
+    audio_start_seconds = Column(Float, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 
@@ -3281,3 +3311,68 @@ class MediaProcessingJob(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     completed_at = Column(DateTime(timezone=True), nullable=True)
+
+
+# ---------------------------------------------------------------------------
+# Chat attachments: polls and GIF favourites (POST /api/chat/conversations/
+# {id}/attachments/..., /api/chat/messages/{id}/poll, /api/chat/gifs/...).
+# Story polls (story_polls) are tied to stories, so chat polls get their own
+# tables; the poll is anchored to its chat message (one poll per message).
+# ---------------------------------------------------------------------------
+class ChatPoll(Base):
+    __tablename__ = "chat_polls"
+
+    id = Column(Integer, primary_key=True, index=True)
+    message_id = Column(Integer, ForeignKey("messages.id", ondelete="CASCADE"), nullable=False, unique=True, index=True)
+    conversation_id = Column(Integer, ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True)
+    creator_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    question = Column(String(300), nullable=False)
+    allow_multiple_answers = Column(Boolean, nullable=False, default=False, server_default=expression.false())
+    is_closed = Column(Boolean, nullable=False, default=False, server_default=expression.false())
+    closed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    options = relationship(
+        "ChatPollOption", back_populates="poll", cascade="all, delete-orphan",
+        order_by="ChatPollOption.position, ChatPollOption.id",
+    )
+
+
+class ChatPollOption(Base):
+    __tablename__ = "chat_poll_options"
+
+    id = Column(Integer, primary_key=True, index=True)
+    poll_id = Column(Integer, ForeignKey("chat_polls.id", ondelete="CASCADE"), nullable=False, index=True)
+    text = Column(String(100), nullable=False)
+    position = Column(Integer, nullable=False, default=0)
+
+    poll = relationship("ChatPoll", back_populates="options")
+
+
+class ChatPollVote(Base):
+    __tablename__ = "chat_poll_votes"
+    __table_args__ = (UniqueConstraint("option_id", "user_id", name="uq_chat_poll_vote_option_user"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    poll_id = Column(Integer, ForeignKey("chat_polls.id", ondelete="CASCADE"), nullable=False, index=True)
+    option_id = Column(Integer, ForeignKey("chat_poll_options.id", ondelete="CASCADE"), nullable=False, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class GifFavorite(Base):
+    """A GIPHY / Tenor GIF a user starred in the chat GIF picker. The GIF
+    itself stays on the provider; only the resolved URLs are kept."""
+    __tablename__ = "gif_favorites"
+    __table_args__ = (UniqueConstraint("user_id", "provider", "gif_id", name="uq_gif_favorite_user_gif"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    provider = Column(String(10), nullable=False)
+    gif_id = Column(String(100), nullable=False)
+    url = Column(String(1000), nullable=False)
+    preview_url = Column(String(1000), nullable=True)
+    width = Column(Integer, nullable=True)
+    height = Column(Integer, nullable=True)
+    title = Column(String(200), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)

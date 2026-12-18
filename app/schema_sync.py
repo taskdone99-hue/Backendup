@@ -98,6 +98,18 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     ],
     "messages": [
         ("shared_video_id", "INTEGER NULL"),
+        # Chat attachments (location, contact, document, poll, gif, gallery).
+        ("attachment", "JSON NULL"),
+    ],
+    # Audio sources: library / original (FFmpeg-extracted) / voice recording.
+    "audio_tracks": [
+        ("source_type", "VARCHAR(20) NULL"),
+        ("source_video_id", "INTEGER NULL"),
+    ],
+    # Long video remix: which audio source the remixer picked.
+    "video_audio_remixes": [
+        ("audio_source", "VARCHAR(20) NULL"),
+        ("audio_start_seconds", "FLOAT NULL"),
     ],
     "chat_message_options": [
         ("url", "VARCHAR(1000) NULL"),
@@ -133,6 +145,7 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
 _REQUIRED_INDEXES: list[tuple[str, str, str]] = [
     ("messages", "ix_messages_shared_video_id", "shared_video_id"),
     ("videos", "ix_videos_scheduled_at", "scheduled_at"),
+    ("audio_tracks", "ix_audio_tracks_source_video_id", "source_video_id"),
 ]
 
 # Same name SQLAlchemy gives `Column(unique=True, index=True)` on create_all,

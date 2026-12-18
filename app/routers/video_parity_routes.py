@@ -11,7 +11,7 @@ from app import models
 from app.services.long_video_visibility import can_view_video, visible_videos_clause
 from app.auth import get_current_user
 from app.database import get_db
-from app.services import tag_service, remix_rules
+from app.services import content_audio_service, tag_service, remix_rules
 from app.routers.long_video_routes import _out, delete_video as _delete_video_by_id
 
 router = APIRouter(tags=["Videos", "Video Insights"])
@@ -388,13 +388,15 @@ def create_video_remix(video_id: int, payload: VideoRemixIn, db: Session = Depen
     audio = db.query(models.Audio).filter(models.Audio.id == payload.audio_id).first()
     if audio is None:
         raise HTTPException(404, "Audio not found")
-    remix_rules.require_audio_reusable(db, audio, user.id)
+    content_audio_service.require_audio_usable(db, audio, user.id)
     row = db.query(models.VideoAudioRemix).filter_by(video_id=video_id, user_id=user.id).first()
     if row is None:
         row = models.VideoAudioRemix(video_id=video_id, user_id=user.id, audio_id=payload.audio_id)
         db.add(row)
     else:
         row.audio_id = payload.audio_id
+    row.audio_source = audio.audio_source
+    row.audio_start_seconds = None
     db.commit(); db.refresh(row)
     return {"id": row.id, "video_id": video_id, "user_id": user.id, "audio_id": row.audio_id, "created_at": row.created_at}
 

@@ -101,6 +101,10 @@ EXTERNAL_SERVICE = {
     ("GET", "/api/locations/reverse-geocode"),  # geocoding provider
     ("POST", "/api/translate"),                 # LibreTranslate
     ("POST", "/api/stickers/remove-bg"),        # optional rembg engine not installed
+    ("GET", "/api/chat/gifs/search"),           # GIPHY / Tenor (no API key in tests)
+    ("GET", "/api/chat/gifs/trending"),         # GIPHY / Tenor
+    ("POST", "/api/chat/gifs/favorites"),       # GIPHY / Tenor (resolves the GIF by id)
+    ("POST", "/api/chat/conversations/{conversation_id}/attachments/gif"),  # GIPHY / Tenor
 }
 
 

@@ -22,7 +22,7 @@ from app.services.media_service import (
 )
 from types import SimpleNamespace
 
-from app.services import editor_state_service, media_jobs, remix_rules, tag_service
+from app.services import content_audio_service, editor_state_service, media_jobs, remix_rules, tag_service
 from app.services.engagement import shares_count
 from app.routers.media_job_routes import accepted_upload_response
 
@@ -176,6 +176,10 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
         "comments_hidden": bool(owner and owner.hide_comments and viewer_id != row.user_id),
         "editor_state": row.editor_state,
         "audio_id": row.audio_id,
+        # Additive: none | library | original | voice, plus the sound card
+        # with attribution (needs a db session, like the counts above).
+        "audio_source": row.audio.audio_source if row.audio_id and row.audio is not None else "none",
+        "audio": content_audio_service.audio_summary(db, row.audio) if db is not None and row.audio_id else None,
         "recording_duration_seconds": row.recording_duration_seconds,
         "timer_duration_seconds": row.timer_duration_seconds,
         "filter_id": row.filter_id,
@@ -212,7 +216,9 @@ def _check_audio(db: Session, audio_id: int | None, user: models.User, current_a
     audio = db.query(models.Audio).filter(models.Audio.id == audio_id).first()
     if audio is None:
         raise HTTPException(status_code=404, detail="Audio not found")
-    remix_rules.require_audio_reusable(db, audio, user.id)
+    # library / original sounds as before; voice recordings: your own, or one
+    # already used on its owner's published content
+    content_audio_service.require_audio_usable(db, audio, user.id)
 
 
 def _owned(db: Session, video_id: int, user: models.User) -> models.Video:
@@ -601,6 +607,11 @@ def delete_video(
 ):
     row = _owned(db, video_id, current_user)
     video_url, thumbnail_url = row.video_url, row.thumbnail_url
+    # An original sound extracted from this video outlives it (remixes may
+    # use it); only the informal back-reference is cleared, as for reels.
+    db.query(models.Audio).filter(models.Audio.source_video_id == row.id).update(
+        {models.Audio.source_video_id: None}, synchronize_session=False
+    )
     db.delete(row)
     db.commit()
     delete_media_file(video_url)

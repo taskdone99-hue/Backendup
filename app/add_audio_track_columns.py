@@ -49,6 +49,10 @@ TABLE = "audio_tracks"
 AUDIO_TRACK_COLUMNS = {
     "duration_seconds": "INT NULL",
     "created_by_user_id": "INT NULL",
+    # Audio sources (library / original / voice) for reels, long videos and
+    # remixes. Also applied at startup by app/schema_sync.py.
+    "source_type": "VARCHAR(20) NULL",
+    "source_video_id": "INT NULL",
 }
 
 # Matches what SQLAlchemy generates for `index=True` on the model column.

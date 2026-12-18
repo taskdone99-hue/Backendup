@@ -1299,6 +1299,8 @@ class AudioOut(BaseModel):
     artist: str | None
     audio_url: str
     created_at: datetime
+    # Additive: library | original | voice (models.Audio.audio_source)
+    audio_source: str | None = None
 
     class Config:
         from_attributes = True
@@ -1424,6 +1426,8 @@ class ReelDetailOut(ReelOut):
     tags_count: int = 0
     tags: list[UserSummaryOut] = []
     audio: AudioOut | None = None
+    # Additive: none | library | original | voice — where this reel's sound came from
+    audio_source: str = "none"
     # Upload-page settings (see /api/videos/{id}/language|ai-content|
     # engagement-settings|audience|visibility|schedule). Rows that predate
     # them read as: language/audience null, comments on, nothing hidden,
@@ -1937,6 +1941,8 @@ class AudioOut(BaseModel):
     title: str
     artist: str | None
     audio_url: str
+    # Additive: library | original | voice (models.Audio.audio_source)
+    audio_source: str | None = None
 
     class Config:
         from_attributes = True
@@ -2562,6 +2568,11 @@ class MessageOut(BaseModel):
     shared_post: SharedPostOut | None = None
     shared_video_id: int | None = None
     shared_video: SharedVideoOut | None = None
+    # Chat attachments (additive; null on ordinary messages). message_type
+    # says which: gallery item (image/video, album_* keys), location,
+    # contact, document, gif, poll. `poll` = live results for this viewer.
+    attachment: dict | None = None
+    poll: dict | None = None
     is_auto_message: bool = False
     edited_at: datetime | None = None
     expires_at: datetime | None = None

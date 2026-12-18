@@ -49,6 +49,7 @@ from app.routers import (
     content_category_routes,
     message_settings_routes,  # NEW
     audio_routes,
+    chat_attachment_routes,
     live_routes,
     report_routes,
     tag_routes,
@@ -207,6 +208,7 @@ app.include_router(reel_insights_routes.router)
 app.include_router(story_routes.router)
 app.include_router(media_job_routes.router)  # upload processing status + chunked uploads
 app.include_router(video_quality_routes.router)  # /qualities before generic reel/video routes
+app.include_router(audio_routes.content_audio_router)  # /api/reels|videos/uid/{uid}/audio
 app.include_router(content_routes.router)
 app.include_router(content_search_routes.router)
 app.include_router(content_routes.reels_router)
@@ -227,6 +229,7 @@ app.include_router(saved_routes.router)
 app.include_router(share_routes.router)
 app.include_router(snap_routes.router)
 app.include_router(chat_routes.router)
+app.include_router(chat_attachment_routes.router)  # gallery / location / contact / document / poll / GIF
 app.include_router(chat_conversation_settings_routes.router)
 app.include_router(chat_conversation_settings_routes.extra_router)
 app.include_router(chat_option_routes.router)

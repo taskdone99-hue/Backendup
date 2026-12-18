@@ -12,7 +12,8 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, Form, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, UploadFile, status
+from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -20,12 +21,18 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app import models, schemas
-from app.routers.content_routes import _to_reel_detail, _visible_authors_clause
+from app.routers.content_routes import _require_author_visible, _to_reel_detail, _visible_authors_clause
+from app.services import content_audio_service as cas
 from app.services import remix_rules, remix_service
+from app.services.long_video_visibility import can_view_video
 from app.services.media_service import delete_media_file, save_upload_file
-from app.services.video_settings_service import visible_reels_clause
+from app.services.video_settings_service import require_reel_viewable, visible_reels_clause
 
 router = APIRouter(prefix="/api/audio", tags=["audio"])
+# Per-content audio (attach / replace / remove / preview) for reels and long
+# videos, addressed by their public UIDs. No prefix: the paths live under
+# /api/reels/uid/... and /api/videos/uid/... next to the other UID APIs.
+content_audio_router = APIRouter(tags=["audio"])
 
 
 def _reels_count(db: Session, audio_id: int) -> int:
@@ -154,13 +161,85 @@ def get_saved_audio(
     return schemas.PaginatedSavedAudioResponse(total=total, limit=limit, offset=offset, items=items)
 
 
+class AudioExtractIn(BaseModel):
+    content_type: Literal["reel", "video"]
+    uid: str = Field(..., min_length=1, max_length=64, description="reel_uid or long video_uid")
+
+
+def _audio_payload(db: Session, audio: models.Audio) -> dict:
+    peaks = remix_service.ensure_audio_media_info(db, audio)
+    db.refresh(audio)
+    return {**cas.audio_summary(db, audio), "waveform": peaks}
+
+
+@router.post("/voice", status_code=status.HTTP_201_CREATED)
+def upload_voice_recording(
+    file: UploadFile = File(..., description="Recorded / uploaded voice clip: mp3, m4a, aac, wav, webm or ogg (max 25 MB, 10 min)"),
+    title: str | None = Form(default=None, max_length=150),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Upload (or send a recording of) a voice clip. It becomes a private
+    sound (`audio_source: voice`) that only you can attach — use its `id` as
+    `audio_id` with `audio_source=voice` on PUT .../audio or a remix.
+    Response includes the waveform for the preview player."""
+    audio = cas.create_voice_audio(db, file, current_user, title=title)
+    db.commit()
+    return _audio_payload(db, audio)
+
+
+@router.post("/extract", status_code=status.HTTP_201_CREATED)
+def extract_original_audio(
+    payload: AudioExtractIn,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Extract the original soundtrack of a reel or long video (FFmpeg) as a
+    reusable sound (`audio_source: original`). Idempotent: the same video
+    always returns the same sound. You must be able to see the content, and
+    for someone else's reel remixing must be enabled. 422 when the video has
+    no audio track."""
+    if payload.content_type == "reel":
+        reel = db.query(models.Reel).filter(models.Reel.video_uid == payload.uid).first()
+        if reel is None:
+            raise HTTPException(status_code=404, detail="Reel not found")
+        _require_author_visible(db, reel.user, current_user.id)
+        require_reel_viewable(db, reel, current_user.id)
+        remix_rules.require_reel_remixable(reel, current_user.id)
+        audio = cas.get_or_create_original_audio(db, reel=reel, strict=True)
+    else:
+        video = db.query(models.Video).filter(models.Video.video_uid == payload.uid).first()
+        if video is None or not can_view_video(video, current_user.id):
+            raise HTTPException(status_code=404, detail="Video not found")
+        remix_rules.require_author_visible(db, video.user, current_user.id)
+        audio = cas.get_or_create_original_audio(db, video=video, strict=True)
+    cas.require_audio_usable(db, audio, current_user.id)
+    db.commit()
+    return _audio_payload(db, audio)
+
+
+@router.delete("/{audio_id}")
+def delete_voice_recording(
+    audio_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Delete one of your own voice recordings that isn't used anywhere (409
+    while a reel / video / remix still uses it). Library and original sounds
+    can't be deleted here."""
+    audio = _get_audio_or_404(db, audio_id)
+    cas.require_audio_visible(db, audio, current_user.id)
+    cas.delete_voice_audio(db, audio, current_user)
+    return {"message": "Voice recording deleted", "audio_id": audio_id}
+
+
 @router.post("/{audio_id}/save", response_model=schemas.SavedAudioActionResponse)
 def save_audio(
     audio_id: int,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    _get_audio_or_404(db, audio_id)
+    cas.require_audio_visible(db, _get_audio_or_404(db, audio_id), current_user.id)
 
     existing = (
         db.query(models.SavedAudio)
@@ -308,7 +387,9 @@ def get_audio_details(
     options (max length = track length, layouts, speeds, filters).
     Public; send a token for is_saved / is_following / can_remix."""
     audio = _get_audio_or_404(db, audio_id)
-    return _audio_detail(db, audio, current_user.id if current_user else None)
+    viewer_id = current_user.id if current_user else None
+    cas.require_audio_visible(db, audio, viewer_id)  # someone else's unused voice recording
+    return _audio_detail(db, audio, viewer_id)
 
 
 @router.get("/{audio_id}/reels", response_model=schemas.PaginatedReelDetailResponse)
@@ -330,6 +411,7 @@ def get_reels_using_audio(
     For the hub grid call ?sort=popular&include_original=true."""
     audio = _get_audio_or_404(db, audio_id)
     viewer_id = current_user.id if current_user else None
+    cas.require_audio_visible(db, audio, viewer_id)
 
     query = _visible_reels_query(db, audio_id, viewer_id)
     original = None
@@ -365,3 +447,147 @@ def get_reels_using_audio(
         item.is_original_audio = r.id == audio.source_reel_id
         items.append(item)
     return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
+
+
+# ---------------------------------------------------------------- per-content audio
+
+class ContentAudioIn(BaseModel):
+    """Attach or replace the sound on your reel / long video."""
+    audio_source: Literal["library", "original", "voice"]
+    audio_id: int | None = Field(default=None, gt=0, description="library sound or your voice recording")
+    audio_start_seconds: float | None = Field(default=None, ge=0)
+    source_content_type: Literal["reel", "video"] | None = Field(
+        default=None, description="original only: take the soundtrack from another reel / video")
+    source_uid: str | None = Field(default=None, min_length=1, max_length=64)
+
+
+def _content_by_uid(db: Session, kind: str, uid: str):
+    model = models.Reel if kind == "reel" else models.Video
+    row = db.query(model).filter(model.video_uid == uid).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Reel not found" if kind == "reel" else "Video not found")
+    return row
+
+
+def _owned_content(db: Session, kind: str, uid: str, user: models.User):
+    row = _content_by_uid(db, kind, uid)
+    if row.user_id != user.id:
+        raise HTTPException(status_code=403, detail="You can only change the audio of your own uploads")
+    return row
+
+
+def _viewable_content(db: Session, kind: str, uid: str, viewer_id: int | None):
+    row = _content_by_uid(db, kind, uid)
+    if kind == "reel":
+        _require_author_visible(db, row.user, viewer_id)
+        require_reel_viewable(db, row, viewer_id)
+    elif not can_view_video(row, viewer_id):
+        raise HTTPException(status_code=404, detail="Video not found")
+    else:
+        _require_author_visible(db, row.user, viewer_id)
+    return row
+
+
+def _original_target(db: Session, kind: str, row, payload: ContentAudioIn, user: models.User) -> dict:
+    """Which video the `original` source is extracted from: this upload, or
+    another visible reel / long video (source_content_type + source_uid)."""
+    if payload.source_uid is None:
+        if payload.source_content_type is not None:
+            raise HTTPException(status_code=400, detail="source_uid is required with source_content_type")
+        return {"original_reel": row} if kind == "reel" else {"original_video": row}
+    src_kind = payload.source_content_type or kind
+    src = _viewable_content(db, src_kind, payload.source_uid, user.id)
+    if src_kind == "reel":
+        remix_rules.require_reel_remixable(src, user.id)
+        return {"original_reel": src}
+    return {"original_video": src}
+
+
+def _apply_audio(db: Session, kind: str, row, audio: models.Audio, start: float | None):
+    row.audio_id = audio.id
+    row.audio_start_seconds = cas.validate_start(audio, start)
+    db.commit()
+    db.refresh(row)
+    return cas.content_audio_out(db, kind, row)
+
+
+def _register_content_audio(kind: str, base: str, uid_name: str):
+    label = "reel" if kind == "reel" else "long video"
+
+    @content_audio_router.get(f"{base}/{{{uid_name}}}/audio", name=f"get_{kind}_audio",
+                              summary=f"Preview the {label}'s current audio")
+    def get_content_audio(
+        uid: str = Path(..., alias=uid_name, min_length=1, max_length=64),
+        db: Session = Depends(get_db),
+        current_user: models.User | None = Depends(get_current_user_optional),
+    ):
+        """Current sound (`audio_source`: none | library | original | voice),
+        its attribution and the preview player data (URL, start offset,
+        waveform). Anyone who can see the upload."""
+        row = _viewable_content(db, kind, uid, current_user.id if current_user else None)
+        return cas.content_audio_out(db, kind, row)
+
+    @content_audio_router.put(f"{base}/{{{uid_name}}}/audio", name=f"set_{kind}_audio",
+                              summary=f"Attach or replace the {label}'s audio")
+    def set_content_audio(
+        payload: ContentAudioIn,
+        uid: str = Path(..., alias=uid_name, min_length=1, max_length=64),
+        db: Session = Depends(get_db),
+        current_user: models.User = Depends(get_current_user),
+    ):
+        """Owner only. `library`: audio_id of a sound. `voice`: audio_id of
+        your voice recording (POST /api/audio/voice) — or use
+        POST .../audio/voice to upload and attach in one call. `original`:
+        the soundtrack of this upload (extracted with FFmpeg), or of another
+        reel / video via source_content_type + source_uid. Replaces any
+        sound already attached."""
+        row = _owned_content(db, kind, uid, current_user)
+        extra = _original_target(db, kind, row, payload, current_user) if payload.audio_source == "original" else {}
+        if payload.audio_source == "original" and payload.audio_id is not None:
+            raise HTTPException(status_code=400, detail="audio_id is not used with audio_source=original")
+        audio = cas.resolve_audio(db, current_user, payload.audio_source, audio_id=payload.audio_id, **extra)
+        return _apply_audio(db, kind, row, audio, payload.audio_start_seconds)
+
+    @content_audio_router.post(f"{base}/{{{uid_name}}}/audio/voice", name=f"record_{kind}_voice_audio",
+                               status_code=status.HTTP_201_CREATED,
+                               summary=f"Upload a voice recording and attach it to the {label}")
+    def record_content_voice_audio(
+        uid: str = Path(..., alias=uid_name, min_length=1, max_length=64),
+        voice_file: UploadFile = File(..., description="mp3, m4a, aac, wav, webm or ogg (max 25 MB, 10 min)"),
+        title: str | None = Form(default=None, max_length=150),
+        audio_start_seconds: float | None = Form(default=None, ge=0),
+        db: Session = Depends(get_db),
+        current_user: models.User = Depends(get_current_user),
+    ):
+        """Owner only. Upload / record a voice clip and make it this upload's
+        sound (replacing any other). Same file rules as POST /api/audio/voice."""
+        row = _owned_content(db, kind, uid, current_user)
+        audio = cas.create_voice_audio(db, voice_file, current_user, title=title)
+        try:
+            start = cas.validate_start(audio, audio_start_seconds)
+        except HTTPException:
+            db.rollback()
+            delete_media_file(audio.audio_url)
+            raise
+        return _apply_audio(db, kind, row, audio, start)
+
+    @content_audio_router.delete(f"{base}/{{{uid_name}}}/audio", name=f"remove_{kind}_audio",
+                                 summary=f"Remove the {label}'s audio")
+    def remove_content_audio(
+        uid: str = Path(..., alias=uid_name, min_length=1, max_length=64),
+        db: Session = Depends(get_db),
+        current_user: models.User = Depends(get_current_user),
+    ):
+        """Owner only. Detaches the sound (the upload plays its own video
+        audio again). The sound itself is kept; delete an unused voice
+        recording with DELETE /api/audio/{audio_id}."""
+        row = _owned_content(db, kind, uid, current_user)
+        row.audio_id = None
+        row.audio_start_seconds = None
+        db.commit()
+        db.refresh(row)
+        return {**cas.content_audio_out(db, kind, row), "message": "Audio removed"}
+
+
+_register_content_audio("reel", "/api/reels/uid", "reel_uid")
+_register_content_audio("video", "/api/videos/uid", "video_uid")

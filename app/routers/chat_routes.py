@@ -21,7 +21,7 @@ from app.services.privacy_service import is_blocked, is_conversation_muted, is_r
 from app.services.media_service import save_upload_file
 from app.routers.content_routes import _require_author_visible
 from app.services.video_settings_service import require_reel_viewable, viewer_can_view
-from app.services import chat_option_service
+from app.services import chat_attachment_service, chat_option_service
 from app.services import chat_read_service, chat_streak_service, privacy_service
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -306,12 +306,16 @@ def _to_message_out(
         out.shared_video = None
         out.shared_video_id = None
         out.options = []
+        out.attachment = None
+        out.poll = None
     elif message.shared_reel_id is not None:
         out.shared_reel = _build_shared_reel_out(db, message.shared_reel_id, viewer_id)
     elif message.shared_post_id is not None:
         out.shared_post = _build_shared_post_out(db, message.shared_post_id, viewer_id)
     elif getattr(message, "shared_video_id", None) is not None:
         out.shared_video = _build_shared_video_out(db, message.shared_video_id, viewer_id)
+    if message.message_type == "poll" and not (message.is_deleted or expired):
+        out.poll = chat_attachment_service.poll_out_for_message(db, message.id, viewer_id)
     if message.shared_story_id is not None:
         story = db.query(models.Story).filter(models.Story.id == message.shared_story_id).first()
         if story is not None:
@@ -1737,6 +1741,9 @@ def get_conversation_media(
         models.Message.media_url.isnot(None),
         # "Saved messages only" clears keep photos and videos here
         models.Message.id > chat_read_service.media_hidden_before(me),
+        # documents and GIFs have a media_url too, but aren't gallery media
+        # (see GET .../attachments?type=document|gif)
+        models.Message.message_type.notin_(chat_attachment_service.NON_GALLERY_MESSAGE_TYPES),
     )
     if media_type is not None:
         query = query.filter(models.Message.media_type == media_type)
@@ -1763,6 +1770,7 @@ async def _push_message_event(
         and message.shared_post_id is None
         and message.shared_video_id is None
         and message.sticker_id is None
+        and message.message_type != "poll"  # my_option_ids differ per viewer
     ):
         await manager.send_to_users(
             recipient_ids, {**base, "message": default_out.model_dump(mode="json")}
@@ -1873,6 +1881,7 @@ async def _create_and_dispatch_message(
     options: list[schemas.ChatOptionIn] | None = None,
     mark_sender_read: bool = True,
     accept_pending: bool = True,
+    notify: bool = True,
 ) -> schemas.MessageOut:
     """Shared by send_message (text) and send_media_message (image/video/
     voice): persist the message, mark it read for the sender, create
@@ -1939,7 +1948,9 @@ async def _create_and_dispatch_message(
 
     await _push_message_event(db, recipient_ids, message, "message", message_out)
 
-    offline_ids = [uid for uid in recipient_ids if not manager.is_online(uid)]
+    # notify=False: one item of a multi-message send (gallery album); the
+    # caller lets only the last item notify, so an album is one notification.
+    offline_ids = [uid for uid in recipient_ids if not manager.is_online(uid)] if notify else []
     # Muted-conversation participants still get delivery/WS updates above
     # (the thread itself is unaffected) — muting only suppresses the
     # Notification row + push below, same as Instagram's "mute
@@ -2640,6 +2651,13 @@ class ForwardMessageRequest(BaseModel):
     caption: str | None = Field(default=None, max_length=2200)
 
 
+def _forwardable_attachment(attachment):
+    """A forwarded gallery item is a single item, not part of the old album."""
+    if not isinstance(attachment, dict):
+        return attachment
+    return {k: v for k, v in attachment.items() if k not in ("album_id", "album_index", "album_count")}
+
+
 @router.post("/messages/{message_id}/forward", status_code=status.HTTP_201_CREATED)
 async def forward_message(
     message_id: int,
@@ -2662,6 +2680,9 @@ async def forward_message(
 
     if len(set(payload.target_chat_ids)) != len(payload.target_chat_ids):
         raise HTTPException(status_code=400, detail="Duplicate target_chat_ids are not allowed")
+    if original.message_type == "poll":
+        # votes belong to the original chat; create a new poll instead
+        raise HTTPException(status_code=400, detail="Polls cannot be forwarded")
 
     forwarded = []
     for target_id in payload.target_chat_ids:
@@ -2682,6 +2703,7 @@ async def forward_message(
             shared_post_id=original.shared_post_id,
             shared_video_id=original.shared_video_id,
             shared_story_id=original.shared_story_id,
+            attachment=_forwardable_attachment(original.attachment),
             forwarded_from_message_id=original.id,
             expires_at=_message_expiry(db, target_id),
         )
