@@ -12,7 +12,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from typing import Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, Request, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
@@ -23,7 +23,7 @@ from app.database import get_db
 from app import models, schemas
 from app.routers.content_routes import _require_author_visible, _to_reel_detail, _visible_authors_clause
 from app.services import content_audio_service as cas
-from app.services import remix_rules, remix_service
+from app.services import remix_rules, remix_service, video_render_service
 from app.services.long_video_visibility import can_view_video
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.video_settings_service import require_reel_viewable, visible_reels_clause
@@ -503,12 +503,24 @@ def _original_target(db: Session, kind: str, row, payload: ContentAudioIn, user:
     return {"original_video": src}
 
 
-def _apply_audio(db: Session, kind: str, row, audio: models.Audio, start: float | None):
+def _with_render(db: Session, kind: str, row, request: Request | None) -> dict:
+    """Published uploads are re-rendered with the new sound right away
+    (`render` in the response); lifecycle uploads get it on publish."""
+    render = video_render_service.refresh_after_edit(db, row, request)
+    db.refresh(row)
+    out = cas.content_audio_out(db, kind, row)
+    if render is not None:
+        out["render"] = render
+    return out
+
+
+def _apply_audio(db: Session, kind: str, row, audio: models.Audio, start: float | None,
+                 request: Request | None = None):
     row.audio_id = audio.id
     row.audio_start_seconds = cas.validate_start(audio, start)
     db.commit()
     db.refresh(row)
-    return cas.content_audio_out(db, kind, row)
+    return _with_render(db, kind, row, request)
 
 
 def _register_content_audio(kind: str, base: str, uid_name: str):
@@ -531,6 +543,7 @@ def _register_content_audio(kind: str, base: str, uid_name: str):
                               summary=f"Attach or replace the {label}'s audio")
     def set_content_audio(
         payload: ContentAudioIn,
+        request: Request,
         uid: str = Path(..., alias=uid_name, min_length=1, max_length=64),
         db: Session = Depends(get_db),
         current_user: models.User = Depends(get_current_user),
@@ -546,12 +559,13 @@ def _register_content_audio(kind: str, base: str, uid_name: str):
         if payload.audio_source == "original" and payload.audio_id is not None:
             raise HTTPException(status_code=400, detail="audio_id is not used with audio_source=original")
         audio = cas.resolve_audio(db, current_user, payload.audio_source, audio_id=payload.audio_id, **extra)
-        return _apply_audio(db, kind, row, audio, payload.audio_start_seconds)
+        return _apply_audio(db, kind, row, audio, payload.audio_start_seconds, request)
 
     @content_audio_router.post(f"{base}/{{{uid_name}}}/audio/voice", name=f"record_{kind}_voice_audio",
                                status_code=status.HTTP_201_CREATED,
                                summary=f"Upload a voice recording and attach it to the {label}")
     def record_content_voice_audio(
+        request: Request,
         uid: str = Path(..., alias=uid_name, min_length=1, max_length=64),
         voice_file: UploadFile = File(..., description="mp3, m4a, aac, wav, webm or ogg (max 25 MB, 10 min)"),
         title: str | None = Form(default=None, max_length=150),
@@ -569,11 +583,12 @@ def _register_content_audio(kind: str, base: str, uid_name: str):
             db.rollback()
             delete_media_file(audio.audio_url)
             raise
-        return _apply_audio(db, kind, row, audio, start)
+        return _apply_audio(db, kind, row, audio, start, request)
 
     @content_audio_router.delete(f"{base}/{{{uid_name}}}/audio", name=f"remove_{kind}_audio",
                                  summary=f"Remove the {label}'s audio")
     def remove_content_audio(
+        request: Request,
         uid: str = Path(..., alias=uid_name, min_length=1, max_length=64),
         db: Session = Depends(get_db),
         current_user: models.User = Depends(get_current_user),
@@ -586,7 +601,7 @@ def _register_content_audio(kind: str, base: str, uid_name: str):
         row.audio_start_seconds = None
         db.commit()
         db.refresh(row)
-        return {**cas.content_audio_out(db, kind, row), "message": "Audio removed"}
+        return {**_with_render(db, kind, row, request), "message": "Audio removed"}
 
 
 _register_content_audio("reel", "/api/reels/uid", "reel_uid")

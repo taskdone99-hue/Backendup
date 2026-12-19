@@ -1,0 +1,873 @@
+"""Server-side rendering of editor settings into the published video.
+
+Before this module existed every editor setting was metadata only: trim,
+crop, zoom, rotation, filters, effects, text, playback speed, the selected
+sound and the remix layout were stored on the reel / video (editor_state and
+columns) but nothing ever applied them, so the published file was the raw
+upload. This is the single renderer used by every path that produces a
+playable file:
+
+  * POST /api/reels, POST /api/videos          (sync, or inside the async create job)
+  * upload lifecycle: POST .../publish          (reels and long videos)
+  * remixes: POST /api/reels[/uid]/{id}/audio-remix (+ legacy /api/videos/uid alias)
+  * edits after publish: PUT/POST/DELETE .../audio, PUT/DELETE .../editor-state,
+    PUT /api/reels/{id}, PUT /api/reels/uid/{uid}/metadata, PATCH/PUT /api/videos/...
+
+What is read (existing contract only — editor_state examples in the tests and
+docs, the existing form fields and columns):
+
+  editor_state.trim {start, end}            -> trim (seconds)
+  editor_state.crop {x, y, width, height}   -> crop (0..1 fractions)
+  editor_state.zoom                         -> centre zoom (>= 1)
+  editor_state.rotation                     -> rotation (degrees)
+  editor_state.filters [{name, intensity}]  -> colour filters
+  editor_state.filter {name, intensity}     -> colour filter (story-style shape)
+  editor_state.effects {blur, vignette, grain, ...} or [{name}]
+  editor_state.texts [{text, x, y, color, size|fontSize, bold}]
+  editor_state.stickers [{kind:"text", value|text, x, y, ...}]
+  editor_state.playback_speed / filter_id   (merged in by POST /api/reels)
+  editor_state.audio {volume, original_volume, mute_original}
+  Video.filter_id / playback_speed / audio_start_seconds / audio_id
+  Reel.audio_id / audio_start_seconds / remix_layout / remix_speed / remix_filter / remix_seconds
+  editor_state.client_rendered = true      -> the app already baked the edits in: no render
+
+Anything present but not renderable (an unknown filter name, emoji/image
+stickers, malformed values) is never dropped silently: it is logged and
+listed under `skipped` in the render result (GET /api/media/jobs/{upload_id}).
+
+Output: H.264 (yuv420p, +faststart) + AAC, validated with ffprobe (video
+stream present, audio stream present when a sound was expected, duration as
+planned). The original upload is kept so later edits re-render from it.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import math
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from app import models
+from app.services import media_service
+
+logger = logging.getLogger("video_render")
+
+RENDER_TIMEOUT_SECONDS = int(os.getenv("RENDER_TIMEOUT_SECONDS", "900"))
+RENDER_PRESET = os.getenv("RENDER_X264_PRESET", "veryfast")
+RENDER_CRF = os.getenv("RENDER_X264_CRF", "23")
+REMIX_CANVAS = (720, 1280)
+DURATION_TOLERANCE = 0.6
+MIN_SPEED, MAX_SPEED = 0.25, 4.0
+FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+    "/usr/share/fonts/truetype/google-fonts/ofl/opensans/OpenSans[wdth,wght].ttf",
+    "/usr/share/fonts/opentype/inter/Inter-Regular.otf",
+    "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
+)
+
+
+class RenderError(Exception):
+    """FFmpeg could not produce a valid output (message is user-safe; the
+    full stderr is logged)."""
+
+
+def enabled() -> bool:
+    return os.getenv("VIDEO_RENDER_ENABLED", "1").lower() in {"1", "true", "yes"}
+
+
+def ffmpeg_available() -> bool:
+    return shutil.which("ffmpeg") is not None and shutil.which("ffprobe") is not None
+
+
+# ---------------------------------------------------------------- probing
+
+def probe(path: Path | str) -> dict | None:
+    """{duration, has_video, has_audio, width, height} or None when the file
+    is not a readable media file."""
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type,width,height:format=duration", "-of", "json", str(path)],
+            capture_output=True, timeout=60,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        return None
+    if result.returncode != 0:
+        return None
+    try:
+        data = json.loads(result.stdout or b"{}")
+    except ValueError:
+        return None
+    streams = data.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), None)
+    try:
+        duration = float((data.get("format") or {}).get("duration"))
+    except (TypeError, ValueError):
+        duration = None
+    if video is None and not any(s.get("codec_type") == "audio" for s in streams):
+        return None
+    return {
+        "duration": duration if duration and math.isfinite(duration) else None,
+        "has_video": video is not None,
+        "has_audio": any(s.get("codec_type") == "audio" for s in streams),
+        "width": int(video["width"]) if video and video.get("width") else None,
+        "height": int(video["height"]) if video and video.get("height") else None,
+    }
+
+
+# ---------------------------------------------------------------- settings
+
+@dataclass
+class RenderSettings:
+    trim_start: float | None = None
+    trim_end: float | None = None
+    crop: tuple[float, float, float, float] | None = None
+    zoom: float | None = None
+    rotation: float | None = None
+    filters: list[tuple[str, float]] = field(default_factory=list)
+    effects: list[tuple[str, float]] = field(default_factory=list)
+    texts: list[dict] = field(default_factory=list)
+    speed: float | None = None
+    audio_url: str | None = None
+    audio_id: int | None = None
+    audio_source: str | None = None
+    audio_start: float = 0.0
+    audio_volume: float = 1.0
+    original_volume: float = 1.0
+    remix_layout: str | None = None
+    remix_original_url: str | None = None
+    remix_original_start: float = 0.0
+    client_rendered: bool = False
+    skipped: list[str] = field(default_factory=list)
+
+    def visual_edits(self) -> bool:
+        return bool(
+            self.trim_start or self.trim_end is not None or self.crop or (self.zoom and self.zoom > 1)
+            or self.rotation or self.filters or self.effects or self.texts
+            or (self.speed and self.speed != 1)
+        )
+
+    def needs_render(self) -> bool:
+        if self.client_rendered:
+            return False
+        return (
+            self.visual_edits() or self.audio_url is not None or self.original_volume != 1.0
+            or self.remix_layout is not None
+        )
+
+    def describe(self) -> dict:
+        return {
+            "trim": [self.trim_start, self.trim_end] if (self.trim_start or self.trim_end is not None) else None,
+            "crop": list(self.crop) if self.crop else None,
+            "zoom": self.zoom, "rotation": self.rotation,
+            "filters": [{"name": n, "intensity": i} for n, i in self.filters],
+            "effects": [{"name": n, "value": v} for n, v in self.effects],
+            "texts": len(self.texts),
+            "speed": self.speed,
+            "audio": ({"audio_id": self.audio_id, "audio_source": self.audio_source,
+                       "start_seconds": self.audio_start, "volume": self.audio_volume}
+                      if self.audio_url else None),
+            "original_volume": self.original_volume,
+            "remix_layout": self.remix_layout,
+        }
+
+
+def _num(value, name: str, skipped: list[str], *, low=None, high=None):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        skipped.append(f"{name}: not a number ({value!r})")
+        return None
+    if not math.isfinite(number):
+        skipped.append(f"{name}: not a finite number")
+        return None
+    if (low is not None and number < low) or (high is not None and number > high):
+        skipped.append(f"{name}: {number:g} is outside {low}..{high}")
+        return None
+    return number
+
+
+def _filter_items(value, skipped: list[str]) -> list[tuple[str, float]]:
+    items = value if isinstance(value, list) else [value]
+    out = []
+    for item in items:
+        if item in (None, "", {}):
+            continue
+        if isinstance(item, str):
+            name, intensity = item, 1.0
+        elif isinstance(item, dict):
+            name = item.get("name") or item.get("id") or item.get("type")
+            intensity = _num(item.get("intensity", 1.0), f"filter {name} intensity", skipped, low=0, high=1)
+            intensity = 1.0 if intensity is None else intensity
+        else:
+            skipped.append(f"filters: unsupported item {item!r}")
+            continue
+        if not isinstance(name, str) or not name.strip():
+            skipped.append(f"filters: item without a name {item!r}")
+            continue
+        out.append((name.strip().lower(), intensity))
+    return out
+
+
+def _effect_items(value, skipped: list[str]) -> list[tuple[str, float]]:
+    out = []
+    if isinstance(value, dict):
+        for name, raw in value.items():
+            if raw in (None, False, 0, "", [], {}):
+                continue
+            amount = 1.0 if raw is True else _num(raw, f"effects.{name}", skipped, low=0, high=100)
+            if amount:
+                out.append((str(name).lower(), amount))
+    elif isinstance(value, list):
+        for name, intensity in _filter_items(value, skipped):
+            out.append((name, intensity))
+    elif value not in (None, ""):
+        skipped.append(f"effects: unsupported value {value!r}")
+    return out
+
+
+def _texts(state: dict, skipped: list[str]) -> list[dict]:
+    out = []
+    for i, item in enumerate(state.get("texts") or []):
+        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+            skipped.append(f"texts[{i}]: no text")
+            continue
+        out.append(item)
+    for i, item in enumerate(state.get("stickers") or []):
+        if not isinstance(item, dict):
+            skipped.append(f"stickers[{i}]: unsupported item")
+            continue
+        kind = str(item.get("kind") or item.get("type") or "").lower()
+        text = item.get("text") or item.get("value")
+        if kind == "text" and isinstance(text, str) and text.strip():
+            out.append({**item, "text": text})
+        else:
+            skipped.append(f"stickers[{i}]: {kind or 'unknown'} stickers are not rendered server-side")
+    return out
+
+
+def _audio_is_own_original(audio: models.Audio, kind: str, row) -> bool:
+    if kind == "reel":
+        return bool(audio.source_reel_id) and audio.source_reel_id == row.id
+    return bool(audio.source_video_id) and audio.source_video_id == row.id
+
+
+def collect_settings(db: Session, kind: str, row) -> RenderSettings:
+    """Everything the editor saved for this reel / long video, validated."""
+    state = row.editor_state if isinstance(row.editor_state, dict) else {}
+    s = RenderSettings()
+    sk = s.skipped
+    s.client_rendered = state.get("client_rendered") is True
+
+    trim = state.get("trim")
+    if isinstance(trim, dict):
+        start = _num(trim.get("start"), "trim.start", sk, low=0)
+        end = _num(trim.get("end"), "trim.end", sk, low=0)
+        if start is not None and end is not None and end <= start:
+            sk.append(f"trim: end ({end:g}) must be after start ({start:g})")
+        else:
+            s.trim_start = start if start else None
+            s.trim_end = end
+    elif trim is not None:
+        sk.append("trim: must be an object {start, end}")
+
+    crop = state.get("crop")
+    if isinstance(crop, dict):
+        vals = [_num(crop.get(k), f"crop.{k}", sk, low=0, high=1) for k in ("x", "y", "width", "height")]
+        if None not in vals and vals[2] > 0 and vals[3] > 0 and vals[0] + vals[2] <= 1.0001 and vals[1] + vals[3] <= 1.0001:
+            if not (vals[0] == 0 and vals[1] == 0 and vals[2] >= 0.999 and vals[3] >= 0.999):
+                s.crop = tuple(vals)
+        elif None not in vals:
+            sk.append("crop: the box must lie inside the frame")
+    elif crop is not None:
+        sk.append("crop: must be an object {x, y, width, height}")
+
+    zoom = _num(state.get("zoom"), "zoom", sk, low=1, high=5)
+    s.zoom = zoom if zoom and zoom > 1 else None
+    rotation = _num(state.get("rotation"), "rotation", sk, low=-360, high=360)
+    s.rotation = rotation if rotation else None
+
+    s.filters = _filter_items(state.get("filters"), sk) + _filter_items(state.get("filter"), sk)
+    filter_id = getattr(row, "filter_id", None) or state.get("filter_id")
+    if isinstance(filter_id, str) and filter_id.strip():
+        s.filters.append((filter_id.strip().lower(), 1.0))
+    if kind == "reel" and getattr(row, "remix_filter", None):
+        s.filters.append((row.remix_filter.lower(), 1.0))
+    s.effects = _effect_items(state.get("effects"), sk)
+    s.texts = _texts(state, sk)
+
+    speed = getattr(row, "playback_speed", None)
+    if speed is None:
+        speed = state.get("playback_speed")
+    if kind == "reel" and getattr(row, "remix_speed", None):
+        speed = row.remix_speed
+    speed = _num(speed, "playback_speed", sk, low=MIN_SPEED, high=MAX_SPEED)
+    s.speed = speed if speed and speed != 1 else None
+
+    audio_cfg = state.get("audio") if isinstance(state.get("audio"), dict) else {}
+    volume = _num(audio_cfg.get("volume"), "audio.volume", sk, low=0, high=2)
+    original_volume = _num(audio_cfg.get("original_volume"), "audio.original_volume", sk, low=0, high=2)
+    if audio_cfg.get("mute_original") is True:
+        original_volume = 0.0
+    s.audio_volume = 1.0 if volume is None else volume
+    s.original_volume = 1.0 if original_volume is None else original_volume
+
+    if row.audio_id:
+        audio = db.get(models.Audio, row.audio_id)
+        if audio is None:
+            raise RenderError("The selected audio no longer exists")
+        if not _audio_is_own_original(audio, kind, row):
+            if media_service._local_path_from_url(audio.audio_url) is None:
+                raise RenderError("The selected audio file is not stored on this server")
+            s.audio_url = audio.audio_url
+            s.audio_id = audio.id
+            s.audio_source = audio.audio_source
+            start = _num(row.audio_start_seconds, "audio_start_seconds", sk, low=0)
+            s.audio_start = start or 0.0
+
+    if kind == "reel" and getattr(row, "remixed_from_id", None) and getattr(row, "remix_layout", None):
+        original = db.get(models.Reel, row.remixed_from_id)
+        if original is None or not original.video_url:
+            sk.append("remix layout: the original reel is no longer available")
+        elif row.remix_layout not in ("pip", "top_bottom", "sequence"):
+            sk.append(f"remix layout: {row.remix_layout} is not rendered (supported: pip, top_bottom, sequence)")
+        else:
+            s.remix_layout = row.remix_layout
+            s.remix_original_url = original.video_url
+            # The original's picture stays in sync with its own sound.
+            if s.audio_url and original.audio_id == s.audio_id:
+                s.remix_original_start = s.audio_start
+    return s
+
+
+# ---------------------------------------------------------------- filters
+
+def _filter_chain(name: str, i: float) -> str | None:
+    i = max(0.0, min(1.0, i))
+    table = {
+        "natural": "", "normal": "", "none": "", "original": "", "raw": "",
+        "warm": f"colorbalance=rs={0.12 * i:.3f}:gs={0.03 * i:.3f}:bs={-0.12 * i:.3f},eq=saturation={1 + 0.1 * i:.3f}",
+        "cool": f"colorbalance=rs={-0.1 * i:.3f}:bs={0.12 * i:.3f}",
+        "cold": f"colorbalance=rs={-0.1 * i:.3f}:bs={0.12 * i:.3f}",
+        "neon": f"eq=saturation={1 + 0.8 * i:.3f}:contrast={1 + 0.15 * i:.3f},hue=h={20 * i:.1f}",
+        "vivid": f"eq=saturation={1 + 0.5 * i:.3f}",
+        "vibrant": f"eq=saturation={1 + 0.5 * i:.3f}",
+        "bright": f"eq=brightness={0.1 * i:.3f}",
+        "dark": f"eq=brightness={-0.1 * i:.3f}:contrast={1 + 0.1 * i:.3f}",
+        "moody": f"eq=brightness={-0.08 * i:.3f}:saturation={1 - 0.3 * i:.3f}",
+        "fade": f"eq=contrast={1 - 0.2 * i:.3f}:brightness={0.05 * i:.3f}:saturation={1 - 0.3 * i:.3f}",
+        "faded": f"eq=contrast={1 - 0.2 * i:.3f}:brightness={0.05 * i:.3f}:saturation={1 - 0.3 * i:.3f}",
+        "bw": f"hue=s={1 - i:.3f}", "mono": f"hue=s={1 - i:.3f}", "grayscale": f"hue=s={1 - i:.3f}",
+        "black_white": f"hue=s={1 - i:.3f}", "blackandwhite": f"hue=s={1 - i:.3f}",
+        "sepia": "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
+        "vintage": f"colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131,eq=contrast={1 - 0.1 * i:.3f}",
+        "grain": f"noise=alls={max(1, round(25 * i))}:allf=t",
+        "smooth_blur": f"gblur=sigma={max(0.5, 2.5 * i):.2f}",
+        "soft": f"gblur=sigma={max(0.5, 1.5 * i):.2f}",
+        "sharpen": f"unsharp=5:5:{1.2 * i:.2f}", "sharp": f"unsharp=5:5:{1.2 * i:.2f}",
+    }
+    return table.get(name)
+
+
+def _effect_chain(name: str, value: float) -> str | None:
+    if name in ("blur", "gaussian_blur"):
+        return f"gblur=sigma={min(max(value, 0.5), 30):.2f}"
+    if name == "vignette":
+        angle = math.pi / 4 if value >= 1 else max(0.1, value * math.pi / 2)
+        return f"vignette=angle={angle:.3f}"
+    if name in ("grain", "noise"):
+        return f"noise=alls={max(1, min(100, round(value if value > 1 else 25 * value)))}:allf=t"
+    if name in ("sharpen", "sharp"):
+        return f"unsharp=5:5:{min(max(value, 0.2), 3):.2f}"
+    return _filter_chain(name, min(value, 1.0))
+
+
+def _atempo_chain(speed: float) -> list[str]:
+    parts = []
+    while speed > 2.0:
+        parts.append("atempo=2.0")
+        speed /= 2.0
+    while speed < 0.5:
+        parts.append("atempo=0.5")
+        speed /= 0.5
+    parts.append(f"atempo={speed:.4f}")
+    return parts
+
+
+def find_font() -> str | None:
+    configured = os.getenv("RENDER_FONT_FILE")
+    for candidate in ((configured,) if configured else ()) + FONT_CANDIDATES:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+_COLOR = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+
+
+def _ff_color(value) -> str:
+    if isinstance(value, str):
+        match = _COLOR.match(value.strip())
+        if match:
+            hexv = match.group(1)
+            if len(hexv) == 3:
+                hexv = "".join(c * 2 for c in hexv)
+            return f"0x{hexv.lower()}"
+        if re.fullmatch(r"[a-zA-Z]{3,20}", value.strip()):
+            return value.strip().lower()
+    return "white"
+
+
+_SAFE_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
+
+
+def _escape_path(path: str) -> str:
+    """Paths placed in the filtergraph are generated by us (temp dir); refuse
+    anything that would need escaping rather than risk a broken graph."""
+    if not _SAFE_PATH.match(path):
+        raise RenderError("Internal render path is not filtergraph-safe")
+    return path
+
+
+# ---------------------------------------------------------------- command
+
+@dataclass
+class RenderPlan:
+    command: list[str]
+    duration: float
+    expects_audio: bool
+    applied: list[str]
+    skipped: list[str]
+
+
+def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Path) -> RenderPlan:
+    info = probe(source)
+    if info is None or not info["has_video"]:
+        raise RenderError("The uploaded file is not a readable video")
+    applied: list[str] = []
+    skipped = list(settings.skipped)
+    src_duration = info["duration"] or 0.0
+
+    start = settings.trim_start or 0.0
+    end = settings.trim_end
+    if src_duration:
+        if start >= src_duration:
+            skipped.append(f"trim.start {start:g}s is past the end of the video ({src_duration:.2f}s)")
+            start = 0.0
+        if end is not None and end > src_duration:
+            end = src_duration
+    if end is None:
+        end = src_duration or None
+    clip_len = (end - start) if end is not None else None
+    speed = settings.speed or 1.0
+    duration = (clip_len / speed) if clip_len else None
+
+    inputs = ["-i", str(source)]
+    audio_input = original_input = None
+    if settings.audio_url and not duration:
+        raise RenderError("Could not read the video duration needed to fit the selected audio")
+    if settings.audio_url:
+        apath = media_service._local_path_from_url(settings.audio_url)
+        if apath is None or not apath.is_file():
+            raise RenderError("The selected audio file is missing on the server")
+        ainfo = probe(apath)
+        if ainfo is None or not ainfo["has_audio"]:
+            raise RenderError("The selected audio file has no readable audio stream")
+        audio_input = len(inputs) // 2
+        inputs += ["-i", str(apath)]
+    if settings.remix_layout:
+        opath = media_service._local_path_from_url(settings.remix_original_url)
+        oinfo = probe(opath) if opath is not None and opath.is_file() else None
+        if oinfo is None or not oinfo["has_video"]:
+            skipped.append("remix layout: the original reel's video file is missing")
+        else:
+            original_input = len(inputs) // 2
+            inputs += ["-i", str(opath)]
+
+    graph: list[str] = []
+    v = ["setpts=PTS-STARTPTS"]
+    if start or settings.trim_end is not None:
+        v.insert(0, f"trim=start={start:.3f}" + (f":end={end:.3f}" if end is not None else ""))
+        applied.append(f"trim {start:g}-{end:g}s" if end is not None else f"trim from {start:g}s")
+    if settings.crop:
+        x, y, w, h = settings.crop
+        v.append(f"crop=iw*{w:.5f}:ih*{h:.5f}:iw*{x:.5f}:ih*{y:.5f}")
+        applied.append("crop")
+    if settings.zoom:
+        z = settings.zoom
+        v.append(f"scale=iw*{z:.4f}:ih*{z:.4f},crop=iw/{z:.4f}:ih/{z:.4f}")
+        applied.append(f"zoom x{z:g}")
+    if settings.rotation:
+        r = settings.rotation % 360
+        if abs(r - 90) < 0.01:
+            v.append("transpose=1")
+        elif abs(r - 180) < 0.01:
+            v.append("hflip,vflip")
+        elif abs(r - 270) < 0.01:
+            v.append("transpose=2")
+        else:
+            v.append(f"rotate={math.radians(settings.rotation):.5f}:fillcolor=black")
+        applied.append(f"rotate {settings.rotation:g}°")
+    for name, intensity in settings.filters:
+        chain = _filter_chain(name, intensity)
+        if chain is None:
+            skipped.append(f"filter '{name}' is not supported by the server renderer")
+        elif chain:
+            v.append(chain)
+            applied.append(f"filter {name}")
+        else:
+            applied.append(f"filter {name} (no-op)")
+    for name, value in settings.effects:
+        chain = _effect_chain(name, value)
+        if chain is None:
+            skipped.append(f"effect '{name}' is not supported by the server renderer")
+        elif chain:
+            v.append(chain)
+            applied.append(f"effect {name}")
+    if settings.speed:
+        v.append(f"setpts=PTS/{speed:.4f}")
+        applied.append(f"speed x{speed:g}")
+
+    if settings.texts:
+        font_src = find_font()
+        if font_src is None:
+            skipped.append("texts: no font file on the server (set RENDER_FONT_FILE)")
+        else:
+            # Copy the font next to the text files so every path in the
+            # filtergraph is plain [A-Za-z0-9_/.] (system font paths can
+            # contain "[", "," or ":" which the graph parser treats specially).
+            font = str(workdir / ("font" + Path(font_src).suffix.lower()))
+            shutil.copyfile(font_src, font)
+            for n, item in enumerate(settings.texts):
+                tfile = workdir / f"text{n}.txt"
+                tfile.write_text(str(item["text"]), encoding="utf-8")
+                fx = _num(item.get("x", 0.5), "text.x", skipped, low=0, high=1)
+                fy = _num(item.get("y", 0.5), "text.y", skipped, low=0, high=1)
+                fx = 0.5 if fx is None else fx
+                fy = 0.5 if fy is None else fy
+                raw_size = _num(item.get("size", item.get("fontSize")), "text.size", skipped, low=0, high=500)
+                size = (f"h*{raw_size:.4f}" if raw_size and raw_size < 1 else
+                        f"{raw_size:.0f}" if raw_size else "h*0.06")
+                opts = [f"textfile={_escape_path(str(tfile))}", f"fontfile={_escape_path(font)}",
+                        "expansion=none", f"fontsize={size}", f"fontcolor={_ff_color(item.get('color'))}",
+                        f"x=w*{fx:.4f}-text_w/2", f"y=h*{fy:.4f}-text_h/2"]
+                if item.get("bold"):
+                    opts += ["borderw=2", f"bordercolor={_ff_color(item.get('color'))}"]
+                else:
+                    opts += ["borderw=1", "bordercolor=black@0.6"]
+                v.append("drawtext=" + ":".join(opts))
+            applied.append(f"{len(settings.texts)} text layer(s)")
+
+    v.append("scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p")
+    graph.append(f"[0:v]{','.join(v)}[main]")
+    vout = "[main]"
+
+    if original_input is not None:
+        W, H = REMIX_CANVAS
+        ost = settings.remix_original_start
+        fit = lambda w, h: f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
+        layout = settings.remix_layout
+        if layout == "top_bottom":
+            graph.append(f"[{original_input}:v]trim=start={ost:.3f},setpts=PTS-STARTPTS,{fit(W, H // 2)},"
+                         f"tpad=stop_mode=clone:stop_duration=3600[orig]")
+            graph.append(f"[main]{fit(W, H // 2)}[me]")
+            graph.append("[orig][me]vstack=inputs=2:shortest=1,format=yuv420p[vout]")
+        elif layout == "pip":
+            graph.append(f"[{original_input}:v]trim=start={ost:.3f},setpts=PTS-STARTPTS,{fit(W, H)},"
+                         f"tpad=stop_mode=clone:stop_duration=3600[orig]")
+            graph.append(f"[main]scale={W // 3}:-2,setsar=1[me]")
+            graph.append("[orig][me]overlay=x=W-w-32:y=H-h-32:shortest=1,format=yuv420p[vout]")
+        else:  # sequence: the original's segment, then the remix
+            seg = min(duration or 3.0, 5.0)
+            graph.append(f"[{original_input}:v]trim=start={ost:.3f}:duration={seg:.3f},setpts=PTS-STARTPTS,"
+                         f"{fit(W, H)},fps=30[orig]")
+            graph.append(f"[main]{fit(W, H)},fps=30[me]")
+            graph.append("[orig][me]concat=n=2:v=1:a=0,format=yuv420p[vout]")
+            duration = (duration or 0) + seg
+        vout = "[vout]"
+        applied.append(f"remix layout {layout}")
+
+    # ---- audio
+    a_parts = []
+    keep_original = info["has_audio"] and settings.original_volume > 0
+    if keep_original:
+        chain = ["asetpts=PTS-STARTPTS"]
+        if start or settings.trim_end is not None:
+            chain.insert(0, f"atrim=start={start:.3f}" + (f":end={end:.3f}" if end is not None else ""))
+        if settings.speed:
+            chain += _atempo_chain(speed)
+        if settings.original_volume != 1.0:
+            chain.append(f"volume={settings.original_volume:.3f}")
+            applied.append(f"original audio volume {settings.original_volume:g}")
+        if settings.remix_layout == "sequence" and original_input is not None:
+            seg = min((clip_len or 3.0) / speed, 5.0)
+            chain.append(f"adelay={int(seg * 1000)}:all=1")
+        graph.append(f"[0:a]{','.join(chain)}[orig_a]")
+        a_parts.append("[orig_a]")
+    elif info["has_audio"]:
+        applied.append("original audio muted")
+    if audio_input is not None:
+        chain = [f"atrim=start={settings.audio_start:.3f}", "asetpts=PTS-STARTPTS"]
+        if settings.audio_volume != 1.0:
+            chain.append(f"volume={settings.audio_volume:.3f}")
+        chain.append("apad")
+        if duration:
+            chain.append(f"atrim=end={duration:.3f}")
+        graph.append(f"[{audio_input}:a]{','.join(chain)}[sel_a]")
+        a_parts.append("[sel_a]")
+        applied.append(f"audio {settings.audio_source or 'track'} #{settings.audio_id}"
+                       f" from {settings.audio_start:g}s" + (f" at volume {settings.audio_volume:g}"
+                                                             if settings.audio_volume != 1.0 else ""))
+    aout = None
+    if len(a_parts) == 2:
+        graph.append(f"{a_parts[0]}apad{'' if not duration else f',atrim=end={duration:.3f}'}[orig_p];"
+                     f"[orig_p]{a_parts[1]}amix=inputs=2:duration=first:normalize=0[aout]")
+        aout = "[aout]"
+        applied.append("mixed original audio with the selected audio")
+    elif a_parts:
+        aout = a_parts[0]
+
+    cmd = ["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(graph), "-map", vout]
+    if aout:
+        cmd += ["-map", aout, "-c:a", "aac", "-b:a", "128k", "-ar", "44100"]
+    else:
+        cmd += ["-an"]
+    cmd += ["-c:v", "libx264", "-preset", RENDER_PRESET, "-crf", RENDER_CRF, "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart"]
+    if duration:
+        cmd += ["-t", f"{duration:.3f}"]
+    cmd.append(str(output))
+    return RenderPlan(command=cmd, duration=duration or 0.0, expects_audio=aout is not None,
+                      applied=applied, skipped=skipped)
+
+
+def run_plan(plan: RenderPlan, output: Path) -> dict:
+    """Run FFmpeg and check the result with ffprobe. RenderError on failure."""
+    try:
+        result = subprocess.run(plan.command, capture_output=True, timeout=RENDER_TIMEOUT_SECONDS)
+    except FileNotFoundError:
+        raise RenderError("FFmpeg is not installed on the server")
+    except subprocess.TimeoutExpired:
+        output.unlink(missing_ok=True)
+        raise RenderError(f"Rendering took longer than {RENDER_TIMEOUT_SECONDS}s")
+    if result.returncode != 0:
+        stderr = result.stderr.decode(errors="ignore").strip()
+        logger.error("FFmpeg render failed (exit %s): %s\ncommand: %s", result.returncode,
+                     stderr[-2000:], " ".join(plan.command))
+        output.unlink(missing_ok=True)
+        last = stderr.splitlines()[-1] if stderr else f"exit code {result.returncode}"
+        raise RenderError(f"FFmpeg failed: {last[:300]}")
+    info = probe(output)
+    problem = None
+    if info is None or not info["has_video"]:
+        problem = "output has no video stream"
+    elif plan.expects_audio and not info["has_audio"]:
+        problem = "output has no audio stream"
+    elif plan.duration and info["duration"] and abs(info["duration"] - plan.duration) > max(DURATION_TOLERANCE, plan.duration * 0.05):
+        problem = f"output is {info['duration']:.2f}s, expected {plan.duration:.2f}s"
+    if problem:
+        logger.error("Rendered file failed validation: %s (command: %s)", problem, " ".join(plan.command))
+        output.unlink(missing_ok=True)
+        raise RenderError(f"Rendered video is invalid: {problem}")
+    return info
+
+
+def fingerprint(settings: RenderSettings, source_url: str) -> str:
+    payload = json.dumps({"source": source_url, "settings": settings.describe(), "texts": settings.texts,
+                          "audio_url": settings.audio_url, "orig": settings.remix_original_url},
+                         sort_keys=True, default=str)
+    return hashlib.sha256(payload.encode()).hexdigest()[:32]
+
+
+def render_file(settings: RenderSettings, source_url: str, folder: str) -> dict:
+    """Render `source_url` with `settings` into /static/<folder>/r_<uuid>.mp4.
+    Returns the render result (video_url, probe, applied, skipped)."""
+    source = media_service._local_path_from_url(source_url)
+    if source is None or not source.is_file():
+        raise RenderError("The original upload is missing on the server")
+    target_dir = media_service.STATIC_ROOT / folder
+    target_dir.mkdir(parents=True, exist_ok=True)
+    output = target_dir / f"r_{uuid.uuid4().hex}.mp4"
+    with tempfile.TemporaryDirectory(prefix="render_") as work:
+        plan = build_plan(settings, source, output, Path(work))
+        info = run_plan(plan, output)
+    for item in plan.skipped:
+        logger.warning("render of %s: skipped %s", source_url, item)
+    return {
+        "video_url": media_service._public_url(f"{folder}/{output.name}"),
+        "duration_seconds": info["duration"], "width": info["width"], "height": info["height"],
+        "has_audio": info["has_audio"], "applied": plan.applied, "skipped": plan.skipped,
+        "settings": settings.describe(),
+    }
+
+
+# ---------------------------------------------------------------- records
+
+def _kind(row) -> str:
+    return "reel" if isinstance(row, models.Reel) else "video"
+
+
+def _folder(row) -> str:
+    return "reels" if isinstance(row, models.Reel) else "videos"
+
+
+def last_render_job(db: Session, kind: str, row_id: int):
+    jobs = (db.query(models.MediaProcessingJob)
+            .filter_by(target_type=kind, target_id=row_id)
+            .order_by(models.MediaProcessingJob.id.desc()).limit(20).all())
+    for job in jobs:
+        if job.kind == "render" or (isinstance(job.result, dict) and job.result.get("render")):
+            return job
+    return None
+
+
+def original_source(db: Session, row) -> str | None:
+    """The untouched upload a render starts from: kept on the last render
+    job, else the current file (never rendered yet)."""
+    job = last_render_job(db, _kind(row), row.id) if row.id else None
+    if job is not None and job.source_url:
+        path = media_service._local_path_from_url(job.source_url)
+        if path is not None and path.is_file():
+            return job.source_url
+    return row.video_url
+
+
+def _swap_file(row, new_url: str, original_url: str) -> None:
+    old = row.video_url
+    row.video_url = new_url
+    if old and old not in (new_url, original_url) and Path(str(old)).name.startswith("r_"):
+        media_service.delete_media_file(old)  # previous render, not the upload
+
+
+def apply_to_row(db: Session, row, *, source_url: str | None = None, regenerate_thumbnail: bool = False,
+                 force: bool = False) -> dict | None:
+    """Render this row's saved settings into its playable file. Returns the
+    render result (None when nothing needs rendering). Raises RenderError."""
+    if not enabled():
+        return None
+    kind = _kind(row)
+    source_url = source_url or original_source(db, row)
+    if not source_url:
+        return None
+    settings = collect_settings(db, kind, row)
+    if not settings.needs_render():
+        if settings.skipped:
+            logger.warning("render of %s %s: nothing renderable; skipped %s", kind, row.id, settings.skipped)
+        if row.video_url != source_url and Path(str(row.video_url or "")).name.startswith("r_"):
+            # Edits were removed: play the original upload again.
+            _swap_file(row, source_url, source_url)
+            return {"render": True, "video_url": source_url, "restored_original": True,
+                    "applied": [], "skipped": settings.skipped, "fingerprint": None}
+        return None
+    if not ffmpeg_available():
+        raise RenderError("FFmpeg is not installed on the server")
+    source_path = media_service._local_path_from_url(source_url)
+    if source_path is None or not source_path.is_file() or probe(source_path) is None:
+        # Same leniency as before for files ffprobe can't read (the upload
+        # itself was accepted without metadata): keep it, don't render.
+        logger.warning("render of %s %s skipped: %s is missing or not a readable video", kind, row.id, source_url)
+        return None
+    fp = fingerprint(settings, source_url)
+    previous = last_render_job(db, kind, row.id) if row.id else None
+    if (not force and previous is not None and previous.status == "completed"
+            and (previous.result or {}).get("fingerprint") == fp and row.video_url == (previous.result or {}).get("video_url")):
+        return {**previous.result, "unchanged": True}
+    result = render_file(settings, source_url, _folder(row))
+    _swap_file(row, result["video_url"], source_url)
+    if result.get("duration_seconds"):
+        row.duration_seconds = result["duration_seconds"]
+    if kind == "video" and result.get("width"):
+        row.width, row.height = result["width"], result["height"]
+        row.aspect_ratio = f"{row.width}:{row.height}"
+        row.orientation = "horizontal" if row.width > row.height else "vertical"
+        path = media_service._local_path_from_url(result["video_url"])
+        if path is not None and path.is_file():
+            row.file_size = path.stat().st_size
+    if regenerate_thumbnail:
+        thumb = media_service.generate_video_thumbnail(
+            result["video_url"], subfolder="thumbnails" if kind == "reel" else "video_thumbnails")
+        if thumb:
+            old_thumb = row.thumbnail_url
+            row.thumbnail_url = thumb
+            if old_thumb and old_thumb != thumb:
+                media_service.delete_media_file(old_thumb)  # the auto frame of the raw upload
+    return {**result, "render": True, "fingerprint": fp}
+
+
+def record_job(db: Session, row, *, source_url: str, status: str, result: dict | None = None,
+               error: str | None = None) -> models.MediaProcessingJob:
+    """Keep the render on the existing job table (no new table): it holds the
+    original upload (source_url) and what was applied / skipped."""
+    from datetime import datetime, timezone
+
+    job = models.MediaProcessingJob(
+        upload_id=str(uuid.uuid4()), user_id=row.user_id, target_type=_kind(row), target_id=row.id,
+        kind="render", source_url=source_url, status=status, progress=100 if status == "completed" else 0,
+        attempts=1, result=result, error=(error or None) and error[:500],
+        completed_at=datetime.now(timezone.utc) if status in ("completed", "failed") else None,
+    )
+    db.add(job)
+    return job
+
+
+def render_now(db: Session, row, *, regenerate_thumbnail: bool = False, mark_failed: bool = False) -> dict | None:
+    """Synchronous render + job record, used by the edit / publish paths.
+    On failure the job is stored as failed (with the FFmpeg reason), the row
+    keeps playing its previous file, and RenderError is re-raised.
+    mark_failed=True also sets upload_status FAILED (unpublished uploads)."""
+    source = original_source(db, row)
+    try:
+        result = apply_to_row(db, row, source_url=source, regenerate_thumbnail=regenerate_thumbnail)
+    except RenderError as exc:
+        db.rollback()
+        record_job(db, row, source_url=source or row.video_url or "", status="failed", error=str(exc))
+        if mark_failed:
+            row.upload_status = "FAILED"
+        db.commit()
+        raise
+    if result is not None and not result.get("unchanged"):
+        record_job(db, row, source_url=source, status="completed", result=result)
+    db.commit()
+    return result
+
+
+def refresh_after_edit(db: Session, row, request=None) -> dict | None:
+    """Re-render a finished upload after its editor settings or audio
+    changed. Uploads still in the lifecycle are rendered when published.
+    Async when the request asks for it (Prefer: respond-async)."""
+    status = (row.upload_status or "").upper()
+    if status not in ("PUBLISHED", "READY") or not row.video_url:
+        return None
+    if status == "READY":
+        return None  # rendered by POST .../publish with the final settings
+    from app.services import media_jobs
+
+    if request is not None and media_jobs.wants_async(request):
+        job = media_jobs.enqueue(db, user_id=row.user_id, target_type=_kind(row), target_id=row.id,
+                                 kind="render", source_url=original_source(db, row))
+        return {"render": "queued", "upload_id": job.upload_id}
+    try:
+        result = render_now(db, row)
+    except RenderError as exc:
+        from fastapi import HTTPException
+
+        # The new settings are saved; the published file is unchanged.
+        raise HTTPException(status_code=422, detail=f"Saved, but the video could not be rendered: {exc}")
+    if result is None:
+        return None
+    return {"render": "unchanged" if result.get("unchanged") else "completed",
+            "video_url": row.video_url, "applied": result.get("applied", []),
+            "skipped": result.get("skipped", [])}

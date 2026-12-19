@@ -14,7 +14,7 @@ from app.services.video_settings_service import normalize_age_restriction
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
-from app.services import media_jobs
+from app.services import media_jobs, video_render_service
 from app.routers.media_job_routes import accepted_upload_response
 from app.services.media_service import (
     delete_media_file,
@@ -476,16 +476,27 @@ def _publish(db, model, uid, user):
             "Upload must be READY before publishing",
         )
 
+    # Apply the final editor state + selected sound (set with
+    # PUT .../editor-state and PUT .../audio) to the published file.
+    try:
+        render = video_render_service.render_now(db, row, mark_failed=True)
+    except video_render_service.RenderError as exc:
+        raise HTTPException(422, f"Video could not be rendered: {exc}")
+
     row.upload_status = "PUBLISHED"
     if model is models.Reel:
         # Make the reel's tags discoverable via /api/hashtags/search.
         register_hashtags(db, row.hashtags, row.caption)
     db.commit()
 
-    return {
+    out = {
         "message": "Published successfully",
         **_status(db, model, uid, user),
     }
+    if render is not None:  # additive: what was rendered into the file
+        out["render"] = {"video_url": row.video_url, "applied": render.get("applied", []),
+                         "skipped": render.get("skipped", [])}
+    return out
 
 
 @router.post("/api/reels/{reel_uid}/publish")

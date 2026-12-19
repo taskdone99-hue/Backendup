@@ -3293,7 +3293,8 @@ class MediaProcessingJob(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     target_type = Column(String(10), nullable=False)  # reel | video
     target_id = Column(Integer, nullable=False)
-    # reel_create | video_create | lifecycle_upload
+    # reel_create | video_create | lifecycle_upload | render (editor
+    # settings + audio applied with FFmpeg; source_url = the original upload)
     kind = Column(String(30), nullable=False)
     # queued | processing | completed | failed
     status = Column(String(20), nullable=False, default="queued", server_default="queued")

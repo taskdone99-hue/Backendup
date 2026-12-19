@@ -22,13 +22,17 @@ from app.services.media_service import (
 )
 from types import SimpleNamespace
 
-from app.services import content_audio_service, editor_state_service, media_jobs, remix_rules, tag_service
+from app.services import (
+    content_audio_service, editor_state_service, media_jobs, remix_rules, tag_service, video_render_service,
+)
 from app.services.engagement import shares_count
 from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/videos", tags=["long-form videos"])
 VIDEO_MAX_SECONDS = 420
 VIDEO_MAX_BYTES = 500 * 1024 * 1024
+# Fields whose change re-renders a published video (video_render_service).
+RENDER_FIELDS = {"editor_state", "audio_id", "filter_id", "playback_speed", "audio_start_seconds"}
 
 
 class VideoCreate(BaseModel):
@@ -302,6 +306,10 @@ def create_video(
 
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
     _check_audio(db, audio_id, current_user)  # before the file is saved
+    if audio_start_seconds is not None:
+        if audio_id is None:
+            raise HTTPException(status_code=400, detail="audio_start_seconds requires audio_id")
+        content_audio_service.validate_start(db.get(models.Audio, audio_id), audio_start_seconds)
     parsed_tag_user_ids = []
     if tag_user_ids:
         try:
@@ -395,6 +403,24 @@ def create_video(
             if parsed_tag_user_ids else []
         db.commit()
         db.refresh(row)
+        if not process_async:
+            # Apply editor settings + selected sound (the async job does it
+            # in the background). A failed render creates nothing.
+            try:
+                video_render_service.render_now(db, row, regenerate_thumbnail=not custom_thumbnail)
+            except video_render_service.RenderError as exc:
+                db.rollback()
+                rendered = row.video_url
+                db.query(models.MediaProcessingJob).filter_by(target_type="video", target_id=row.id).delete()
+                db.query(models.VideoTag).filter_by(video_id=row.id).delete()
+                db.delete(row)
+                db.commit()
+                if rendered and rendered != video_url:
+                    delete_media_file(rendered)
+                if thumbnail_url:
+                    delete_media_file(thumbnail_url)
+                raise HTTPException(status_code=422, detail=f"Video could not be rendered: {exc}")
+            db.refresh(row)
         tag_service.notify_new_tags_sync(db, "video", row.id, current_user, new_tags)
         if process_async:
             job = media_jobs.enqueue(
@@ -503,6 +529,9 @@ def update_video_by_uid(
 
     db.commit()
     db.refresh(row)
+    if RENDER_FIELDS & set(updates):
+        video_render_service.refresh_after_edit(db, row)  # re-render the published file
+        db.refresh(row)
     tag_service.notify_new_tags_sync(db, "video", row.id, current_user, new_tags)
     return _out(row, db, current_user.id)
 
@@ -532,6 +561,9 @@ def update_video(
         row.location = updates["location_name"]
     db.commit()
     db.refresh(row)
+    if RENDER_FIELDS & set(updates):
+        video_render_service.refresh_after_edit(db, row)  # re-render the published file
+        db.refresh(row)
     tag_service.notify_new_tags_sync(db, "video", row.id, current_user, new_tags)
     return _out(row, db, current_user.id)
 

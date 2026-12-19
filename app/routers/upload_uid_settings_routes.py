@@ -14,7 +14,7 @@ from app.schemas import UserSummaryOut
 from app.auth import get_current_user
 from app.services import video_settings_service as vss
 from app.database import get_db
-from app.services import long_video_visibility
+from app.services import long_video_visibility, video_render_service
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.privacy_service import is_blocked
 
@@ -139,11 +139,17 @@ def _register(kind: str, model, uid_name: str, base: str):
         row.editor_state = payload["editor_state"]
         db.commit()
         db.refresh(row)
-        return {
+        out = {
             uid_name: uid,
             "message": "Editor state saved",
             "editor_state": row.editor_state,
         }
+        # Published long videos are re-rendered with the new edits; pending
+        # uploads are rendered on POST .../publish.
+        render = video_render_service.refresh_after_edit(db, row, request)
+        if render is not None:
+            out["render"] = render
+        return out
 
     @router.delete(f"{base}/{{{uid_name}}}/editor-state")
     def clear_editor_state(
@@ -155,6 +161,7 @@ def _register(kind: str, model, uid_name: str, base: str):
         row = get_row(db, uid, user)
         row.editor_state = None
         db.commit()
+        video_render_service.refresh_after_edit(db, row, request)  # back to the plain upload
         return {
             uid_name: uid,
             "message": "Editor state cleared",

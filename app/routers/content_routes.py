@@ -50,7 +50,7 @@ from app.services.location_service import resolve_location_from_form, find_or_cr
 from app.services.hashtag_service import extract_hashtags, register_hashtags, sync_post_hashtags
 from app.services.mention_service import sync_mentions
 from app.services import remix_rules, remix_service
-from app.services import content_audio_service
+from app.services import content_audio_service, video_render_service
 from app.services.notification_service import notify_user
 from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_blocked
 
@@ -1022,12 +1022,13 @@ async def create_reel(
         default=None, max_length=100,
         description="Optional frontend filter identifier, e.g. smooth_blur. The client must apply the filter to the uploaded video.",
     ),
-    playback_speed: int | None = Form(
-        default=None, description="Optional speed applied by the client before upload: 1, 2, or 3.",
+    playback_speed: float | None = Form(
+        default=None, description="Optional playback speed: 1, 2, or 3. Applied to the video on the server.",
     ),
-    audio_start_seconds: int | None = Form(
+    audio_start_seconds: float | None = Form(
         default=None, ge=0,
-        description="Optional offset in seconds for the selected audio track; does not mix audio into the video.",
+        description="Optional offset in seconds (decimals allowed) into the selected audio track; "
+        "the server mixes the track into the video from this point.",
     ),
     tag_user_ids: str | None = Form(
         default=None, description="Comma-separated user ids to tag, e.g. '12,15,20'"
@@ -1107,12 +1108,16 @@ async def create_reel(
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
 
-    # Validate editing metadata before any media is written. These settings are
-    # metadata only: the frontend must apply filters/speed and mix audio into
-    # the video itself before upload.
+    # Validate editing metadata before any media is written. The server
+    # renders them into the published file (video_render_service): trim,
+    # crop, zoom, rotation, filters, effects, text, speed and the sound.
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
     if playback_speed is not None and playback_speed not in (1, 2, 3):
         raise HTTPException(status_code=400, detail="playback_speed must be one of 1, 2, or 3")
+    if playback_speed is not None:
+        playback_speed = int(playback_speed)  # stored as before (1 / 2 / 3)
+    if audio_start_seconds is not None and float(audio_start_seconds).is_integer():
+        audio_start_seconds = int(audio_start_seconds)
     if audio_start_seconds is not None and audio_id is None:
         raise HTTPException(status_code=400, detail="audio_start_seconds requires audio_id")
     if audio is not None and audio_start_seconds is not None and audio.duration_seconds is not None:
@@ -1188,6 +1193,22 @@ async def create_reel(
     register_hashtags(db, None, caption)
     db.commit()
     db.refresh(reel)
+
+    if not process_async:
+        # Apply the editor settings + selected sound now (the async path does
+        # it in the media job). A failed render creates nothing.
+        try:
+            await run_in_threadpool(video_render_service.render_now, db, reel,
+                                    regenerate_thumbnail=not custom_thumbnail)
+        except video_render_service.RenderError as exc:
+            for leftover in {url, reel.video_url, None if custom_thumbnail else reel.thumbnail_url,
+                             thumbnail_url if custom_thumbnail else None} - {None}:
+                await run_in_threadpool(delete_media_file, leftover)
+            db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=reel.id).delete()
+            db.delete(reel)
+            db.commit()
+            raise HTTPException(status_code=422, detail=f"Video could not be rendered: {exc}")
+        db.refresh(reel)
 
     newly_mentioned = sync_mentions(db, models.MentionTargetType.reel, reel.id, caption, current_user.id)
     for user in newly_mentioned:
@@ -1470,7 +1491,7 @@ def _apply_reel_updates(
             if audio is None:
                 raise HTTPException(status_code=404, detail="Audio not found")
             if audio_id != reel.audio_id:  # keeping the sound it already has is always fine
-                remix_rules.require_audio_reusable(db, audio, current_user.id)
+                content_audio_service.require_audio_usable(db, audio, current_user.id)
         reel.audio_id = audio_id
 
     if "caption" in updates:
@@ -1611,6 +1632,9 @@ async def update_reel(
     new_tags = _apply_reel_updates(db, reel, updates, current_user)
 
     db.commit()
+    if remix_edit or {"editor_state", "audio_id"} & set(updates):
+        # Editing a published reel's edits / sound re-renders its file.
+        await run_in_threadpool(video_render_service.refresh_after_edit, db, reel)
     await tag_service.notify_new_tags(db, "reel", reel.id, current_user, new_tags)
     if "caption" in updates and (reel.upload_status or "PUBLISHED").upper() == "PUBLISHED":
         # @mentions in an edited caption are recorded + notified (newly mentioned only)
@@ -2142,6 +2166,7 @@ def _create_audio_remix(
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST, detail="Thumbnail must be an image file"
             )
+    custom_thumbnail = thumbnail_url is not None
     if thumbnail_url is None:
         thumbnail_url = generate_video_thumbnail(url) or original.thumbnail_url
 
@@ -2164,7 +2189,25 @@ def _create_audio_remix(
     )
     db.add(remix)
     db.flush()
+    # Render the remix: layout with the original reel (pip / top_bottom /
+    # sequence), speed, filter, the editor state sent on the caption screen
+    # and the chosen sound. Nothing is kept if FFmpeg can't produce it.
+    remix.editor_state = (validated.get("updates") or {}).get("editor_state")
+    try:
+        render = video_render_service.apply_to_row(
+            db, remix, source_url=url,
+            regenerate_thumbnail=not custom_thumbnail and thumbnail_url != original.thumbnail_url)
+    except video_render_service.RenderError as exc:
+        db.rollback()
+        delete_media_file(url)
+        if custom_thumbnail or thumbnail_url != original.thumbnail_url:
+            delete_media_file(thumbnail_url)
+        _discard_new_voice()
+        raise HTTPException(status_code=422, detail=f"Remix could not be rendered: {exc}")
     _apply_remix_details(db, remix, validated, current_user)  # commits
+    if render is not None:
+        video_render_service.record_job(db, remix, source_url=url, status="completed", result=render)
+        db.commit()
     db.refresh(remix)
     return _to_reel_detail(db, remix, current_user.id)
 

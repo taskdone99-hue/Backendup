@@ -58,6 +58,10 @@ class PermanentMediaError(Exception):
     """The file itself is unusable — retrying can't help."""
 
 
+class RenderFailed(Exception):
+    """FFmpeg could not apply the saved editor settings."""
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -161,8 +165,21 @@ def process(db: Session, job_id: int) -> None:
     if target is None:
         _fail(db, job, None, "Upload was deleted before processing finished", permanent=True)
         return
+    if job.kind == "render":
+        _process_render(db, job, target)
+        return
     try:
         result = _run(db, job, target)
+    except RenderFailed as exc:
+        # FFmpeg couldn't apply the editor settings: retrying the same command
+        # won't help, but the original upload is kept so the user can fix the
+        # edit and retry (POST /api/media/jobs/{id}/retry, .../retry).
+        db.rollback()
+        logger.error("media job %s: render failed: %s", job.upload_id, exc)
+        job = db.query(models.MediaProcessingJob).filter_by(id=job_id).first()
+        target = db.query(_target_model(job.target_type)).filter_by(id=job.target_id).first()
+        _fail(db, job, target, f"Rendering failed: {exc}", permanent=False)
+        return
     except PermanentMediaError as exc:
         db.rollback()
         _fail(db, job, target, str(exc), permanent=True)
@@ -247,16 +264,64 @@ def _run(db: Session, job: models.MediaProcessingJob, target) -> dict:
         # refuses while the job is still queued/processing, see
         # upload_lifecycle_routes._require_processed).
         pass
-    elif job.kind in ("reel_create", "video_create"):
-        target.upload_status = "PUBLISHED"
 
     target.upload_progress = 100
+    render = None
+    if job.kind in ("reel_create", "video_create"):
+        # Apply the editor settings / selected audio saved with the upload.
+        from app.services import video_render_service
+
+        try:
+            render = video_render_service.apply_to_row(
+                db, target, source_url=job.source_url, regenerate_thumbnail=not job.custom_thumbnail_url)
+        except video_render_service.RenderError as exc:
+            raise RenderFailed(str(exc)) from exc
+        if render is not None:
+            thumbnail_url = target.thumbnail_url
+            meta = {**meta, "duration_seconds": target.duration_seconds,
+                    "width": getattr(target, "width", meta.get("width")),
+                    "height": getattr(target, "height", meta.get("height"))}
+    if job.kind in ("reel_create", "video_create"):
+        target.upload_status = "PUBLISHED"
     db.commit()
-    return {
-        "video_url": job.source_url, "thumbnail_url": thumbnail_url,
+    out = {
+        "video_url": target.video_url if render else job.source_url, "thumbnail_url": thumbnail_url,
         "duration_seconds": meta.get("duration_seconds"),
         "width": meta.get("width"), "height": meta.get("height"),
     }
+    if render is not None:
+        out.update({"render": True, "original_url": job.source_url, "fingerprint": render.get("fingerprint"),
+                    "applied": render.get("applied", []), "skipped": render.get("skipped", []),
+                    "settings": render.get("settings")})
+    return out
+
+
+def _process_render(db: Session, job: models.MediaProcessingJob, target) -> None:
+    """Re-render after an edit (queued by video_render_service when the
+    request asked for async processing). A failure never takes a published
+    upload down: it keeps playing its previous file and the job records why."""
+    from app.services import video_render_service
+
+    if target is None:
+        _fail(db, job, None, "Upload was deleted before rendering", permanent=False)
+        return
+    try:
+        result = video_render_service.apply_to_row(db, target, source_url=job.source_url)
+    except Exception as exc:  # noqa: BLE001 — RenderError or anything unexpected
+        db.rollback()
+        logger.error("render job %s failed: %s", job.upload_id, exc)
+        job = db.query(models.MediaProcessingJob).filter_by(id=job.id).first()
+        job.status, job.error = "failed", f"Rendering failed: {exc}"[:500]
+        job.locked_at = job.locked_by = None
+        job.completed_at = _now()
+        db.commit()
+        return
+    job.status, job.progress = "completed", 100
+    job.result = result or {"render": True, "video_url": target.video_url, "applied": [], "skipped": [],
+                            "nothing_to_render": True}
+    job.error, job.completed_at, job.locked_at, job.locked_by = None, _now(), None, None
+    db.commit()
+    _pregenerate_qualities(db, job)
 
 
 def _pregenerate_qualities(db: Session, job: models.MediaProcessingJob) -> None:
@@ -268,9 +333,11 @@ def _pregenerate_qualities(db: Session, job: models.MediaProcessingJob) -> None:
         return
     try:
         from app.services import video_quality_service as vqs
-        _payload, todo = vqs.describe(db, job.target_type, job.target_id, job.source_url)
+        # Renditions are made from what is actually published (the render).
+        source = (job.result or {}).get("video_url") or job.source_url
+        _payload, todo = vqs.describe(db, job.target_type, job.target_id, source)
         if todo:
-            vqs.generate_variants(job.target_type, job.target_id, job.source_url, todo, db.get_bind())
+            vqs.generate_variants(job.target_type, job.target_id, source, todo, db.get_bind())
     except Exception:  # noqa: BLE001
         logger.exception("quality pre-generation failed for job %s", job.upload_id)
 
@@ -298,7 +365,9 @@ def retry(db: Session, job: models.MediaProcessingJob) -> None:
         raise FileNotFoundError("The upload was deleted")
     job.status, job.attempts, job.progress = "queued", 0, 0
     job.error = job.next_attempt_at = job.completed_at = None
-    target.upload_status = "PROCESSING"
+    if not (job.kind == "render" and (target.upload_status or "").upper() == "PUBLISHED"):
+        # a re-render of a published upload keeps it online meanwhile
+        target.upload_status = "PROCESSING"
     db.commit()
     notify()
 
