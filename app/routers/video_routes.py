@@ -260,6 +260,11 @@ def update_video_metadata(
             video.location_id = loc_row.id
 
     db.commit()
+    if "editor_state" in updates:
+        # Published reel: its file is re-rendered with the new edits.
+        from app.services import video_render_service
+
+        video_render_service.refresh_after_edit(db, video)
     db.refresh(video)
     return _to_reel_detail(db, video, current_user.id)
 
@@ -1039,6 +1044,22 @@ def delete_reel_captions(
     return None
 
 
+def _check_draft_audio(db: Session, user: models.User, audio_id: int | None, start: float | None) -> float | None:
+    """Same rules as POST /api/reels: the sound must be usable by this user,
+    and the start offset needs a sound and must fall inside it."""
+    from app.services import content_audio_service
+
+    if audio_id is None:
+        if start is not None:
+            raise HTTPException(status_code=400, detail="audio_start_seconds requires audio_id")
+        return None
+    audio = db.get(models.Audio, audio_id)
+    if audio is None:
+        raise HTTPException(status_code=404, detail="Audio not found")
+    content_audio_service.require_audio_usable(db, audio, user.id)
+    return content_audio_service.validate_start(audio, start)
+
+
 @videos_router.post("/drafts/upload", response_model=schemas.ReelDraftOut, status_code=status.HTTP_201_CREATED)
 def create_reel_draft(
     file: UploadFile,
@@ -1060,10 +1081,24 @@ def create_reel_draft(
     location_name: str | None = Form(default=None, max_length=150),
     location_id: int | None = Form(default=None, ge=1, description="A saved location; overrides location_name"),
     scheduled_at: str | None = Form(default=None, description="ISO 8601, future; no offset = UTC"),
+    audio_id: int | None = Form(default=None, gt=0, description="Selected sound (library / original / your voice recording)"),
+    audio_start_seconds: float | None = Form(default=None, ge=0, description="Offset into the sound, seconds"),
+    filter_id: str | None = Form(default=None, max_length=100, description="Same as POST /api/reels (kept in editor_state)"),
+    playback_speed: float | None = Form(default=None, description="1, 2 or 3 — same as POST /api/reels (kept in editor_state)"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
+    # Same camera fields as POST /api/reels, stored the same way, so the
+    # draft publishes (and renders) exactly like a direct upload.
+    if playback_speed is not None and playback_speed not in (1, 2, 3):
+        raise HTTPException(status_code=400, detail="playback_speed must be one of 1, 2, or 3")
+    extra_state = {k: v for k, v in {"filter_id": filter_id,
+                                     "playback_speed": int(playback_speed) if playback_speed is not None else None}.items()
+                   if v is not None}
+    if extra_state:
+        parsed_editor_state = editor_state_service.check_object({**(parsed_editor_state or {}), **extra_state})
+    audio_start_seconds = _check_draft_audio(db, current_user, audio_id, audio_start_seconds)
     share_values = _draft_share_form_values(hashtags, tagged_people, location_name, location_id, scheduled_at)
     if audience not in {"everyone", "followers", "close_friends"}:
         raise HTTPException(status_code=400, detail="audience must be everyone, followers or close_friends")
@@ -1078,7 +1113,7 @@ def create_reel_draft(
         age_restriction=age_restriction, visibility=visibility, comments_enabled=comments_enabled,
         hide_like_count=hide_like_count, hide_comments=hide_comments,
         remixing_enabled=remixing_enabled, downloads_enabled=downloads_enabled,
-        editor_state=parsed_editor_state,
+        editor_state=parsed_editor_state, audio_id=audio_id, audio_start_seconds=audio_start_seconds,
     )
     # Validate share fields before the file is stored (nothing saved on a 4xx).
     _apply_draft_share_fields(db, draft, current_user, share_values)
@@ -1122,6 +1157,13 @@ def update_reel_draft(
 ):
     draft = _get_owned_draft_or_404(db, draft_id, current_user)
     values = payload.model_dump(exclude_unset=True)
+    if "audio_id" in values or "audio_start_seconds" in values:
+        audio_id = values.pop("audio_id", draft.audio_id)
+        start = values.pop("audio_start_seconds", draft.audio_start_seconds if audio_id == draft.audio_id else None)
+        if audio_id is None:
+            start = None  # removing the sound clears its offset
+        draft.audio_start_seconds = _check_draft_audio(db, current_user, audio_id, start)
+        draft.audio_id = audio_id
     share_keys = ("hashtags", "tag_user_ids", "location_name", "location_id", "scheduled_at")
     _apply_draft_share_fields(db, draft, current_user, {k: values.pop(k) for k in share_keys if k in values})
     for key, value in values.items():
@@ -1159,9 +1201,27 @@ def publish_reel_draft(draft_id: int, db: Session = Depends(get_db), current_use
         comments_enabled=draft.comments_enabled, hide_like_count=draft.hide_like_count,
         hide_comments=draft.hide_comments, remixing_enabled=draft.remixing_enabled,
         downloads_enabled=draft.downloads_enabled, editor_state=draft.editor_state,
+        audio_id=draft.audio_id, audio_start_seconds=draft.audio_start_seconds,
     )
+    if reel.audio_id is not None:  # the sound may have become unavailable since saving
+        from app.services import content_audio_service
+
+        audio = db.get(models.Audio, reel.audio_id)
+        if audio is None:
+            raise HTTPException(status_code=404, detail="Audio not found")
+        content_audio_service.require_audio_usable(db, audio, current_user.id)
     db.add(reel)
     db.flush()
+    # Render the draft's edits + sound into the published file. If FFmpeg
+    # can't, nothing is published and the draft is kept.
+    from app.services import video_render_service
+
+    draft_video_url = draft.video_url
+    try:
+        render = video_render_service.apply_to_row(db, reel, source_url=draft_video_url)
+    except video_render_service.RenderError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=f"Video could not be rendered: {exc}")
     # Share Reel fields go through the same code as the Edit Info screen
     # (PUT /api/reels/{id}): hashtag registration, tag permissions, locations.
     share_updates: dict = {}
@@ -1182,6 +1242,9 @@ def publish_reel_draft(draft_id: int, db: Session = Depends(get_db), current_use
     draft_id_value = draft.id
     db.delete(draft)
     db.commit()
+    if render is not None:
+        video_render_service.record_job(db, reel, source_url=draft_video_url, status="completed", result=render)
+        db.commit()
     db.refresh(reel)
     if new_tags:
         from app.services import tag_service

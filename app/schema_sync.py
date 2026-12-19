@@ -87,6 +87,9 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("location_name", "VARCHAR(150) NULL"),
         ("location_id", "INTEGER NULL"),
         ("scheduled_at", "DATETIME NULL"),
+        # Selected sound kept with the draft (rendered on publish).
+        ("audio_id", "INTEGER NULL"),
+        ("audio_start_seconds", "FLOAT NULL"),
     ],
     # Long-video scheduled publishing (PUT /api/videos/uid/{video_uid}/schedule).
     "videos": [

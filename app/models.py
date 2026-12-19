@@ -937,6 +937,10 @@ class ReelDraft(Base):
     location_name = Column(String(150), nullable=True)
     location_id = Column(Integer, nullable=True)      # locations.id (validated in the route)
     scheduled_at = Column(DateTime, nullable=True)    # naive UTC, like Reel.scheduled_at
+    # Selected sound (same meaning as Reel.audio_id / audio_start_seconds):
+    # copied onto the reel and rendered into the video on publish.
+    audio_id = Column(Integer, ForeignKey("audio_tracks.id", ondelete="SET NULL"), nullable=True)
+    audio_start_seconds = Column(Float, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
 

@@ -115,7 +115,7 @@ def _probe(url: str) -> dict:
 @pytest.fixture()
 def library_track(db, media_root, src):
     def _make(source_type="library", owner=None):
-        a = models.Audio(title="Track", audio_url=_store(media_root, src["track.m4a"], "audio", f"{source_type}_{id(object())}.m4a"),
+        a = models.Audio(title="Track", audio_url=_store(media_root, src["track.m4a"], "audio", f"{source_type}_{__import__('uuid').uuid4().hex}.m4a"),
                          source_type=source_type, duration_seconds=12,
                          created_by_user_id=owner.id if owner else None)
         db.add(a)
@@ -220,12 +220,12 @@ def test_unsupported_and_malformed_values_are_reported_not_dropped(db, make_user
     url = _store(media_root, src["portrait.mp4"], "reels", "in.mp4")
     reel = models.Reel(user_id=me.id, video_url=url, editor_state={
         "trim": {"start": 4, "end": 2}, "zoom": "big", "filters": [{"name": "unicorn"}, {"name": "bw"}],
-        "effects": {"glow": True}, "stickers": [{"kind": "emoji", "value": "🔥"}], "crop": {"x": 0.9, "y": 0, "width": 0.5, "height": 1}})
+        "effects": {"glow": True}, "stickers": [{"kind": "hologram", "value": "x"}, {"kind": "sticker", "sticker_id": 999999}], "crop": {"x": 0.9, "y": 0, "width": 0.5, "height": 1}})
     db.add(reel)
     db.commit()
     result = vr.apply_to_row(db, reel)
     skipped = " | ".join(result["skipped"])
-    for word in ("trim: end", "zoom", "unicorn", "glow", "emoji", "crop"):
+    for word in ("trim: end", "zoom", "unicorn", "glow", "hologram", "999999", "crop"):
         assert word in skipped, word
     assert "filter bw" in result["applied"]
 
@@ -503,3 +503,199 @@ def test_missing_audio_file_fails_clearly(client, make_user, media_root, src, li
     client.login(me)
     r = client.post("/api/reels", **_reel_form(src, audio_id=str(track.id)))
     assert r.status_code == 422 and "audio file is missing" in r.json()["message"]
+
+
+# ---------------------------------------------------------------- stickers, timed text, volume
+
+def _pixel(url: str, at: float, fx: float, fy: float) -> tuple:
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(at), "-i", str(_path(url)), "-frames:v", "1",
+                          "-f", "image2pipe", "-vcodec", "png", "pipe:1"], capture_output=True, check=True)
+    img = Image.open(io.BytesIO(out.stdout)).convert("RGB")
+    return img.getpixel((int(img.width * fx), int(img.height * fy)))
+
+
+def _has_colour(url: str, at: float, fx: float, fy: float, test, radius: float = 0.08) -> bool:
+    """Any pixel matching `test` in a box around (fx, fy)."""
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(at), "-i", str(_path(url)), "-frames:v", "1",
+                          "-f", "image2pipe", "-vcodec", "png", "pipe:1"], capture_output=True, check=True)
+    img = Image.open(io.BytesIO(out.stdout)).convert("RGB")
+    x0, x1 = int(img.width * (fx - radius)), int(img.width * (fx + radius))
+    y0, y1 = int(img.height * (fy - radius)), int(img.height * (fy + radius))
+    return any(test(*img.getpixel((x, y))) for x in range(x0, x1, 2) for y in range(y0, y1, 2))
+
+
+@pytest.fixture()
+def black_clip(tmp_path_factory):
+    d = tmp_path_factory.mktemp("black")
+    _ff("-f", "lavfi", "-i", "color=black:size=320x568:rate=25", "-f", "lavfi", "-i", f"sine=frequency={ORIGINAL_HZ}",
+        "-t", "4", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", "-shortest",
+        str(d / "black.mp4"))
+    return (d / "black.mp4").read_bytes()
+
+
+def _sticker(db, media_root, owner, *, colour=(0, 0, 255, 255), visibility="private", approval="pending"):
+    (media_root / "stickers").mkdir(exist_ok=True)
+    name = f"st_{__import__('uuid').uuid4().hex}.png"
+    Image.new("RGBA", (64, 64), colour).save(media_root / "stickers" / name)
+    row = models.Sticker(owner_id=owner.id, name="blue", sticker_url=f"/static/stickers/{name}",
+                         mime_type="image/png", visibility=visibility, approval_status=approval)
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def test_emoji_and_library_stickers_and_timed_text_are_drawn(client, make_user, media_root, black_clip, db):
+    me, other = make_user("st_me"), make_user("st_other")
+    mine = _sticker(db, media_root, me)
+    theirs_private = _sticker(db, media_root, other, colour=(0, 255, 0, 255))
+    client.login(me)
+    state = {"stickers": [{"id": "s1", "kind": "emoji", "value": "🔥", "x": 0.25, "y": 0.25, "size": 0.3},
+                          {"id": "s2", "kind": "sticker", "sticker_id": mine.id, "x": 0.75, "y": 0.75, "size": 0.25},
+                          {"id": "s3", "kind": "sticker", "sticker_id": theirs_private.id, "x": 0.25, "y": 0.75}],
+             "texts": [{"text": "Later", "x": 0.5, "y": 0.5, "color": "#ffffff", "background": "#ff0000",
+                        "start": 2, "end": 4}]}
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                    data={"title": "Stickers", "editor_state": __import__("json").dumps(state)})
+    assert r.status_code == 201, r.text
+    url = r.json()["video_url"]
+    assert _has_colour(url, 1, 0.25, 0.25, lambda r, g, b: r > 200 and 80 < g and b < 120)  # the fire emoji
+    assert _pixel(url, 1, 0.75, 0.75)[2] > 200                             # your library sticker (blue)
+    assert max(_pixel(url, 1, 0.25, 0.75)) < 40                            # someone else's private one: not drawn
+    assert max(_pixel(url, 1, 0.5, 0.5)) < 40 and _pixel(url, 3, 0.5, 0.5)[0] > 150  # text from 2 s on
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    assert "2 sticker(s)" in job.result["applied"]
+    assert any("not found or not available" in s for s in job.result["skipped"])
+
+
+def test_audio_volume_and_original_volume_change_the_mix(client, make_user, media_root, src, library_track):
+    me = make_user("vol_me")
+    track = library_track()
+    client.login(me)
+
+    def render(volumes):
+        r = client.post("/api/reels", **_reel_form(src, audio_id=str(track.id),
+                                                   editor_state=__import__("json").dumps({"audio": volumes})))
+        assert r.status_code == 201, r.text
+        url = r.json()["video_url"]
+        return _tone_power(url, ORIGINAL_HZ), _tone_power(url, TRACK_HZ)
+
+    orig_full, track_full = render({"volume": 1, "original_volume": 1})
+    orig_low, track_low = render({"volume": 0.25, "original_volume": 0.5})
+    assert track_low / track_full == pytest.approx(0.25 ** 2, rel=0.35)   # power ~ volume squared
+    assert orig_low / orig_full == pytest.approx(0.5 ** 2, rel=0.35)
+    assert render({"mute_original": True})[0] < orig_full * 0.001
+
+
+# ---------------------------------------------------------------- reel drafts
+
+def test_draft_keeps_edits_and_audio_and_renders_on_publish(client, make_user, media_root, src, library_track, db):
+    me = make_user("draft_me")
+    track = library_track()
+    client.login(me)
+    r = client.post("/api/videos/drafts/upload", files={"file": ("d.mp4", io.BytesIO(src["portrait.mp4"]), "video/mp4")},
+                    data={"title": "Draft", "editor_state": '{"trim": {"start": 1, "end": 5}}', "filter_id": "bw",
+                          "playback_speed": "2", "audio_id": str(track.id), "audio_start_seconds": "1.5"})
+    assert r.status_code == 201, r.text
+    draft = r.json()
+    assert draft["audio_id"] == track.id and draft["audio_start_seconds"] == 1.5
+    assert draft["editor_state"] == {"trim": {"start": 1, "end": 5}, "filter_id": "bw", "playback_speed": 2}
+    # editing the draft keeps the sound unless it's changed
+    r = client.put(f"/api/videos/drafts/{draft['id']}", json={"editor_state": {"trim": {"start": 0, "end": 4},
+                                                                              "filter_id": "bw", "playback_speed": 2}})
+    assert r.json()["audio_id"] == track.id and r.json()["audio_start_seconds"] == 1.5
+    listed = client.get("/api/videos/drafts").json()
+    assert listed[0]["audio_id"] == track.id
+    raw_file = draft["video_url"]
+
+    r = client.post(f"/api/videos/drafts/{draft['id']}/publish")
+    assert r.status_code == 201, r.text
+    reel = r.json()["reel"]
+    assert reel["audio"]["id"] == track.id and reel["audio_source"] == "library"
+    assert reel["video_url"] != raw_file and Path(reel["video_url"]).name.startswith("r_")
+    assert _probe(reel["video_url"])["duration"] == pytest.approx(2.0, abs=0.3)   # 4 s at 2x
+    assert _audible(reel["video_url"]) == {ORIGINAL_HZ, TRACK_HZ} and _is_grey(reel["video_url"])
+    row = db.get(models.Reel, reel["id"])
+    assert row.audio_start_seconds == 1.5 and row.editor_state["trim"] == {"start": 0, "end": 4}
+
+
+@pytest.mark.parametrize("data,status", [
+    ({"audio_start_seconds": "1"}, 400),                  # offset without a sound
+    ({"audio_id": "999999"}, 404),
+    ({"playback_speed": "7"}, 400),
+])
+def test_draft_audio_validation(client, make_user, media_root, src, data, status):
+    client.login(make_user("draft_bad"))
+    r = client.post("/api/videos/drafts/upload", files={"file": ("d.mp4", io.BytesIO(src["portrait.mp4"]), "video/mp4")},
+                    data={"title": "x", **data})
+    assert r.status_code == status
+
+
+def test_draft_publish_render_failure_keeps_the_draft(client, make_user, media_root, src, db, monkeypatch):
+    client.login(make_user("draft_fail"))
+    draft = client.post("/api/videos/drafts/upload", files={"file": ("d.mp4", io.BytesIO(src["portrait.mp4"]), "video/mp4")},
+                        data={"title": "x", "editor_state": '{"trim": {"start": 0, "end": 2}}'}).json()
+    _broken_ffmpeg(monkeypatch)
+    r = client.post(f"/api/videos/drafts/{draft['id']}/publish")
+    assert r.status_code == 422 and "FFmpeg failed" in r.json()["message"]
+    assert db.get(models.ReelDraft, draft["id"]) is not None and db.query(models.Reel).count() == 0
+
+
+# ---------------------------------------------------------------- other edit paths
+
+def test_reel_metadata_route_rerenders(client, make_user, media_root, src, db):
+    client.login(make_user("meta_me"))
+    reel = client.post("/api/reels", **_reel_form(src)).json()
+    r = client.put(f"/api/videos/{reel['id']}/metadata", json={"editor_state": {"trim": {"start": 0, "end": 2.5}}})
+    assert r.status_code == 200
+    assert _probe(r.json()["video_url"])["duration"] == pytest.approx(2.5, abs=0.3)
+    r = client.put(f"/api/videos/uid/{reel['video_uid']}/metadata", json={"editor_state": {"trim": {"start": 0, "end": 1.5}}})
+    assert _probe(r.json()["video_url"])["duration"] == pytest.approx(1.5, abs=0.3)
+
+
+def test_edits_always_start_from_the_original_even_after_a_failed_render(client, make_user, media_root, src, db, monkeypatch):
+    client.login(make_user("orig_me"))
+    vid = client.post("/api/videos", files={"file": ("v.mp4", io.BytesIO(src["landscape.mp4"]), "video/mp4")},
+                      data={"title": "LV", "playback_speed": "2"}).json()
+    assert vid["duration_seconds"] == pytest.approx(3.0, abs=0.3)             # 6 s at 2x
+    real = vr.build_plan
+    _broken_ffmpeg(monkeypatch)
+    assert client.patch(f"/api/videos/uid/{vid['video_uid']}", json={"title": "x", "playback_speed": 1.5}).status_code == 422
+    monkeypatch.setattr(vr, "build_plan", real)
+    r = client.patch(f"/api/videos/uid/{vid['video_uid']}", json={"playback_speed": 1.0,
+                                                                   "editor_state": {"trim": {"start": 0, "end": 4}}})
+    assert r.status_code == 200
+    assert r.json()["duration_seconds"] == pytest.approx(4.0, abs=0.3)       # from the 6 s original, not the 3 s render
+
+
+def test_replacing_long_video_media_reapplies_saved_edits(client, make_user, media_root, src, library_track, db, tmp_path):
+    me = make_user("replace_me")
+    track = library_track()
+    client.login(me)
+    vid = client.post("/api/videos", files={"file": ("v.mp4", io.BytesIO(src["landscape.mp4"]), "video/mp4")},
+                      data={"title": "LV", "editor_state": '{"trim": {"start": 0, "end": 3}}', "audio_id": str(track.id)}).json()
+    first_original = db.query(models.MediaProcessingJob).filter_by(target_id=vid["id"], kind="render").one().source_url
+    _ff("-f", "lavfi", "-i", "testsrc=size=480x270:rate=25", "-t", "5", "-pix_fmt", "yuv420p", "-c:v", "libx264",
+        "-preset", "ultrafast", "-an", str(tmp_path / "new.mp4"))
+    r = client.put(f"/api/videos/{vid['id']}/media", files={"file": ("n.mp4", (tmp_path / "new.mp4").read_bytes(), "video/mp4")})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert (body["width"], body["height"]) == (480, 270) and body["duration_seconds"] == pytest.approx(3.0, abs=0.3)
+    assert _audible(body["video_url"]) == {TRACK_HZ}                            # new silent clip + the saved sound
+    assert not _path(first_original).exists()                                   # old original cleaned up
+    # the next edit renders from the replacement, not the first upload
+    r = client.patch(f"/api/videos/uid/{vid['video_uid']}", json={"editor_state": {"trim": {"start": 0, "end": 4}}})
+    assert r.json()["duration_seconds"] == pytest.approx(4.0, abs=0.3) and r.json()["width"] == 480
+
+
+def test_voice_used_by_a_draft_cannot_be_deleted(client, make_user, media_root, src, library_track):
+    me = make_user("draft_voice")
+    voice = library_track("voice", owner=me)
+    client.login(me)
+    draft = client.post("/api/videos/drafts/upload", files={"file": ("d.mp4", io.BytesIO(src["portrait.mp4"]), "video/mp4")},
+                        data={"title": "x", "audio_id": str(voice.id)}).json()
+    assert client.delete(f"/api/audio/{voice.id}").status_code == 409
+    client.put(f"/api/videos/drafts/{draft['id']}", json={"audio_id": None})
+    assert client.get("/api/videos/drafts").json()[0]["audio_id"] is None
+    assert client.delete(f"/api/audio/{voice.id}").status_code == 200
+

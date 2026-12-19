@@ -23,8 +23,15 @@ docs, the existing form fields and columns):
   editor_state.filters [{name, intensity}]  -> colour filters
   editor_state.filter {name, intensity}     -> colour filter (story-style shape)
   editor_state.effects {blur, vignette, grain, ...} or [{name}]
-  editor_state.texts [{text, x, y, color, size|fontSize, bold}]
-  editor_state.stickers [{kind:"text", value|text, x, y, ...}]
+  editor_state.texts [{text, x, y, color, size|fontSize, bold, background|backgroundColor, start, end}]
+  editor_state.stickers [{kind: "text" | "emoji" | "sticker" | "image", value|text|sticker_id|url,
+                          x, y, size|scale, rotation, start, end}]
+      text    -> drawn like a text layer
+      emoji   -> rasterised with the colour-emoji font (RENDER_EMOJI_FONT)
+      sticker -> a sticker from the sticker library (sticker_id; yours, or public + approved)
+      image   -> an image already stored on this server (url under /static/)
+    x, y = centre (0..1), size = width as a fraction of the frame (default 0.18),
+    start / end = seconds on the final video's timeline (optional)
   editor_state.playback_speed / filter_id   (merged in by POST /api/reels)
   editor_state.audio {volume, original_volume, mute_original}
   Video.filter_id / playback_speed / audio_start_seconds / audio_id
@@ -138,6 +145,7 @@ class RenderSettings:
     filters: list[tuple[str, float]] = field(default_factory=list)
     effects: list[tuple[str, float]] = field(default_factory=list)
     texts: list[dict] = field(default_factory=list)
+    overlays: list[dict] = field(default_factory=list)  # emoji / image stickers (resolved)
     speed: float | None = None
     audio_url: str | None = None
     audio_id: int | None = None
@@ -154,7 +162,7 @@ class RenderSettings:
     def visual_edits(self) -> bool:
         return bool(
             self.trim_start or self.trim_end is not None or self.crop or (self.zoom and self.zoom > 1)
-            or self.rotation or self.filters or self.effects or self.texts
+            or self.rotation or self.filters or self.effects or self.texts or self.overlays
             or (self.speed and self.speed != 1)
         )
 
@@ -174,6 +182,8 @@ class RenderSettings:
             "filters": [{"name": n, "intensity": i} for n, i in self.filters],
             "effects": [{"name": n, "value": v} for n, v in self.effects],
             "texts": len(self.texts),
+            "stickers": [{k: o.get(k) for k in ("kind", "value", "sticker_id", "url", "x", "y", "size")}
+                         for o in self.overlays],
             "speed": self.speed,
             "audio": ({"audio_id": self.audio_id, "audio_source": self.audio_source,
                        "start_seconds": self.audio_start, "volume": self.audio_volume}
@@ -248,14 +258,56 @@ def _texts(state: dict, skipped: list[str]) -> list[dict]:
         out.append(item)
     for i, item in enumerate(state.get("stickers") or []):
         if not isinstance(item, dict):
-            skipped.append(f"stickers[{i}]: unsupported item")
-            continue
+            continue  # reported by _stickers
         kind = str(item.get("kind") or item.get("type") or "").lower()
         text = item.get("text") or item.get("value")
         if kind == "text" and isinstance(text, str) and text.strip():
             out.append({**item, "text": text})
+    return out
+
+
+def _static_file(url) -> Path | None:
+    if not isinstance(url, str):
+        return None
+    path = media_service._local_path_from_url(url)
+    return path if path is not None and path.is_file() else None
+
+
+def _stickers(db: Session, state: dict, owner_id: int, skipped: list[str]) -> list[dict]:
+    """Emoji / library / image stickers, resolved to something drawable."""
+    out = []
+    for i, item in enumerate(state.get("stickers") or []):
+        if not isinstance(item, dict):
+            skipped.append(f"stickers[{i}]: unsupported item")
+            continue
+        kind = str(item.get("kind") or item.get("type") or "").lower()
+        if kind == "text":
+            continue  # rendered with the text layers
+        if kind == "emoji":
+            value = item.get("value") or item.get("text") or item.get("emoji")
+            if not isinstance(value, str) or not value.strip() or len(value) > 16:
+                skipped.append(f"stickers[{i}]: emoji sticker without a valid emoji")
+                continue
+            out.append({**item, "kind": "emoji", "value": value.strip()})
+        elif kind in ("sticker", "gif", "image"):
+            sticker_id = item.get("sticker_id") if item.get("sticker_id") is not None else (
+                item.get("id") if kind == "sticker" and isinstance(item.get("id"), int) else None)
+            path = None
+            if sticker_id is not None:
+                row = db.get(models.Sticker, sticker_id) if isinstance(sticker_id, int) and not isinstance(sticker_id, bool) else None
+                if row is None or not (row.owner_id == owner_id or (
+                        row.visibility == "public" and row.approval_status == "approved")):
+                    skipped.append(f"stickers[{i}]: sticker {sticker_id!r} not found or not available")
+                    continue
+                path = _static_file(row.sticker_url)
+            else:
+                path = _static_file(item.get("url") or item.get("sticker_url") or item.get("value"))
+            if path is None:
+                skipped.append(f"stickers[{i}]: the sticker image is not stored on this server")
+                continue
+            out.append({**item, "kind": kind, "path": str(path)})
         else:
-            skipped.append(f"stickers[{i}]: {kind or 'unknown'} stickers are not rendered server-side")
+            skipped.append(f"stickers[{i}]: unknown sticker kind {kind or '(none)'!r}")
     return out
 
 
@@ -308,6 +360,7 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
         s.filters.append((row.remix_filter.lower(), 1.0))
     s.effects = _effect_items(state.get("effects"), sk)
     s.texts = _texts(state, sk)
+    s.overlays = _stickers(db, state, row.user_id, sk)
 
     speed = getattr(row, "playback_speed", None)
     if speed is None:
@@ -415,6 +468,74 @@ def find_font() -> str | None:
     return None
 
 
+EMOJI_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+    "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+)
+
+
+def find_emoji_font() -> str | None:
+    configured = os.getenv("RENDER_EMOJI_FONT")
+    for candidate in ((configured,) if configured else ()) + EMOJI_FONT_CANDIDATES:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
+def _timing(item: dict, label: str, skipped: list[str]) -> str | None:
+    """enable= expression for an optional start / end (seconds, final timeline)."""
+    start = _num(item.get("start", item.get("start_seconds")), f"{label}.start", skipped, low=0)
+    end = _num(item.get("end", item.get("end_seconds")), f"{label}.end", skipped, low=0)
+    if start is None and end is None:
+        return None
+    if start is not None and end is not None and end <= start:
+        skipped.append(f"{label}: end must be after start; shown for the whole video")
+        return None
+    if end is None:
+        return f"gte(t,{start:.3f})"
+    return f"between(t,{start or 0:.3f},{end:.3f})"
+
+
+def _sticker_png(item: dict, width_px: int, out: Path, skipped: list[str], label: str) -> bool:
+    """Rasterise one emoji / image sticker to a transparent PNG of the size it
+    must appear at (rotation applied)."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    try:
+        if item["kind"] == "emoji":
+            font_path = find_emoji_font()
+            if font_path is None:
+                skipped.append(f"{label}: no emoji font on the server (set RENDER_EMOJI_FONT)")
+                return False
+            try:
+                font = ImageFont.truetype(font_path, 109)  # Noto Color Emoji's bitmap size
+            except OSError:
+                font = ImageFont.truetype(font_path, 96)
+            canvas = Image.new("RGBA", (160 * max(1, len(item["value"])), 160))
+            ImageDraw.Draw(canvas).text((10, 10), item["value"], font=font, embedded_color=True)
+            box = canvas.getbbox()
+            if box is None:
+                skipped.append(f"{label}: the emoji font has no glyph for {item['value']!r}")
+                return False
+            img = canvas.crop(box)
+        else:
+            with Image.open(item["path"]) as src:
+                src.seek(0)  # first frame of an animated sticker
+                img = src.convert("RGBA")
+        target_w = max(8, int(width_px))
+        target_h = max(8, round(img.height * target_w / max(1, img.width)))
+        img = img.resize((target_w, target_h), Image.LANCZOS)
+        rotation = _num(item.get("rotation"), f"{label}.rotation", skipped, low=-360, high=360)
+        if rotation:
+            img = img.rotate(-rotation, expand=True, resample=Image.BICUBIC)
+        img.save(out, "PNG")
+        return True
+    except (OSError, ValueError) as exc:
+        skipped.append(f"{label}: could not draw the sticker ({exc.__class__.__name__})")
+        return False
+
+
 _COLOR = re.compile(r"^#?([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
 
 
@@ -443,6 +564,16 @@ def _escape_path(path: str) -> str:
 
 
 # ---------------------------------------------------------------- command
+
+def _edited_size(info: dict, s: RenderSettings) -> tuple[int, int]:
+    """Frame size after crop / zoom / rotation (zoom keeps the size)."""
+    w, h = info.get("width") or 720, info.get("height") or 1280
+    if s.crop:
+        w, h = w * s.crop[2], h * s.crop[3]
+    if s.rotation and abs((s.rotation % 180) - 90) < 0.01:
+        w, h = h, w
+    return int(w), int(h)
+
 
 @dataclass
 class RenderPlan:
@@ -568,11 +699,44 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
                     opts += ["borderw=2", f"bordercolor={_ff_color(item.get('color'))}"]
                 else:
                     opts += ["borderw=1", "bordercolor=black@0.6"]
+                background = item.get("background") or item.get("backgroundColor") or item.get("background_color")
+                if background:
+                    opts += ["box=1", f"boxcolor={_ff_color(background)}@0.85", "boxborderw=12"]
+                enable = _timing(item, f"texts[{n}]", skipped)
+                if enable:
+                    opts.append(f"enable='{enable}'")
                 v.append("drawtext=" + ":".join(opts))
             applied.append(f"{len(settings.texts)} text layer(s)")
 
-    v.append("scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p")
-    graph.append(f"[0:v]{','.join(v)}[main]")
+    # Stickers (emoji / images) are overlays on the edited picture, before a
+    # remix layout puts it next to the original.
+    out_w, out_h = _edited_size(info, settings)
+    overlay_inputs = []
+    for n, item in enumerate(settings.overlays):
+        size = _num(item.get("size", item.get("scale")), f"stickers[{n}].size", skipped, low=0.01, high=3)
+        size = 0.18 if size is None else (size * 0.18 if "size" not in item else size)
+        png = workdir / f"sticker{n}.png"
+        if _sticker_png(item, out_w * min(size, 1.0), png, skipped, f"stickers[{n}]"):
+            overlay_inputs.append((item, png))
+    if overlay_inputs:
+        graph.append(f"[0:v]{','.join(v)}[base0]")
+        label = "[base0]"
+        for n, (item, png) in enumerate(overlay_inputs):
+            idx = len(inputs) // 2
+            inputs += ["-i", _escape_path(str(png))]
+            fx = _num(item.get("x", 0.5), "sticker.x", skipped, low=0, high=1)
+            fy = _num(item.get("y", 0.5), "sticker.y", skipped, low=0, high=1)
+            fx = 0.5 if fx is None else fx
+            fy = 0.5 if fy is None else fy
+            enable = _timing(item, f"stickers[{n}]", skipped)
+            graph.append(f"{label}[{idx}:v]overlay=x=W*{fx:.4f}-w/2:y=H*{fy:.4f}-h/2:eof_action=repeat"
+                         + (f":enable='{enable}'" if enable else "") + f"[base{n + 1}]")
+            label = f"[base{n + 1}]"
+        graph.append(f"{label}scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p[main]")
+        applied.append(f"{len(overlay_inputs)} sticker(s)")
+    else:
+        v.append("scale=trunc(iw/2)*2:trunc(ih/2)*2,setsar=1,format=yuv420p")
+        graph.append(f"[0:v]{','.join(v)}[main]")
     vout = "[main]"
 
     if original_input is not None:
@@ -737,11 +901,22 @@ def last_render_job(db: Session, kind: str, row_id: int):
 def original_source(db: Session, row) -> str | None:
     """The untouched upload a render starts from: kept on the last render
     job, else the current file (never rendered yet)."""
-    job = last_render_job(db, _kind(row), row.id) if row.id else None
-    if job is not None and job.source_url:
-        path = media_service._local_path_from_url(job.source_url)
-        if path is not None and path.is_file():
-            return job.source_url
+    if not row.id:
+        return row.video_url
+    jobs = (db.query(models.MediaProcessingJob)
+            .filter_by(target_type=_kind(row), target_id=row.id, status="completed")
+            .order_by(models.MediaProcessingJob.id.desc()).limit(20).all())
+    for job in jobs:
+        result = job.result if isinstance(job.result, dict) else {}
+        if not (job.kind == "render" or result.get("render")) or not job.source_url:
+            continue
+        # Only while the file being played is still that render's output (or
+        # the original itself): a replaced upload is the new original.
+        if row.video_url in (result.get("video_url"), job.source_url):
+            path = media_service._local_path_from_url(job.source_url)
+            if path is not None and path.is_file():
+                return job.source_url
+        break
     return row.video_url
 
 

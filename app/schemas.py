@@ -3955,6 +3955,9 @@ class ReelDraftOut(BaseModel):
     remixing_enabled: bool = True
     downloads_enabled: bool = True
     editor_state: dict[str, Any] | None = None
+    # Additive: the selected sound (rendered into the video on publish)
+    audio_id: int | None = None
+    audio_start_seconds: float | None = None
     # Share Reel screen (additive)
     hashtags: list[str] = Field(default_factory=list)
     tag_user_ids: list[int] = Field(default_factory=list)
@@ -3995,6 +3998,8 @@ class ReelDraftUpdate(BaseModel):
     remixing_enabled: bool | None = None
     downloads_enabled: bool | None = None
     editor_state: dict[str, Any] | None = None
+    audio_id: int | None = Field(default=None, gt=0, description="Sound to use (null removes it)")
+    audio_start_seconds: float | None = Field(default=None, ge=0)
     # Share Reel screen (additive). null / [] clears.
     hashtags: list[str] | None = Field(default=None, max_length=30)
     tag_user_ids: list[int] | None = Field(default=None, max_length=20)

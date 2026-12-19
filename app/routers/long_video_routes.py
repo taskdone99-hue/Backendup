@@ -601,13 +601,32 @@ def replace_video_media(
         row.orientation = "horizontal"
         db.commit()
         db.refresh(row)
-        delete_media_file(old_url)
-        if old_thumb:
-            delete_media_file(old_thumb)
-        return _out(row, db, current_user.id)
+        # The replacement is the new original: apply the saved edits + sound
+        # to it (the previous original is no longer used).
+        previous_render_sources = [
+            j.source_url for j in db.query(models.MediaProcessingJob)
+            .filter_by(target_type="video", target_id=row.id, kind="render").all()
+            if j.source_url and j.source_url not in (new_url, old_url)
+        ]
     except Exception:
         delete_media_file(new_url)
         raise
+    # From here the replacement is stored and in use: a render failure must
+    # not delete it (the 422 says the file was saved without the edits).
+    render_error = None
+    try:
+        video_render_service.refresh_after_edit(db, row)
+    except HTTPException as exc:
+        render_error = exc
+    db.refresh(row)
+    delete_media_file(old_url)
+    for stale in set(previous_render_sources):
+        delete_media_file(stale)  # the replaced upload's untouched original
+    if old_thumb:
+        delete_media_file(old_thumb)
+    if render_error is not None:
+        raise render_error
+    return _out(row, db, current_user.id)
 
 
 @router.put("/{video_id}/thumbnail")
