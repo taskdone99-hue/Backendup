@@ -212,6 +212,17 @@ def _keys() -> dict[str, str | None]:
     return {"giphy": os.getenv("GIPHY_API_KEY") or None, "tenor": os.getenv("TENOR_API_KEY") or None}
 
 
+def gif_config_summary() -> str:
+    """One line for the startup log — names and presence only, never key values."""
+    keys = _keys()
+    configured = [p for p in GIF_PROVIDERS if keys[p]]
+    if not configured:
+        return ("GIF search disabled: set GIPHY_API_KEY (or TENOR_API_KEY) in the server environment / .env "
+                "and restart; /api/chat/gifs/* answer 503 until then")
+    preferred = (os.getenv("GIF_PROVIDER") or "").strip().lower() or configured[0]
+    return f"GIF search enabled: providers with a key = {', '.join(configured)}; default = {preferred}"
+
+
 def resolve_provider(requested: str | None) -> str:
     keys = _keys()
     if requested:
@@ -241,13 +252,17 @@ def _rating() -> str:
 
 def _http_get(url: str, params: dict) -> dict:
     """Single place that talks to the providers (tests patch this)."""
+    host = url.split("/")[2] if "//" in url else url
     try:
         response = requests.get(url, params=params, timeout=GIF_TIMEOUT_SECONDS)
     except requests.RequestException as exc:
-        logger.warning("GIF provider request failed: %s", exc)
+        # Never log the exception text: it contains the request URL, and the
+        # API key travels as a query parameter (api_key= / key=).
+        logger.warning("GIF provider request to %s failed: %s", host, exc.__class__.__name__)
         raise _bad("GIF provider is unavailable, try again", status.HTTP_502_BAD_GATEWAY)
     if response.status_code >= 400:
-        logger.warning("GIF provider returned %s", response.status_code)
+        logger.warning("GIF provider %s returned HTTP %s%s", host, response.status_code,
+                       " (check the API key)" if response.status_code in (401, 403) else "")
         raise _bad("GIF provider is unavailable, try again", status.HTTP_502_BAD_GATEWAY)
     try:
         return response.json()

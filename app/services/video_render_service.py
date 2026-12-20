@@ -84,6 +84,16 @@ FONT_CANDIDATES = (
 )
 
 
+# editor_state keys the renderer reads (anything else is reported under
+# "ignored" so a contract mismatch with the app is visible, not silent).
+KNOWN_STATE_KEYS = {
+    "trim", "crop", "zoom", "rotation", "filters", "filter", "filter_id", "effects", "texts", "stickers",
+    "playback_speed", "audio", "client_rendered",
+}
+# keys inside editor_state.effects that are player settings, not effects
+EFFECT_CONTROL_KEYS = ("playback_speed", "speed", "mute", "muted")
+
+
 class RenderError(Exception):
     """FFmpeg could not produce a valid output (message is user-safe; the
     full stderr is logged)."""
@@ -158,6 +168,7 @@ class RenderSettings:
     remix_original_start: float = 0.0
     client_rendered: bool = False
     skipped: list[str] = field(default_factory=list)
+    ignored: list[str] = field(default_factory=list)   # editor_state keys the renderer doesn't use
 
     def visual_edits(self) -> bool:
         return bool(
@@ -185,6 +196,7 @@ class RenderSettings:
             "stickers": [{k: o.get(k) for k in ("kind", "value", "sticker_id", "url", "x", "y", "size")}
                          for o in self.overlays],
             "speed": self.speed,
+            "original_muted": self.original_volume == 0,
             "audio": ({"audio_id": self.audio_id, "audio_source": self.audio_source,
                        "start_seconds": self.audio_start, "volume": self.audio_volume}
                       if self.audio_url else None),
@@ -358,22 +370,42 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
         s.filters.append((filter_id.strip().lower(), 1.0))
     if kind == "reel" and getattr(row, "remix_filter", None):
         s.filters.append((row.remix_filter.lower(), 1.0))
-    s.effects = _effect_items(state.get("effects"), sk)
+    # The app sends some player controls inside `effects` (e.g.
+    # effects.playback_speed); they are settings, not visual effects.
+    raw_effects = state.get("effects")
+    effect_controls = {}
+    if isinstance(raw_effects, dict):
+        effect_controls = {k: raw_effects[k] for k in EFFECT_CONTROL_KEYS if k in raw_effects}
+        raw_effects = {k: v for k, v in raw_effects.items() if k not in EFFECT_CONTROL_KEYS}
+    s.effects = _effect_items(raw_effects, sk)
     s.texts = _texts(state, sk)
     s.overlays = _stickers(db, state, row.user_id, sk)
+    s.ignored = sorted(k for k in state if k not in KNOWN_STATE_KEYS)
 
-    speed = getattr(row, "playback_speed", None)
-    if speed is None:
-        speed = state.get("playback_speed")
+    # Speed, first one that is set (1 = not set): remix speed, the video's
+    # playback_speed column / form field, editor_state.playback_speed,
+    # editor_state.effects.playback_speed (or .speed).
+    candidates = []
     if kind == "reel" and getattr(row, "remix_speed", None):
-        speed = row.remix_speed
-    speed = _num(speed, "playback_speed", sk, low=MIN_SPEED, high=MAX_SPEED)
-    s.speed = speed if speed and speed != 1 else None
+        candidates.append(("remix speed", row.remix_speed))
+    candidates += [("playback_speed", getattr(row, "playback_speed", None)),
+                   ("editor_state.playback_speed", state.get("playback_speed")),
+                   ("effects.playback_speed", effect_controls.get("playback_speed")),
+                   ("effects.speed", effect_controls.get("speed"))]
+    s.speed = None
+    for label, value in candidates:
+        if value is None or value == 1 or value == "1":
+            continue
+        speed = _num(value, label, sk, low=MIN_SPEED, high=MAX_SPEED)
+        if speed is not None:
+            s.speed = speed if speed != 1 else None
+            break
 
     audio_cfg = state.get("audio") if isinstance(state.get("audio"), dict) else {}
     volume = _num(audio_cfg.get("volume"), "audio.volume", sk, low=0, high=2)
     original_volume = _num(audio_cfg.get("original_volume"), "audio.original_volume", sk, low=0, high=2)
-    if audio_cfg.get("mute_original") is True:
+    if audio_cfg.get("mute_original") is True or effect_controls.get("mute") is True \
+            or effect_controls.get("muted") is True:
         original_volume = 0.0
     s.audio_volume = 1.0 if volume is None else volume
     s.original_volume = 1.0 if original_volume is None else original_volume
@@ -460,9 +492,32 @@ def _atempo_chain(speed: float) -> list[str]:
     return parts
 
 
+def _windows_font_dirs() -> list[Path]:
+    """System and per-user font folders on Windows (empty elsewhere unless WINDIR
+    / LOCALAPPDATA are set). C:\\Windows\\Fonts is used even when the process
+    was started without WINDIR / SystemRoot (some service managers strip them)."""
+    dirs: list[Path] = []
+    for windir in (os.getenv("WINDIR"), os.getenv("SystemRoot"), "C:\\Windows" if os.name == "nt" else None):
+        if windir and Path(windir) / "Fonts" not in dirs:
+            dirs.append(Path(windir) / "Fonts")
+    local = os.getenv("LOCALAPPDATA")
+    if local:
+        dirs.append(Path(local) / "Microsoft" / "Windows" / "Fonts")
+    return dirs
+
+
+WINDOWS_TEXT_FONTS = ("arial.ttf", "segoeui.ttf", "calibri.ttf", "tahoma.ttf")
+WINDOWS_EMOJI_FONTS = ("seguiemj.ttf",)   # Segoe UI Emoji (colour, COLR) ships with Windows 10/11
+
+
+def font_candidates() -> tuple[str, ...]:
+    windows = tuple(str(d / name) for d in _windows_font_dirs() for name in WINDOWS_TEXT_FONTS)
+    return FONT_CANDIDATES + windows
+
+
 def find_font() -> str | None:
     configured = os.getenv("RENDER_FONT_FILE")
-    for candidate in ((configured,) if configured else ()) + FONT_CANDIDATES:
+    for candidate in ((configured,) if configured else ()) + font_candidates():
         if candidate and Path(candidate).is_file():
             return candidate
     return None
@@ -471,13 +526,19 @@ def find_font() -> str | None:
 EMOJI_FONT_CANDIDATES = (
     "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
     "/usr/share/fonts/noto/NotoColorEmoji.ttf",
-    "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+    "/System/Library/Fonts/Apple Color Emoji.ttc",
+    "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",   # monochrome last resort
 )
+
+
+def emoji_font_candidates() -> tuple[str, ...]:
+    windows = tuple(str(d / name) for d in _windows_font_dirs() for name in WINDOWS_EMOJI_FONTS)
+    return windows + EMOJI_FONT_CANDIDATES
 
 
 def find_emoji_font() -> str | None:
     configured = os.getenv("RENDER_EMOJI_FONT")
-    for candidate in ((configured,) if configured else ()) + EMOJI_FONT_CANDIDATES:
+    for candidate in ((configured,) if configured else ()) + emoji_font_candidates():
         if candidate and Path(candidate).is_file():
             return candidate
     return None
@@ -552,17 +613,40 @@ def _ff_color(value) -> str:
     return "white"
 
 
-_SAFE_PATH = re.compile(r"^[A-Za-z0-9_./-]+$")
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)")
 
 
-def _escape_path(path: str) -> str:
-    """Paths placed in the filtergraph are generated by us (temp dir); refuse
-    anything that would need escaping rather than risk a broken graph."""
-    if not _SAFE_PATH.match(path):
-        raise RenderError("Internal render path is not filtergraph-safe")
+def _check_path(path: str, windows: bool | None = None) -> str:
+    """Absolute, no control characters. Windows (C:\\..., \\\\server\\share\\...) and POSIX paths."""
+    if windows is None:
+        windows = os.name == "nt"
+    if not isinstance(path, str) or not path or _CONTROL_CHARS.search(path):
+        raise RenderError("Internal render path is empty or contains control characters")
+    absolute = _WINDOWS_ABSOLUTE.match(path) if windows else path.startswith("/")
+    if not absolute:
+        raise RenderError(f"Internal render path must be absolute: {path!r}")
     return path
 
 
+def _ff_escape(value: str, specials: str) -> str:
+    return "".join("\\" + ch if ch in specials or ch == "\\" else ch for ch in value)
+
+
+def _escape_path(path: str, windows: bool | None = None) -> str:
+    """Filter option value inside -filter_complex: escaped for the option level (\\ ' :)
+    then the filtergraph level (\\ ' [ ] , ;). Windows separators become "/"."""
+    if windows is None:
+        windows = os.name == "nt"
+    _check_path(path, windows)
+    if windows:
+        path = path.replace("\\", "/")
+    return _ff_escape(_ff_escape(path, "':"), "'[],;")
+
+
+def _input_path(path: str, windows: bool | None = None) -> str:
+    """Path passed as its own -i argument: validated, not escaped."""
+    return _check_path(path, windows)
 # ---------------------------------------------------------------- command
 
 def _edited_size(info: dict, s: RenderSettings) -> tuple[int, int]:
@@ -695,13 +779,18 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
                 opts = [f"textfile={_escape_path(str(tfile))}", f"fontfile={_escape_path(font)}",
                         "expansion=none", f"fontsize={size}", f"fontcolor={_ff_color(item.get('color'))}",
                         f"x=w*{fx:.4f}-text_w/2", f"y=h*{fy:.4f}-text_h/2"]
+                background = item.get("background") or item.get("backgroundColor") or item.get("background_color")
                 if item.get("bold"):
                     opts += ["borderw=2", f"bordercolor={_ff_color(item.get('color'))}"]
-                else:
+                elif not background:
+                    # thin dark outline keeps text readable on the video; with a
+                    # background box it would only darken the box around each glyph
                     opts += ["borderw=1", "bordercolor=black@0.6"]
-                background = item.get("background") or item.get("backgroundColor") or item.get("background_color")
                 if background:
-                    opts += ["box=1", f"boxcolor={_ff_color(background)}@0.85", "boxborderw=12"]
+                    opacity = _num(item.get("background_opacity", item.get("backgroundOpacity")),
+                                   f"texts[{n}].background_opacity", skipped, low=0, high=1)
+                    opacity = 1.0 if opacity is None else opacity
+                    opts += ["box=1", f"boxcolor={_ff_color(background)}@{opacity:.2f}", "boxborderw=12"]
                 enable = _timing(item, f"texts[{n}]", skipped)
                 if enable:
                     opts.append(f"enable='{enable}'")
@@ -723,7 +812,7 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
         label = "[base0]"
         for n, (item, png) in enumerate(overlay_inputs):
             idx = len(inputs) // 2
-            inputs += ["-i", _escape_path(str(png))]
+            inputs += ["-i", _input_path(str(png))]
             fx = _num(item.get("x", 0.5), "sticker.x", skipped, low=0, high=1)
             fy = _num(item.get("y", 0.5), "sticker.y", skipped, low=0, high=1)
             fx = 0.5 if fx is None else fx
@@ -874,7 +963,7 @@ def render_file(settings: RenderSettings, source_url: str, folder: str) -> dict:
         "video_url": media_service._public_url(f"{folder}/{output.name}"),
         "duration_seconds": info["duration"], "width": info["width"], "height": info["height"],
         "has_audio": info["has_audio"], "applied": plan.applied, "skipped": plan.skipped,
-        "settings": settings.describe(),
+        "ignored": settings.ignored, "settings": settings.describe(),
     }
 
 
@@ -1045,4 +1134,42 @@ def refresh_after_edit(db: Session, row, request=None) -> dict | None:
         return None
     return {"render": "unchanged" if result.get("unchanged") else "completed",
             "video_url": row.video_url, "applied": result.get("applied", []),
-            "skipped": result.get("skipped", [])}
+            "skipped": result.get("skipped", []), "ignored": result.get("ignored", [])}
+
+
+def environment_report() -> dict:
+    """What the renderer can do on this server (startup log / diagnostics).
+    Never contains secrets."""
+    report = {"ffmpeg": shutil.which("ffmpeg"), "ffprobe": shutil.which("ffprobe"),
+              "enabled": enabled(), "text_font": find_font(), "emoji_font": find_emoji_font(),
+              "emoji_font_ok": False, "problems": []}
+    if not (report["ffmpeg"] and report["ffprobe"]):
+        report["problems"].append("FFmpeg/FFprobe not installed: uploads with edits fail with 422 "
+                                  "(sudo apt-get install -y ffmpeg)")
+    if report["text_font"] is None:
+        report["problems"].append("No text font: texts / text stickers are skipped "
+                                  "(sudo apt-get install -y fonts-dejavu-core, or set RENDER_FONT_FILE)")
+    configured = os.getenv("RENDER_EMOJI_FONT")
+    if configured and not Path(configured).is_file():
+        report["problems"].append(f"RENDER_EMOJI_FONT={configured} does not exist")
+    if report["emoji_font"] is None:
+        report["problems"].append("No colour emoji font: emoji stickers are skipped "
+                                  "(sudo apt-get install -y fonts-noto-color-emoji and set "
+                                  "RENDER_EMOJI_FONT=/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf)")
+    else:
+        with tempfile.TemporaryDirectory() as work:
+            probe_png = Path(work) / "emoji.png"
+            notes: list[str] = []
+            ok = _sticker_png({"kind": "emoji", "value": "\U0001F525"}, 64, probe_png, notes, "emoji check")
+            if ok:
+                from PIL import Image
+
+                with Image.open(probe_png) as img:
+                    colours = img.convert("RGB").getcolors(4096) or []
+                ok = len(colours) > 8  # a real colour glyph, not a monochrome box
+            report["emoji_font_ok"] = bool(ok)
+            if not ok:
+                report["problems"].append(f"Emoji font {report['emoji_font']} can't draw colour emoji "
+                                          f"({'; '.join(notes) or 'monochrome / missing glyph'}); use Noto Color Emoji")
+    return report
+

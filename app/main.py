@@ -114,6 +114,27 @@ def _start_media_worker() -> None:
     from app import database
     from app.services import media_jobs
     media_jobs.start_worker(database.SessionLocal)
+    _log_media_config()
+
+
+def _log_media_config() -> None:
+    """One-time startup summary (no secret values): GIF provider and what the
+    video renderer can draw — shows up in api.log / journalctl after a restart."""
+    import logging
+
+    from app.services import chat_attachment_service, video_render_service
+
+    log = logging.getLogger("startup")
+    try:
+        log.warning(chat_attachment_service.gif_config_summary())
+        env = video_render_service.environment_report()
+        log.warning("Video renderer: ffmpeg=%s text_font=%s emoji_font=%s emoji_ok=%s",
+                    env["ffmpeg"] or "MISSING", env["text_font"] or "MISSING",
+                    env["emoji_font"] or "MISSING", env["emoji_font_ok"])
+        for problem in env["problems"]:
+            log.warning("Video renderer: %s", problem)
+    except Exception as exc:  # noqa: BLE001 — diagnostics must never stop startup
+        log.warning("media config check failed: %s", exc.__class__.__name__)
 
 
 @app.on_event("shutdown")

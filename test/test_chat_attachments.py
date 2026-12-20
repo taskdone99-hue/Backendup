@@ -3,11 +3,13 @@
 validation errors, permissions, and that existing chat behaviour is intact."""
 import io
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 import pytest
 from PIL import Image
 
 from app import models
+from urllib.parse import urlparse
 from app.services import chat_attachment_service as cat
 from app.services.media_service import STATIC_ROOT
 
@@ -169,7 +171,11 @@ def test_document_message(client, make_user, convo):
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["message_type"] == "document" and body["content"] == "here"
-    assert body["media_url"].startswith("/static/chat_documents/") and body["media_url"].endswith(".pdf")
+    from urllib.parse import urlparse
+
+    media_path = urlparse(body["media_url"]).path
+    assert media_path.startswith("/static/chat_documents/")
+    assert media_path.endswith(".pdf")
     assert body["attachment"]["file_name"] == "Invoice March.pdf"
     assert body["attachment"]["mime_type"] == "application/pdf" and body["attachment"]["file_size"] == 15
     # documents are listed under attachments, not in the photo/video Media tab
@@ -455,3 +461,101 @@ def test_plain_text_and_media_messages_unchanged(client, make_user, convo):
     # the plain send API still only accepts text / sticker types
     assert client.post(f"/api/chat/conversations/{cid}/messages",
                        json={"content": "x", "message_type": "poll"}).status_code == 400
+
+
+# ---------------------------------------------------------------- poll permissions (regression)
+
+def _poll(client, cid, **kw):
+    r = client.post(_att(cid, "poll"), json={"question": "Lunch?", "options": ["Pizza", "Dosa"], **kw})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def test_only_the_creator_can_close_a_poll(client, make_user, convo, db):
+    creator, other = make_user("pc_creator"), make_user("pc_other")
+    cid = convo(creator, other)
+    msg = _poll(client, cid)
+    close = f"/api/chat/messages/{msg['id']}/poll/close"
+    client.login(other)
+    r = client.post(close)
+    assert r.status_code == 403 and r.json()["message"] == "Only the poll's creator can close it"
+    # a forged creator id in the body changes nothing
+    assert client.post(close, json={"creator_id": other.id, "user_id": other.id}).status_code == 403
+    assert db.query(models.ChatPoll).filter_by(message_id=msg["id"]).one().is_closed is False
+    client.login(None)
+    assert client.post(close).status_code == 401
+    client.login(creator)
+    r = client.post(close)
+    assert r.status_code == 200 and r.json()["is_closed"] is True and r.json()["creator_id"] == creator.id
+    r = client.post(close)
+    assert r.status_code == 409 and r.json()["message"] == "This poll is already closed"
+
+
+def test_closing_a_message_that_is_not_a_poll(client, make_user, convo):
+    me, other = make_user("np_me"), make_user("np_other")
+    cid = convo(me, other)
+    text = client.post(f"/api/chat/conversations/{cid}/messages", json={"content": "hi"}).json()
+    r = client.post(f"/api/chat/messages/{text['id']}/poll/close")
+    assert r.status_code == 400 and r.json()["message"] == "This message is not a poll"
+    assert client.post("/api/chat/messages/999999/poll/close").status_code == 404
+    client.login(make_user("np_stranger"))  # not in the chat: no hint whether it's a poll
+    assert client.post(f"/api/chat/messages/{text['id']}/poll/close").status_code == 403
+
+
+def test_poll_votes_counts_and_duplicate_rules(client, make_user, convo):
+    a, b, c = make_user("pv_a"), make_user("pv_b"), make_user("pv_c")
+    cid = convo(a, b, c)
+    single = _poll(client, cid)
+    multi = _poll(client, cid, allow_multiple_answers=True)
+    s_opts = [o["id"] for o in single["poll"]["options"]]
+    m_opts = [o["id"] for o in multi["poll"]["options"]]
+    sv, mv = (f"/api/chat/messages/{single['id']}/poll/vote", f"/api/chat/messages/{multi['id']}/poll/vote")
+    client.login(b)
+    assert client.post(sv, json={"option_ids": [s_opts[0]]}).json()["total_votes"] == 1
+    again = client.post(sv, json={"option_ids": [s_opts[0]]}).json()        # same vote again: still one vote
+    assert again["total_votes"] == 1 and again["voters_count"] == 1
+    changed = client.post(sv, json={"option_ids": [s_opts[1]]}).json()      # change: moves, doesn't add
+    assert changed["total_votes"] == 1 and changed["options"][1]["votes_count"] == 1
+    assert client.post(sv, json={"option_ids": s_opts}).status_code == 400  # single answer
+    assert client.post(sv, json={"option_ids": [s_opts[0], s_opts[0]]}).status_code == 400
+    assert client.post(mv, json={"option_ids": m_opts}).json()["total_votes"] == 2
+    client.login(c)
+    out = client.post(mv, json={"option_ids": [m_opts[0]]}).json()
+    assert out["total_votes"] == 3 and out["voters_count"] == 2
+    assert out["options"][0]["votes_count"] == 2 and out["options"][0]["percent"] == pytest.approx(66.7)
+
+
+# ---------------------------------------------------------------- GIF configuration
+
+def test_gif_missing_configuration_is_a_clear_503(client, make_user, monkeypatch):
+    for key in ("GIPHY_API_KEY", "TENOR_API_KEY", "GIF_PROVIDER"):
+        monkeypatch.delenv(key, raising=False)
+    client.login(make_user("gif_nocfg"))
+    r = client.get("/api/chat/gifs/search", params={"q": "happy", "limit": 10})
+    assert r.status_code == 503 and r.json()["message"] == "GIF provider 'giphy' is not configured"
+    assert "set GIPHY_API_KEY" in cat.gif_config_summary()
+
+
+def test_gif_empty_results_and_invalid_query(client, make_user, gif_api, monkeypatch):
+    client.login(make_user("gif_empty"))
+    monkeypatch.setattr(cat, "_http_get", lambda url, params: {"data": [], "pagination": {"offset": 0, "count": 0, "total_count": 0}})
+    r = client.get("/api/chat/gifs/search", params={"q": "zzzzqqqq", "limit": 10})
+    assert r.status_code == 200 and r.json() == {"provider": "giphy", "items": [], "next": None}
+    assert client.get("/api/chat/gifs/search", params={"q": "   "}).status_code == 400
+    assert client.get("/api/chat/gifs/search", params={"q": "x" * 101}).status_code == 400
+    assert client.get("/api/chat/gifs/search", params={"q": "x", "limit": 0}).status_code == 400
+    assert client.get("/api/chat/gifs/search").status_code == 400
+
+
+def test_gif_api_key_never_reaches_logs_or_responses(client, make_user, monkeypatch, caplog):
+    import requests as http
+    monkeypatch.setenv("GIPHY_API_KEY", "SECRET-GIPHY-KEY-123")
+
+    def boom(url, params=None, timeout=None):
+        raise http.ConnectionError(f"Max retries exceeded with url: {url}?api_key={params['api_key']}")
+    monkeypatch.setattr(cat.requests, "get", boom)
+    client.login(make_user("gif_leak"))
+    r = client.get("/api/chat/gifs/search", params={"q": "happy"})
+    assert r.status_code == 502 and "SECRET" not in r.text
+    assert "SECRET-GIPHY-KEY-123" not in caplog.text and "api.giphy.com" in caplog.text
+    assert "SECRET" not in cat.gif_config_summary()

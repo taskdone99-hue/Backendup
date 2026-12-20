@@ -495,7 +495,7 @@ def _publish(db, model, uid, user):
     }
     if render is not None:  # additive: what was rendered into the file
         out["render"] = {"video_url": row.video_url, "applied": render.get("applied", []),
-                         "skipped": render.get("skipped", [])}
+                         "skipped": render.get("skipped", []), "ignored": render.get("ignored", [])}
     return out
 
 

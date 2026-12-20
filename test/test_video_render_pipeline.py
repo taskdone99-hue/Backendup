@@ -699,3 +699,307 @@ def test_voice_used_by_a_draft_cannot_be_deleted(client, make_user, media_root, 
     assert client.get("/api/videos/drafts").json()[0]["audio_id"] is None
     assert client.delete(f"/api/audio/{voice.id}").status_code == 200
 
+
+
+# ---------------------------------------------------------------- playback speed sent inside effects (staging report)
+
+def test_playback_speed_inside_effects_is_applied(client, make_user, media_root, src, db):
+    client.login(make_user("fx_speed"))
+    state = {"trim": {"start": 0, "end": 4}, "effects": {"playback_speed": 2, "vignette": True}}
+    r = client.post("/api/reels", **_reel_form(src, editor_state=__import__("json").dumps(state)))
+    assert r.status_code == 201, r.text
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    assert "speed x2" in job.result["applied"] and "effect vignette" in job.result["applied"]
+    assert not any("playback_speed" in s for s in job.result["skipped"])     # the staging warning is gone
+    info = _probe(r.json()["video_url"])
+    assert info["duration"] == pytest.approx(2.0, abs=0.25)                     # 4 s at 2x
+    assert _audible(r.json()["video_url"]) == {ORIGINAL_HZ}                    # original audio kept, re-timed
+
+
+@pytest.mark.parametrize("speed,expected", [(0.5, 8.0), (1.5, 4.0 / 1.5), (4, 1.0)])
+def test_effects_speed_range_and_duration_metadata(client, make_user, media_root, src, speed, expected):
+    client.login(make_user(f"fx_range_{str(speed).replace('.', '_')}"))
+    vid = client.post("/api/videos", files={"file": ("v.mp4", io.BytesIO(src["landscape.mp4"]), "video/mp4")},
+                      data={"title": "LV", "editor_state": __import__("json").dumps(
+                          {"trim": {"start": 0, "end": 4}, "effects": {"playback_speed": speed}})})
+    assert vid.status_code == 201, vid.text
+    body = vid.json()
+    assert _probe(body["video_url"])["duration"] == pytest.approx(expected, abs=0.3)
+    assert body["duration_seconds"] == pytest.approx(_probe(body["video_url"])["duration"], abs=0.05)  # metadata = file
+
+
+def test_out_of_range_speed_and_unknown_keys_are_reported(client, make_user, media_root, src, db):
+    client.login(make_user("fx_bad"))
+    state = {"effects": {"playback_speed": 9}, "trim": {"start": 0, "end": 3}, "stickerz": [], "voiceover": {"x": 1}}
+    r = client.post("/api/reels", **_reel_form(src, editor_state=__import__("json").dumps(state)))
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    assert any("effects.playback_speed: 9 is outside" in s for s in job.result["skipped"])
+    assert job.result["ignored"] == ["stickerz", "voiceover"]
+    assert _probe(r.json()["video_url"])["duration"] == pytest.approx(3.0, abs=0.3)  # trim still applied
+    api = client.get(f"/api/media/jobs/{job.upload_id}").json()
+    assert api["render"]["ignored"] == ["stickerz", "voiceover"]
+
+
+def test_effects_mute_removes_original_audio_but_keeps_music(client, make_user, media_root, src, library_track):
+    track = library_track()
+    client.login(make_user("fx_mute"))
+    r = client.post("/api/reels", **_reel_form(src, audio_id=str(track.id), editor_state=__import__("json").dumps(
+        {"effects": {"playback_speed": 2, "mute": True}})))
+    assert r.status_code == 201
+    assert _audible(r.json()["video_url"]) == {TRACK_HZ}
+    assert _probe(r.json()["video_url"])["duration"] == pytest.approx(3.0, abs=0.3)
+
+
+# ---------------------------------------------------------------- emoji font
+
+def test_emoji_font_check_and_clear_skip_when_missing(client, make_user, media_root, black_clip, db, monkeypatch, tmp_path):
+    env = vr.environment_report()
+    # whichever colour font this machine has (seguiemj.ttf on Windows, NotoColorEmoji.ttf on Linux);
+    # emoji_font_ok means a test emoji was actually drawn in colour, not just that a file exists
+    assert env["emoji_font"] is not None and env["emoji_font_ok"] is True, env["problems"]
+    missing = str(tmp_path / "missing.ttf")
+    monkeypatch.setenv("RENDER_EMOJI_FONT", missing)
+    monkeypatch.setattr(vr, "emoji_font_candidates", lambda: ())
+    report = vr.environment_report()
+    assert report["emoji_font"] is None and any(f"{missing} does not exist" in p for p in report["problems"])
+    client.login(make_user("emoji_missing"))
+    state = {"stickers": [{"kind": "emoji", "value": "🔥", "x": 0.5, "y": 0.5}], "trim": {"start": 0, "end": 2}}
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                    data={"title": "x", "editor_state": __import__("json").dumps(state)})
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    assert "stickers[0]: no emoji font on the server (set RENDER_EMOJI_FONT)" in job.result["skipped"]
+    assert r.json()["editor_state"]["stickers"][0]["value"] == "🔥"        # the sticker itself is kept for re-render
+
+
+def test_emoji_sticker_position_size_and_rotation(client, make_user, media_root, black_clip):
+    client.login(make_user("emoji_pos"))
+    state = {"stickers": [{"kind": "emoji", "value": "😀", "x": 0.7, "y": 0.3, "size": 0.4, "rotation": 45}]}
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                    data={"title": "x", "editor_state": __import__("json").dumps(state)})
+    url = r.json()["video_url"]
+    yellow = lambda r_, g, b: r_ > 180 and g > 140 and b < 100  # noqa: E731
+    assert _has_colour(url, 1, 0.7, 0.3, yellow)
+    assert not _has_colour(url, 1, 0.25, 0.75, yellow)                          # nowhere else
+
+
+# ---------------------------------------------------------------- voice-over, end to end on a published video
+
+def _rms(url: str, start: float, end: float) -> float:
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(start), "-to", str(end), "-i", str(_path(url)),
+                          "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"], capture_output=True)
+    a = array("h"); a.frombytes(out.stdout[: len(out.stdout) // 2 * 2])
+    return math.sqrt(sum(x * x for x in a) / max(1, len(a)))
+
+
+def test_voice_over_full_workflow_on_a_published_video(client, make_user, media_root, src, tmp_path, db):
+    me = make_user("vo_flow")
+    client.login(me)
+    # voice-over that is silent for 1 s, then speaks (to check synchronisation)
+    _ff("-f", "lavfi", "-i", "anullsrc=r=44100:cl=mono", "-f", "lavfi", "-i", f"sine=frequency={TRACK_HZ}",
+        "-filter_complex", "[0:a]atrim=0:1[s];[1:a]atrim=0:9[t];[s][t]concat=n=2:v=0:a=1", "-c:a", "aac",
+        str(tmp_path / "vo.m4a"))
+    vid = client.post("/api/videos", files={"file": ("v.mp4", io.BytesIO(src["landscape.mp4"]), "video/mp4")},
+                      data={"title": "VO"}).json()
+    voice = client.post("/api/audio/voice", files={"file": ("vo.m4a", (tmp_path / "vo.m4a").read_bytes(), "audio/mp4")},
+                        data={"title": "My voice-over"})
+    assert voice.status_code == 201 and voice.json()["audio_source"] == "voice"
+    voice = voice.json()
+    assert db.get(models.Audio, voice["id"]).duration_seconds == 10                  # metadata saved
+
+    r = client.put(f"/api/videos/uid/{vid['video_uid']}/audio",
+                   json={"audio_source": "voice", "audio_id": voice["id"], "audio_start_seconds": 0})
+    assert r.status_code == 200 and r.json()["render"]["render"] == "completed"
+    url = r.json()["render"]["video_url"]
+    info = _probe(url)
+    assert info["has_audio"] and info["duration"] == pytest.approx(6.0, abs=0.3)
+    assert _audible(url) == {ORIGINAL_HZ, TRACK_HZ}
+    # synchronisation: voice silent in the first second, present after it
+    assert _tone_power_window(url, 0.1, 0.9, TRACK_HZ) < 0.02 * _tone_power_window(url, 1.5, 2.5, TRACK_HZ)
+    # the published URL is the latest render and the detail endpoint agrees
+    assert client.get(f"/api/videos/{vid['id']}").json()["video_url"] == url
+
+    # trim + speed together with the voice-over: picture/original re-timed, voice keeps its pitch
+    r = client.patch(f"/api/videos/uid/{vid['video_uid']}",
+                     json={"editor_state": {"trim": {"start": 0, "end": 4}, "effects": {"playback_speed": 2},
+                                            "audio": {"volume": 0.5}}})
+    assert r.status_code == 200
+    url2 = r.json()["video_url"]
+    assert url2 != url and not _path(url).exists()                                  # old render removed
+    assert _probe(url2)["duration"] == pytest.approx(2.0, abs=0.25)
+    assert _audible(url2) == {ORIGINAL_HZ, TRACK_HZ}                               # voice NOT lost after an edit
+    assert r.json()["duration_seconds"] == pytest.approx(_probe(url2)["duration"], abs=0.05)
+
+    # a non-render update (title) keeps the rendered file and its audio
+    r = client.patch(f"/api/videos/uid/{vid['video_uid']}", json={"title": "Renamed"})
+    assert r.json()["video_url"] == url2 and _audible(url2) == {ORIGINAL_HZ, TRACK_HZ}
+    # the voice volume setting is applied (0.5 -> about a quarter of the power)
+    half_volume_power = _tone_power(url2, TRACK_HZ)
+    r_full = client.patch(f"/api/videos/uid/{vid['video_uid']}", json={"editor_state": {"trim": {"start": 0, "end": 4},
+                                                                        "effects": {"playback_speed": 2}}}).json()
+    assert not _path(url2).exists()                                             # superseded render cleaned up
+    ratio = half_volume_power / _tone_power(r_full["video_url"], TRACK_HZ)
+    assert ratio == pytest.approx(0.25, rel=0.35)
+
+
+def _tone_power_window(url: str, start: float, end: float, hz: int) -> float:
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(start), "-to", str(end), "-i", str(_path(url)),
+                          "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"], capture_output=True)
+    samples = array("h"); samples.frombytes(out.stdout[: len(out.stdout) // 2 * 2])
+    coeff = 2 * math.cos(2 * math.pi * hz / 8000); s1 = s2 = 0.0
+    for x in samples:
+        s1, s2 = x + coeff * s1 - s2, s1
+    return (s1 * s1 + s2 * s2 - coeff * s1 * s2) / max(1, len(samples)) ** 2
+
+
+# ---------------------------------------------------------------- filtergraph paths (Windows + Linux)
+
+@pytest.mark.parametrize("path, windows, expected", [
+    # Windows: separators become "/", the drive colon is escaped for both unescaping levels
+    (r"C:\Users\JOHN~1\AppData\Local\Temp\render_ab\text0.txt", True,
+     r"C\\:/Users/JOHN~1/AppData/Local/Temp/render_ab/text0.txt"),
+    (r"C:\Users\O'Neil Smith\Temp\font.ttf", True, r"C\\:/Users/O\\\'Neil Smith/Temp/font.ttf"),
+    (r"D:/media/render_x/sticker0.png", True, r"D\\:/media/render_x/sticker0.png"),
+    (r"\\fileserver\share\render\text0.txt", True, r"//fileserver/share/render/text0.txt"),
+    # Linux: unchanged when plain, graph specials and colons escaped otherwise
+    ("/tmp/render_ab/text0.txt", False, "/tmp/render_ab/text0.txt"),
+    ("/tmp/a,b[1];c:d/t.txt", False, r"/tmp/a\,b\[1\]\;c\\:d/t.txt"),
+    ("/tmp/back\\slash/t.txt", False, r"/tmp/back\\\\slash/t.txt"),
+])
+def test_escape_path_windows_and_linux(path, windows, expected):
+    assert vr._escape_path(path, windows=windows) == expected
+
+
+@pytest.mark.parametrize("path, windows", [
+    ("text0.txt", True), (r"C:relative\text0.txt", True), ("/tmp/x.txt", True),
+    ("rel/text0.txt", False), (r"C:\Temp\x.txt", False),
+    ("/tmp/line\nbreak.txt", False), ("C:\\Temp\\nul\x00.txt", True), ("", False),
+])
+def test_escape_path_still_rejects_unusable_paths(path, windows):
+    with pytest.raises(vr.RenderError):
+        vr._escape_path(path, windows=windows)
+    with pytest.raises(vr.RenderError):
+        vr._input_path(path, windows=windows)
+
+
+def test_input_paths_are_validated_but_not_escaped():
+    assert vr._input_path(r"C:\Users\A B\Temp\sticker0.png", windows=True) == r"C:\Users\A B\Temp\sticker0.png"
+    assert vr._input_path("/tmp/a,b:c/sticker0.png", windows=False) == "/tmp/a,b:c/sticker0.png"
+
+
+def _awkward_temp_dir(tmp_path: Path) -> Path:
+    # characters FFmpeg's filtergraph treats specially; ":" can't be in a Windows folder name,
+    # there the drive letter's colon is already in every path
+    name = "we ird [dir], it's; ok" + ("" if __import__("os").name == "nt" else " a:b")
+    d = tmp_path / name
+    d.mkdir()
+    return d
+
+
+def test_text_and_stickers_render_from_a_temp_dir_with_special_characters(
+        client, make_user, media_root, black_clip, tmp_path, monkeypatch):
+    import tempfile
+    monkeypatch.setattr(tempfile, "tempdir", str(_awkward_temp_dir(tmp_path)))
+    red = tmp_path / "red.png"
+    Image.new("RGBA", (64, 64), (255, 0, 0, 255)).save(red)
+    client.login(make_user("awkward_dir"))
+    state = {"texts": [{"text": "HELLO", "x": 0.5, "y": 0.2, "size": 0.12, "color": "#00ff00"}],
+             "stickers": [{"kind": "image", "url": _store(media_root, red.read_bytes(), "stickers", "red.png"),
+                           "x": 0.5, "y": 0.75, "size": 0.3}]}
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                    data={"title": "x", "editor_state": __import__("json").dumps(state)})
+    assert r.status_code == 201, r.text
+    url = r.json()["video_url"]
+    assert _has_colour(url, 1, 0.5, 0.2, lambda r_, g, b: g > 180 and r_ < 100 and b < 100)   # green text
+    assert _has_colour(url, 1, 0.5, 0.75, lambda r_, g, b: r_ > 180 and g < 80 and b < 80)    # red sticker
+
+
+def test_build_plan_escapes_text_and_font_paths(db, make_user, media_root, src, tmp_path):
+    work = _awkward_temp_dir(tmp_path)
+    url = _store(media_root, src["portrait.mp4"], "reels", "p.mp4")
+    row = models.Reel(user_id=make_user("plan_paths").id, video_url=url,
+                      editor_state={"texts": [{"text": "Hi"}]})
+    settings = vr.collect_settings(db, "reel", row)
+    if vr.find_font() is None:
+        pytest.skip("no text font on this machine")
+    plan = vr.build_plan(settings, _path(url), tmp_path / "out.mp4", work)
+    graph = plan.command[plan.command.index("-filter_complex") + 1]
+    assert f"textfile={vr._escape_path(str(work / 'text0.txt'))}:" in graph
+    font = next(work.glob("font.*"))
+    assert f"fontfile={vr._escape_path(str(font))}:" in graph
+
+
+# ---------------------------------------------------------------- colour emoji fonts (Segoe UI Emoji style COLR + Noto)
+
+def _colr_emoji_font(path: Path) -> Path:
+    """A small COLR/CPAL colour font, the same table format as Windows' Segoe UI
+    Emoji (seguiemj.ttf): 😀 = yellow face + dark eyes, 🔥 = orange flame."""
+    fb_mod = pytest.importorskip("fontTools.fontBuilder")
+    from fontTools.pens.ttGlyphPen import TTGlyphPen
+    from fontTools.ttLib.tables import otTables  # noqa: F401  (registers COLR/CPAL builders)
+    from fontTools.colorLib.builder import buildCOLR, buildCPAL
+
+    def rect(x0, y0, x1, y1):
+        pen = TTGlyphPen(None)
+        pen.moveTo((x0, y0)); pen.lineTo((x0, y1)); pen.lineTo((x1, y1)); pen.lineTo((x1, y0)); pen.closePath()
+        return pen.glyph()
+
+    def eyes():
+        pen = TTGlyphPen(None)
+        for x0 in (300, 600):
+            pen.moveTo((x0, 550)); pen.lineTo((x0, 750)); pen.lineTo((x0 + 100, 750)); pen.lineTo((x0 + 100, 550))
+            pen.closePath()
+        return pen.glyph()
+
+    order = [".notdef", "grin", "face", "eyes", "fire", "flame"]
+    fb = fb_mod.FontBuilder(1000, isTTF=True)
+    fb.setupGlyphOrder(order)
+    fb.setupCharacterMap({0x1F600: "grin", 0x1F525: "fire"})
+    fb.setupGlyf({".notdef": rect(0, 0, 10, 10), "grin": rect(0, 0, 10, 10), "face": rect(50, 0, 950, 900),
+                  "eyes": eyes(), "fire": rect(0, 0, 10, 10), "flame": rect(150, 0, 850, 900)})
+    fb.setupHorizontalMetrics({g: (1000, 0) for g in order})
+    fb.setupHorizontalHeader(ascent=900, descent=-100)
+    fb.setupNameTable({"familyName": "Test Colour Emoji", "styleName": "Regular"})
+    fb.setupOS2(sTypoAscender=900, sTypoDescender=-100, usWinAscent=900, usWinDescent=100)
+    fb.setupPost()
+    fb.font["CPAL"] = buildCPAL([[(1.0, 0.8, 0.1, 1.0), (0.25, 0.15, 0.05, 1.0), (1.0, 0.45, 0.0, 1.0)]])
+    fb.font["COLR"] = buildCOLR({"grin": [("face", 0), ("eyes", 1)], "fire": [("flame", 2)]}, version=0)
+    fb.save(str(path))
+    return path
+
+
+def test_seguiemj_in_the_windows_fonts_folder_is_found_and_draws_colour(monkeypatch, tmp_path):
+    fonts = tmp_path / "Windows" / "Fonts"
+    fonts.mkdir(parents=True)
+    _colr_emoji_font(fonts / "seguiemj.ttf")
+    monkeypatch.delenv("RENDER_EMOJI_FONT", raising=False)
+    monkeypatch.setattr(vr, "EMOJI_FONT_CANDIDATES", ())
+    monkeypatch.delenv("LOCALAPPDATA", raising=False)
+    monkeypatch.setenv("WINDIR", str(tmp_path / "Windows"))
+    assert vr.find_emoji_font() == str(fonts / "seguiemj.ttf")
+    report = vr.environment_report()
+    assert report["emoji_font_ok"] is True, report["problems"]
+
+
+def test_colr_emoji_font_renders_in_colour_into_the_video(client, make_user, media_root, black_clip, monkeypatch, tmp_path):
+    monkeypatch.setenv("RENDER_EMOJI_FONT", str(_colr_emoji_font(tmp_path / "seguiemj.ttf")))
+    client.login(make_user("colr_emoji"))
+    state = {"stickers": [{"kind": "emoji", "value": "😀", "x": 0.3, "y": 0.6, "size": 0.4}]}
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                    data={"title": "x", "editor_state": __import__("json").dumps(state)})
+    assert r.status_code == 201, r.text
+    url = r.json()["video_url"]
+    yellow = lambda r_, g, b: r_ > 180 and g > 140 and b < 100  # noqa: E731
+    assert _has_colour(url, 1, 0.3, 0.6, yellow)
+    assert not _has_colour(url, 1, 0.75, 0.2, yellow)
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows only: the real Segoe UI Emoji font")
+def test_real_segoe_ui_emoji_on_windows(monkeypatch):
+    monkeypatch.delenv("RENDER_EMOJI_FONT", raising=False)
+    font = vr.find_emoji_font()
+    assert font is not None and Path(font).name.lower() == "seguiemj.ttf"
+    out = Path(__import__("tempfile").mkdtemp()) / "e.png"
+    assert vr._sticker_png({"kind": "emoji", "value": "😀"}, 128, out, [], "emoji")
+    with Image.open(out) as img:
+        pixels = [p for p in img.convert("RGBA").getdata() if p[3] > 200]
+    assert any(r_ > 180 and g > 140 and b < 100 for r_, g, b, _ in pixels)   # a yellow face, not a black outline

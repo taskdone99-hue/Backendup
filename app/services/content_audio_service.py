@@ -361,10 +361,11 @@ def delete_voice_audio(db: Session, audio: models.Audio, user: models.User) -> N
         db.query(models.Reel.id).filter(models.Reel.audio_id == audio.id).first()
         or db.query(models.Video.id).filter(models.Video.audio_id == audio.id).first()
         or db.query(models.VideoAudioRemix.id).filter(models.VideoAudioRemix.audio_id == audio.id).first()
+        or db.query(models.ReelDraft.id).filter(models.ReelDraft.audio_id == audio.id).first()
     )
     if in_use:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT,
-                            detail="This voice recording is in use; remove it from your reels / videos first")
+                            detail="This voice recording is in use; remove it from your reels / videos / drafts first")
     url = audio.audio_url
     db.query(models.AudioWaveform).filter(models.AudioWaveform.audio_id == audio.id).delete()
     db.query(models.SavedAudio).filter(models.SavedAudio.audio_id == audio.id).delete()

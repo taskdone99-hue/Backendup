@@ -22,6 +22,7 @@ push and notifications. The resulting messages are ordinary MessageOut items
 """
 from __future__ import annotations
 
+import logging
 import math
 import re
 import uuid
@@ -49,6 +50,7 @@ from app.services.media_service import delete_media_file, save_upload_file
 from app.ws_manager import manager
 
 router = APIRouter(prefix="/api/chat", tags=["chat attachments"])
+logger = logging.getLogger("chat_attachments")
 
 MAX_GALLERY_ITEMS = 10
 _EMAIL = re.compile(r"^[^@\s]{1,64}@[^@\s]+\.[^@\s]{2,}$")
@@ -338,13 +340,17 @@ async def create_poll(
 
 
 def _poll_for_message(db: Session, message_id: int, user: models.User) -> tuple[models.Message, models.ChatPoll]:
+    """The poll on a chat message the user can see. 404 unknown / deleted
+    message, 403 not a participant, 400 message isn't a poll, 410 expired."""
     message = db.get(models.Message, message_id)
-    poll = db.query(models.ChatPoll).filter(models.ChatPoll.message_id == message_id).first() if message else None
-    if message is None or poll is None:
-        raise HTTPException(status_code=404, detail="Poll not found")
+    if message is None:
+        raise HTTPException(status_code=404, detail="Message not found")
     me = _get_participant_or_403(db, message.conversation_id, user.id)
     if message.is_deleted or message.id <= chat_read_service.hidden_before(me):
-        raise HTTPException(status_code=404, detail="Poll not found")
+        raise HTTPException(status_code=404, detail="Message not found")
+    poll = db.query(models.ChatPoll).filter(models.ChatPoll.message_id == message_id).first()
+    if poll is None:
+        raise HTTPException(status_code=400, detail="This message is not a poll")
     if message.expires_at is not None:
         expiry = message.expires_at if message.expires_at.tzinfo else message.expires_at.replace(tzinfo=timezone.utc)
         if expiry <= datetime.now(timezone.utc):
@@ -411,16 +417,22 @@ async def close_poll(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Stop accepting votes. Only the poll's creator."""
+    """Stop accepting votes. Only the poll's creator — the user stored on the
+    poll when it was created (and who sent the poll message); nothing in the
+    request can change who that is. 403 for anyone else, 409 if already closed."""
     message, poll = _poll_for_message(db, message_id, current_user)
-    if poll.creator_id != current_user.id:
+    if poll.creator_id != current_user.id or message.sender_id != current_user.id:
+        logger.warning("poll close refused: message=%s poll=%s creator=%s sender=%s caller=%s",
+                       message.id, poll.id, poll.creator_id, message.sender_id, current_user.id)
         raise HTTPException(status_code=403, detail="Only the poll's creator can close it")
-    if not poll.is_closed:
-        poll.is_closed = True
-        poll.closed_at = datetime.now(timezone.utc)
-        db.commit()
-        db.refresh(poll)
-        await _broadcast_poll(db, message, poll)
+    if poll.is_closed:
+        raise HTTPException(status_code=409, detail="This poll is already closed")
+    poll.is_closed = True
+    poll.closed_at = datetime.now(timezone.utc)
+    db.commit()
+    db.refresh(poll)
+    logger.info("poll closed: message=%s poll=%s by creator=%s", message.id, poll.id, current_user.id)
+    await _broadcast_poll(db, message, poll)
     return cat.poll_out(db, poll, current_user.id)
 
 

@@ -77,6 +77,7 @@ def job_status_payload(db: Session, job: models.MediaProcessingJob) -> dict:
         # + audio), and anything it could not apply. null for jobs that
         # didn't render.
         "render": ({"applied": job.result.get("applied", []), "skipped": job.result.get("skipped", []),
+                    "ignored": job.result.get("ignored", []),
                     "original_url": job.result.get("original_url") or job.source_url}
                    if isinstance(job.result, dict) and job.result.get("render") else None),
         "status_url": f"/api/media/jobs/{job.upload_id}",
