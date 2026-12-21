@@ -483,3 +483,131 @@ def test_long_video_remix_source_validation(client, make_user, media, long_video
     assert client.post(url, json={"audio_source": "voice", "audio_id": third_voice["id"]}).status_code == 403
     assert client.post(url, json={"audio_source": "library", "audio_id": lib.id, "audio_start_seconds": 50}).status_code == 400
     assert client.post(f"/api/videos/uid/{silent.video_uid}/audio-remix", json={"audio_source": "original"}).status_code == 422
+
+
+# ---------------------------------------------------------------- 21 Dec: song search classification + audio reuse
+
+def _tone_powers(path, freqs=(330, 440)):
+    """Goertzel power per frequency of the file's first audio stream (8 kHz mono)."""
+    import array, math
+    raw = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:a:0", "-ac", "1", "-ar", "8000",
+                          "-f", "s16le", "pipe:1"], capture_output=True).stdout
+    a = array.array("h"); a.frombytes(raw[: len(raw) // 2 * 2])
+    out = {}
+    for hz in freqs:
+        c = 2 * math.cos(2 * math.pi * hz / 8000); s1 = s2 = 0.0
+        for x in a:
+            s1, s2 = x + c * s1 - s2, s1
+        out[hz] = (s1 * s1 + s2 * s2 - c * s1 * s2) / max(1, len(a)) ** 2
+    return out
+
+
+def _reel_sound(db, reel, title):
+    """A reel's "original audio" exactly as the legacy remix backfill left it:
+    the reel's own video file used as the sound (audio_url = /static/reels/...mp4)."""
+    a = models.Audio(title=title, audio_url=reel.video_url, source_type="original", source_reel_id=reel.id,
+                     created_by_user_id=reel.user_id, duration_seconds=2)
+    db.add(a); db.commit(); db.refresh(a)
+    return a
+
+
+@pytest.fixture()
+def spirit(db, make_user, reel_with_audio, library_audio):
+    me, pub, priv, blocker = make_user("sp_me"), make_user("sp_pub"), make_user("sp_priv"), make_user("sp_block")
+    priv.is_private = True
+    db.commit()
+    lib = library_audio(title="Spirit (cover song)", artist="Studio band")
+    public_sound = _reel_sound(db, reel_with_audio(pub, upload_status="PUBLISHED"), "Spirit cover song")
+    private_sound = _reel_sound(db, reel_with_audio(priv, upload_status="PUBLISHED"), "Spirit cover song acoustic")
+    no_remix = _reel_sound(db, reel_with_audio(pub, upload_status="PUBLISHED", remixing_enabled=False), "Spirit cover live")
+    blocked_sound = _reel_sound(db, reel_with_audio(blocker, upload_status="PUBLISHED"), "Spirit cover blocked")
+    db.add(models.UserBlock(blocker_id=blocker.id, blocked_id=me.id))
+    voice = models.Audio(title="Spirit voice take", audio_url=_store(b"x", "audio_voice", ".m4a"), source_type="voice",
+                         created_by_user_id=pub.id)
+    db.add(voice); db.commit()
+    return {"me": me, "pub": pub, "priv": priv, "lib": lib, "public": public_sound, "private": private_sound,
+            "no_remix": no_remix, "blocked": blocked_sound, "voice": voice}
+
+
+def test_song_search_classifies_sources_and_hides_what_you_cannot_see(client, db, spirit):
+    client.login(spirit["me"])
+    r = client.get("/api/search", params={"q": "spirit", "type": "songs", "limit": 50})
+    assert r.status_code == 200
+    body = r.json()
+    items = {i["id"]: i for i in body["items"]}
+    assert set(items) == {spirit["lib"].id, spirit["public"].id, spirit["no_remix"].id} and body["total"] == 3
+    lib = items[spirit["lib"].id]
+    assert (lib["audio_source"], lib["owner_id"], lib["original_reel_uid"], lib["can_use"]) == ("library", None, None, True)
+    pub = items[spirit["public"].id]
+    assert pub["audio_source"] == "original" and pub["owner_username"] == spirit["pub"].username
+    assert pub["original_reel_uid"] == db.get(models.Reel, spirit["public"].source_reel_id).video_uid
+    assert pub["audio_url"].startswith("/static/reels/") and pub["can_use"] is True
+    nr = items[spirit["no_remix"].id]
+    assert nr["can_use"] is False and nr["unavailable_reason"] == "Remixing is disabled for this audio"
+    grouped = client.get("/api/search", params={"q": "spirit", "type": "all"}).json()["songs"]
+    assert {s["id"] for s in grouped} == set(items)                       # the grouped search follows the same rules
+    db.add(models.Follow(follower_id=spirit["me"].id, following_id=spirit["priv"].id)); db.commit()
+    again = {i["id"] for i in client.get("/api/search", params={"q": "spirit", "type": "songs", "limit": 50}).json()["items"]}
+    assert spirit["private"].id in again                                  # followers see the private account's sound
+
+
+def _my_reel(client, media):
+    uid = client.post("/api/reels/initiate", data={"title": "My reel"}).json()["reel_uid"]
+    assert client.put(f"/api/reels/{uid}/upload", files={"file": ("r.mp4", io.BytesIO(media["with_audio.mp4"]), "video/mp4")}).status_code == 200
+    assert client.post(f"/api/reels/{uid}/complete").json()["upload_status"] == "READY"
+    return uid
+
+
+def test_attach_library_audio_to_a_reel(client, db, spirit, media):
+    client.login(spirit["me"])
+    uid = _my_reel(client, media)
+    r = client.put(f"/api/reels/uid/{uid}/audio", json={"audio_source": "library", "audio_id": spirit["lib"].id})
+    assert r.status_code == 200, r.text
+    got = client.get(f"/api/reels/uid/{uid}/audio").json()
+    assert got["audio_id"] == spirit["lib"].id and got["audio_source"] == "library"
+    assert db.query(models.Reel).filter_by(video_uid=uid).one().audio_id == spirit["lib"].id
+
+
+def test_attach_public_reel_audio(client, db, spirit, media):
+    client.login(spirit["me"])
+    uid = _my_reel(client, media)
+    r = client.put(f"/api/reels/uid/{uid}/audio", json={"audio_source": "library", "audio_id": spirit["public"].id})
+    assert r.status_code == 200, r.text
+    got = client.get(f"/api/reels/uid/{uid}/audio").json()
+    assert got["audio_id"] == spirit["public"].id and got["audio_source"] == "original"
+
+
+def test_private_reel_audio_is_refused_with_a_clear_message(client, db, spirit, media):
+    client.login(spirit["me"])
+    uid = _my_reel(client, media)
+    r = client.put(f"/api/reels/uid/{uid}/audio", json={"audio_source": "library", "audio_id": spirit["private"].id})
+    assert r.status_code == 403
+    assert r.json()["message"] == "This sound is from a private account's reel; follow the account to use it"
+    assert db.query(models.Reel).filter_by(video_uid=uid).one().audio_id is None        # nothing attached
+    assert client.put(f"/api/reels/uid/{uid}/audio", json={"audio_source": "library", "audio_id": spirit["blocked"].id}).status_code == 404
+    db.add(models.Follow(follower_id=spirit["me"].id, following_id=spirit["priv"].id)); db.commit()
+    assert client.put(f"/api/reels/uid/{uid}/audio", json={"audio_source": "library", "audio_id": spirit["private"].id}).status_code == 200
+
+
+def test_reel_remix_of_a_private_account_keeps_its_message(client, db, spirit):
+    """Opening / remixing a private account's reel still says 'This account is private'."""
+    from app.services import remix_rules
+    with pytest.raises(Exception) as exc:
+        remix_rules.require_author_visible(db, spirit["priv"], spirit["me"].id)
+    assert exc.value.detail == "This account is private"
+
+
+def test_library_audio_render_and_publish(client, db, spirit, media):
+    client.login(spirit["me"])
+    uid = _my_reel(client, media)
+    assert client.put(f"/api/reels/{uid}/editor-state", json={"editor_state": {"audio": {"volume": 1.0, "original_volume": 0}}}).status_code == 200
+    assert client.put(f"/api/reels/uid/{uid}/audio", json={"audio_source": "library", "audio_id": spirit["lib"].id}).status_code == 200
+    r = client.post(f"/api/reels/{uid}/publish")
+    assert r.status_code == 200 and r.json()["upload_status"] == "PUBLISHED"
+    url = r.json()["render"]["video_url"]
+    path = STATIC_ROOT / url.split("/static/", 1)[1]
+    p = _tone_powers(path)
+    assert p[330] > 20 * max(p[440], 1)          # library track (330 Hz) audible, original 440 Hz muted
+    fetched = client.get(f"/api/reels/uid/{uid}").json()
+    assert fetched["video_url"] == url
+    assert fetched["audio"]["id"] == spirit["lib"].id and fetched["audio_source"] == "library"

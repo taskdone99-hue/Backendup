@@ -225,8 +225,9 @@ def _run(db: Session, job: models.MediaProcessingJob, target) -> dict:
         meta = media_service.get_video_metadata(job.source_url)
         if meta is None:
             raise PermanentMediaError("Could not read video metadata")
-    else:  # reel_create: the old code stored only the duration
-        meta = {"duration_seconds": media_service.get_video_duration(job.source_url)}
+    else:  # reel_create: duration is stored on the reel; width/height go in job.result
+        meta = media_service.get_video_metadata(job.source_url) or {
+            "duration_seconds": media_service.get_video_duration(job.source_url)}
     job.progress = 50
     db.commit()
 
@@ -278,9 +279,12 @@ def _run(db: Session, job: models.MediaProcessingJob, target) -> dict:
             raise RenderFailed(str(exc)) from exc
         if render is not None:
             thumbnail_url = target.thumbnail_url
+            # The published file is the render: report its real size (crop /
+            # rotation change it; reels have no width/height columns to read).
+            rendered = media_service.get_video_metadata(target.video_url) or {}
             meta = {**meta, "duration_seconds": target.duration_seconds,
-                    "width": getattr(target, "width", meta.get("width")),
-                    "height": getattr(target, "height", meta.get("height"))}
+                    "width": getattr(target, "width", None) or rendered.get("width") or meta.get("width"),
+                    "height": getattr(target, "height", None) or rendered.get("height") or meta.get("height")}
     if job.kind in ("reel_create", "video_create"):
         target.upload_status = "PUBLISHED"
     db.commit()
@@ -324,9 +328,39 @@ def _process_render(db: Session, job: models.MediaProcessingJob, target) -> None
     _pregenerate_qualities(db, job)
 
 
+# Set while a MediaWorker thread runs a job (see MediaWorker._loop).
+_worker_ctx = threading.local()
+_quality_pool = None
+_quality_pool_lock = threading.Lock()
+
+
+def _quality_executor():
+    """Renditions get their own thread(s) (MEDIA_QUALITY_THREADS, default 1):
+    transcoding 144p-720p takes far longer than reading metadata and making a
+    thumbnail, and done in the upload workers it kept new uploads queued
+    (PROCESSING with no thumbnail/duration) until earlier renditions finished."""
+    global _quality_pool
+    with _quality_pool_lock:
+        if _quality_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _quality_pool = ThreadPoolExecutor(max_workers=max(1, int(os.getenv("MEDIA_QUALITY_THREADS", "1"))),
+                                               thread_name_prefix="media-quality")
+        return _quality_pool
+
+
+def _generate_variants_safely(vqs, job_ref: str, *args) -> None:
+    try:
+        vqs.generate_variants(*args)
+    except Exception:  # noqa: BLE001
+        logger.exception("quality pre-generation failed for job %s", job_ref)
+
+
 def _pregenerate_qualities(db: Session, job: models.MediaProcessingJob) -> None:
     """Warm the 144p–720p renditions served by the quality APIs. Best
-    effort: a rendition failure never fails the upload."""
+    effort: a rendition failure never fails the upload. The renditions are
+    claimed here ("processing" rows, so GET .../qualities reports them as
+    in progress); in a worker thread the transcoding is handed to the
+    rendition thread so the upload workers are free for the next upload."""
     if os.getenv("MEDIA_PREGENERATE_QUALITIES", "1").lower() not in {"1", "true", "yes"}:
         return
     if (job.result or {}).get("superseded"):
@@ -336,8 +370,13 @@ def _pregenerate_qualities(db: Session, job: models.MediaProcessingJob) -> None:
         # Renditions are made from what is actually published (the render).
         source = (job.result or {}).get("video_url") or job.source_url
         _payload, todo = vqs.describe(db, job.target_type, job.target_id, source)
-        if todo:
-            vqs.generate_variants(job.target_type, job.target_id, source, todo, db.get_bind())
+        if not todo:
+            return
+        args = (job.target_type, job.target_id, source, todo, db.get_bind())
+        if getattr(_worker_ctx, "active", False):
+            _quality_executor().submit(_generate_variants_safely, vqs, job.upload_id, *args)
+        else:  # inline callers (run_pending from tests / scripts) keep the old behaviour
+            _generate_variants_safely(vqs, job.upload_id, *args)
     except Exception:  # noqa: BLE001
         logger.exception("quality pre-generation failed for job %s", job.upload_id)
 
@@ -488,7 +527,12 @@ class MediaWorker:
         while not self._stop.is_set():
             try:
                 self._housekeeping()
-                if run_pending(self.session_factory, limit=1) == 0:
+                _worker_ctx.active = True
+                try:
+                    ran = run_pending(self.session_factory, limit=1)
+                finally:
+                    _worker_ctx.active = False
+                if ran == 0:
                     _wakeup.wait(POLL_SECONDS)
                     _wakeup.clear()
             except Exception:  # noqa: BLE001 — a worker thread must never die

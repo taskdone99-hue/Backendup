@@ -238,6 +238,20 @@ def require_audio_usable(db: Session, audio: models.Audio, user_id: int) -> None
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=VOICE_PRIVATE)
 
 
+def audio_availability(db: Session, audio: models.Audio, viewer_id: int) -> tuple[bool, bool, str | None]:
+    """(shown, can_use, reason) for lists such as song search, using exactly
+    the rules of require_audio_usable. Hidden: blocked accounts, a private
+    account's reel you don't follow, someone else's unused voice recording,
+    a source video you can't view. Shown but not usable: remixing disabled."""
+    try:
+        require_audio_usable(db, audio, viewer_id)
+        return True, True, None
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_403_FORBIDDEN and exc.detail == remix_rules.AUDIO_REMIX_DISABLED:
+            return True, False, exc.detail
+        return False, False, exc.detail
+
+
 def get_audio_or_404(db: Session, audio_id) -> models.Audio:
     if isinstance(audio_id, bool) or not isinstance(audio_id, int) or audio_id < 1:
         raise _bad("audio_id must be a positive integer")

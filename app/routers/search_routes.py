@@ -75,8 +75,8 @@ def search(
         return schemas.PaginatedSearchUsersResponse(total=total, limit=limit, offset=offset, items=items)
 
     if type == "songs":
-        total, rows = search_songs(db, q, limit, offset)
-        items = [schemas.SearchSongOut.model_validate(r) for r in rows]
+        total, rows = search_songs(db, q, limit, offset, viewer_id=current_user.id)
+        items = [_song_out(db, *r) for r in rows]
         return schemas.PaginatedSearchSongsResponse(total=total, limit=limit, offset=offset, items=items)
 
     if type == "locations":
@@ -92,7 +92,7 @@ def search(
 
     # type == "all": grouped, capped to `limit` each, no offset.
     _, user_rows = search_users(db, q, limit, 0)
-    _, song_rows = search_songs(db, q, limit, 0)
+    _, song_rows = search_songs(db, q, limit, 0, viewer_id=current_user.id)
     _, location_rows = search_locations(db, q, limit, 0)
     _, hashtag_rows = search_hashtags(db, q, limit, 0)
 
@@ -105,10 +105,26 @@ def search(
 
     return schemas.SearchAllResult(
         users=user_items,
-        songs=[schemas.SearchSongOut.model_validate(r) for r in song_rows],
+        songs=[_song_out(db, *r) for r in song_rows],
         locations=[schemas.LocationOut.model_validate(r) for r in location_rows],
         hashtags=_hashtag_items(db, hashtag_rows),
     )
+
+
+def _song_out(db: Session, audio: models.Audio, can_use, reason) -> schemas.SearchSongOut:
+    out = schemas.SearchSongOut.model_validate(audio)
+    out.audio_source = audio.audio_source
+    out.can_use, out.unavailable_reason = can_use, reason
+    if audio.audio_source in ("original", "voice"):
+        owner = audio.created_by
+        reel = db.get(models.Reel, audio.source_reel_id) if audio.source_reel_id else None
+        if owner is None and reel is not None:
+            owner = reel.user
+        if owner is not None:
+            out.owner_id, out.owner_username = owner.id, owner.username
+        if reel is not None:
+            out.original_reel_uid = reel.video_uid
+    return out
 
 
 # ==========================================================================

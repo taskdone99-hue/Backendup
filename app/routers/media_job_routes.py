@@ -52,6 +52,20 @@ def job_status_payload(db: Session, job: models.MediaProcessingJob) -> dict:
             if target is not None and r.source_url == target.video_url
         ]
     done = job.status == "completed"
+    result = job.result if isinstance(job.result, dict) else {}
+    # Reels have no width/height columns: the size measured while processing
+    # is kept in the job result (renders included).
+    width = (getattr(target, "width", None) or result.get("width")) if done else None
+    height = (getattr(target, "height", None) or result.get("height")) if done else None
+    if not done:
+        qualities_status = "pending"
+    elif target is not None and db.query(models.MediaVariant.id).filter_by(
+            content_type=job.target_type, content_id=job.target_id, status="processing").first() is not None:
+        qualities_status = "generating"
+    elif qualities:
+        qualities_status = "ready"
+    else:  # nothing pre-generated: GET .../qualities creates renditions on request
+        qualities_status = "on_demand"
     return {
         "upload_id": job.upload_id,
         "status": job.status,
@@ -69,9 +83,12 @@ def job_status_payload(db: Session, job: models.MediaProcessingJob) -> dict:
             "video_url": target.video_url if target is not None else None,
             "thumbnail_url": target.thumbnail_url if (target is not None and (done or job.custom_thumbnail_url)) else None,
             "duration_seconds": target.duration_seconds if (target is not None and done) else None,
-            "width": getattr(target, "width", None) if done else None,
-            "height": getattr(target, "height", None) if done else None,
+            "width": width,
+            "height": height,
             "qualities": qualities,
+            # Additive: pending (still processing) | generating (renditions being
+            # made, poll again) | ready | on_demand (made when first requested).
+            "qualities_status": qualities_status,
         },
         # Additive: what the server rendered into the file (editor settings
         # + audio), and anything it could not apply. null for jobs that

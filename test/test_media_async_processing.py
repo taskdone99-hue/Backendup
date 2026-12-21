@@ -380,3 +380,173 @@ def test_lifecycle_retry_reprocesses_a_failed_job_once(client, db, make_user, cl
     st = client.get(f"/api/reels/{uid}/status").json()
     assert st["processing"]["status"] == "completed" and st["upload_status"] == "PROCESSING"
     assert client.post(f"/api/reels/{uid}/complete").json()["upload_status"] == "READY"
+
+
+# ---------------------------------------------------------------- 21 Dec: reel upload + processing lifecycle
+
+@pytest.fixture(scope="module")
+def long_clips(tmp_path_factory):
+    d = tmp_path_factory.mktemp("long_clips")
+    big = d / "big.mp4"
+    subprocess.run(  # 6 s at a constant 30 Mbit/s: ~22 MB, like a phone recording
+        ["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=720x1280:rate=30:duration=6",
+         "-f", "lavfi", "-i", "sine=duration=6", "-c:v", "libx264", "-preset", "ultrafast", "-b:v", "30M",
+         "-minrate", "30M", "-maxrate", "30M", "-bufsize", "30M", "-x264-params", "nal-hrd=cbr",
+         "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", str(big)], check=True, capture_output=True)
+    return {"12s": _clip(d / "twelve.mp4", 360, 640, seconds=12), "big": big.read_bytes()}
+
+
+def _lifecycle(client, data: bytes, ctype="video/mp4", headers=None):
+    uid = client.post("/api/reels/initiate", data={"title": "Long one"}).json()["reel_uid"]
+    r = client.put(f"/api/reels/{uid}/upload", files={"file": ("clip.mp4", data, ctype)}, headers=headers or {})
+    return uid, r
+
+
+def test_reel_upload_longer_than_5_seconds(client, db, make_user, long_clips, media_root):
+    client.login(make_user("long"))
+    uid, r = _lifecycle(client, long_clips["12s"])
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["reel_uid"] == uid and body["upload_status"] == "PROCESSING" and body["upload_progress"] == 100
+    assert body["thumbnail_url"] and _file(body["thumbnail_url"], media_root).stat().st_size > 0
+    reel = db.query(models.Reel).filter_by(video_uid=uid).one()
+    assert abs(reel.duration_seconds - 12) < 0.3
+    assert _file(reel.video_url, media_root).read_bytes() == long_clips["12s"]      # stored byte-for-byte
+    assert client.post(f"/api/reels/{uid}/complete").json()["upload_status"] == "READY"
+    assert client.post(f"/api/reels/{uid}/publish").json()["upload_status"] == "PUBLISHED"
+    assert client.get(f"/api/reels/uid/{uid}").status_code == 200
+
+
+def test_reel_upload_large_video(client, db, make_user, long_clips, media_root):
+    assert len(long_clips["big"]) > 15 * 1024 * 1024
+    client.login(make_user("big"))
+    uid, r = _lifecycle(client, long_clips["big"])
+    assert r.status_code == 200, r.text
+    reel = db.query(models.Reel).filter_by(video_uid=uid).one()
+    assert _file(reel.video_url, media_root).stat().st_size == len(long_clips["big"])
+    assert abs(reel.duration_seconds - 6) < 0.3
+
+
+@pytest.mark.parametrize("label", ["video/3gpp", "application/octet-stream", "video/*", "video/mp4; codecs=avc1"])
+def test_android_video_labels_are_accepted_when_the_file_is_a_video(client, db, make_user, clips, media_root, label):
+    client.login(make_user("android"))
+    uid, r = _lifecycle(client, clips["portrait"], ctype=label)
+    assert r.status_code == 200, r.text
+    reel = db.query(models.Reel).filter_by(video_uid=uid).one()
+    assert reel.video_url.endswith(".mp4") and reel.duration_seconds
+
+
+@pytest.mark.parametrize("data, label", [(b"%PDF-1.4 not a video" * 50, "application/octet-stream"),
+                                         (b"\x00\x00\x00\x20ftypM4A \x00\x00\x00\x00" + b"\x00" * 500, "application/octet-stream"),
+                                         (b"plain text, no container" * 20, "video/3gpp")],
+                         ids=["pdf", "m4a_audio", "text"])
+def test_non_video_files_with_android_labels_are_still_rejected(client, db, make_user, media_root, data, label):
+    client.login(make_user("android_bad"))
+    uid, r = _lifecycle(client, data, ctype=label)
+    assert r.status_code == 400
+    assert db.query(models.Reel).filter_by(video_uid=uid).one().video_url is None
+
+
+def test_lifecycle_processing_success_reports_thumbnail_duration_and_size(client, db, make_user, long_clips, media_root, run_jobs):
+    client.login(make_user("life_ok"))
+    uid, r = _lifecycle(client, long_clips["12s"], headers=ASYNC)
+    assert r.status_code == 202
+    body = r.json()
+    assert body["reel_uid"] == uid and body["upload_status"] == "PROCESSING" and body["status"] == "queued"
+    assert body["media"]["thumbnail_url"] is None and body["media"]["qualities_status"] == "pending"
+    assert client.post(f"/api/reels/{uid}/complete").status_code == 409          # not before processing ends
+    run_jobs()
+    job = client.get(body["status_url"]).json()
+    assert job["status"] == "completed" and job["content_uid"] == uid and job["upload_status"] == "PROCESSING"
+    m = job["media"]
+    assert m["thumbnail_url"] and _file(m["thumbnail_url"], media_root).read_bytes()[:3] == b"\xff\xd8\xff"   # JPEG
+    assert abs(m["duration_seconds"] - 12) < 0.3
+    assert (m["width"], m["height"]) == (360, 640)                                # reels too, not null
+    assert m["qualities_status"] == "on_demand"                                   # pre-generation off here
+    assert client.post(f"/api/reels/{uid}/complete").json()["upload_status"] == "READY"
+    assert client.post(f"/api/reels/{uid}/publish").json()["upload_status"] == "PUBLISHED"
+    assert client.get(f"/api/reels/uid/{uid}").json()["thumbnail_url"] == m["thumbnail_url"]
+
+
+def test_lifecycle_processing_reports_quality_variants(client, db, make_user, clips, media_root, run_jobs, monkeypatch):
+    monkeypatch.setenv("MEDIA_PREGENERATE_QUALITIES", "1")
+    client.login(make_user("life_q"))
+    uid, r = _lifecycle(client, clips["portrait"], headers=ASYNC)
+    run_jobs()
+    m = client.get(r.json()["status_url"]).json()["media"]
+    assert [q["quality"] for q in m["qualities"]] == ["144p"] and m["qualities_status"] == "ready"
+    assert _file(m["qualities"][0]["url"], media_root).stat().st_size > 0
+
+
+def test_lifecycle_processing_failure(client, db, make_user, media_root, run_jobs):
+    client.login(make_user("life_bad"))
+    broken = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + b"\x00" * 4096   # looks like MP4, isn't playable
+    uid, r = _lifecycle(client, broken, headers=ASYNC)
+    assert r.status_code == 202
+    run_jobs()
+    job = client.get(r.json()["status_url"]).json()
+    assert job["status"] == "failed" and "metadata" in job["error"]
+    assert job["upload_status"] == "FAILED" and job["media"]["qualities_status"] == "pending"
+    status_body = client.get(f"/api/reels/{uid}/status").json()
+    assert status_body["upload_status"] == "FAILED" and status_body["processing"]["error"]
+    assert client.post(f"/api/reels/{uid}/publish").status_code == 409
+
+
+def test_renditions_do_not_block_the_upload_workers(db, make_user, clips, media_root, monkeypatch):
+    """In a worker thread, transcoding goes to the rendition thread: the job is
+    finished (and the next upload can start) while renditions still run."""
+    import threading
+    monkeypatch.setenv("MEDIA_PREGENERATE_QUALITIES", "1")
+    owner = make_user("worker_q")
+    (media_root / "reels").mkdir(exist_ok=True)
+    (media_root / "reels" / "q.mp4").write_bytes(clips["portrait"])
+    reel = models.Reel(user_id=owner.id, video_url="/static/reels/q.mp4", upload_status="PROCESSING", video_uid="wq-1")
+    db.add(reel); db.commit()
+    media_jobs.enqueue(db, user_id=owner.id, target_type="reel", target_id=reel.id,
+                       kind="lifecycle_upload", source_url=reel.video_url)
+    release, seen = threading.Event(), {}
+
+    def slow_generate(*args):
+        seen["thread"] = threading.current_thread().name
+        release.wait(10)
+    monkeypatch.setattr(vqs, "generate_variants", slow_generate)
+    factory = sessionmaker(bind=db.get_bind())
+    media_jobs._worker_ctx.active = True
+    try:
+        t0 = time.time()
+        assert media_jobs.run_pending(factory, limit=1) == 1
+        took = time.time() - t0
+    finally:
+        media_jobs._worker_ctx.active = False
+    db.expire_all()
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=reel.id).one()
+    assert job.status == "completed" and took < 5            # not waiting for the renditions
+    for _ in range(50):
+        if "thread" in seen:
+            break
+        time.sleep(0.1)
+    release.set()
+    assert seen["thread"].startswith("media-quality")
+
+
+def test_existing_one_call_reel_upload_still_works(client, db, make_user, clips, media_root):
+    client.login(make_user("compat_reel"))
+    r = client.post("/api/reels", files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Old way"})
+    assert r.status_code == 201, r.text
+    body = r.json()
+    assert body["upload_status"] == "PUBLISHED" and body["video_uid"] and body["thumbnail_url"]
+    sync = client.post("/api/reels/initiate").json()["reel_uid"]
+    keys = set(client.put(f"/api/reels/{sync}/upload", files={"file": ("r.mp4", clips["portrait"], "video/mp4")}).json())
+    assert keys == {"message", "reel_uid", "record_id", "upload_status", "upload_progress", "video_url", "thumbnail_url"}
+
+
+def test_existing_video_upload_still_works(client, db, make_user, clips, media_root):
+    client.login(make_user("compat_video"))
+    uid = client.post("/api/videos/initiate", data={"title": "Old video"}).json()["video_uid"]
+    r = client.put(f"/api/videos/{uid}/upload", files={"file": ("v.mp4", clips["landscape"], "video/mp4")})
+    assert r.status_code == 200
+    assert set(r.json()) == {"message", "video_uid", "record_id", "upload_status", "upload_progress", "video_url", "thumbnail_url"}
+    row = db.query(models.Video).filter_by(video_uid=uid).one()
+    assert (row.width, row.height, row.orientation) == (320, 180, "horizontal")
+    assert client.post(f"/api/videos/{uid}/complete").json()["upload_status"] == "READY"
+    assert client.post(f"/api/videos/{uid}/publish").json()["upload_status"] == "PUBLISHED"

@@ -3358,6 +3358,16 @@ class SearchSongOut(BaseModel):
     title: str
     artist: str | None
     audio_url: str
+    # Additive — where the sound comes from and whether you can use it:
+    # audio_source library | original (a reel's / long video's own soundtrack,
+    # owner + original_reel_uid set) | voice; can_use False + unavailable_reason
+    # when it is visible but not reusable (e.g. remixing disabled).
+    audio_source: str | None = None
+    owner_id: int | None = None
+    owner_username: str | None = None
+    original_reel_uid: str | None = None
+    can_use: bool | None = None
+    unavailable_reason: str | None = None
 
     class Config:
         from_attributes = True

@@ -71,6 +71,35 @@ def _public_url(relative_path: str) -> str:
     return f"/static/{relative_path}"
 
 
+# Android pickers / recorders often label a normal MP4 as video/3gpp,
+# application/octet-stream, video/* or send no type at all. For those labels
+# the file's own header decides (ISO-BMFF "ftyp" box = MP4/MOV/3GP, EBML =
+# WebM); anything else is still rejected, and the video is probed with
+# ffprobe afterwards as before.
+_SNIFFABLE_VIDEO_TYPES = {"", "application/octet-stream", "binary/octet-stream", "video/*", "video/3gpp",
+                          "video/3gpp2", "video/x-m4v", "video/mp4v-es", "video/mpeg4"}
+_AUDIO_ONLY_BRANDS = {b"M4A ", b"M4B ", b"M4P "}
+
+
+def _sniff_video_container(file: UploadFile) -> str | None:
+    """'.mp4' / '.mov' / '.webm' when the upload's first bytes are a video
+    container, else None. Leaves the file position at the start."""
+    try:
+        file.file.seek(0)
+        head = file.file.read(32)
+        file.file.seek(0)
+    except (AttributeError, OSError, ValueError):
+        return None
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        brand = head[8:12]
+        if brand in _AUDIO_ONLY_BRANDS:
+            return None
+        return ".mov" if brand == b"qt  " else ".mp4"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return ".webm"
+    return None
+
+
 def save_upload_file(
     file: UploadFile,
     subfolder: str,
@@ -87,7 +116,14 @@ def save_upload_file(
     — used for DM voice notes, see chat_routes.send_media_message).
     Raises HTTPException(400) on anything invalid.
     """
-    content_type = (file.content_type or "").lower()
+    content_type = (file.content_type or "").lower().split(";")[0].strip()
+    sniffed_ext = None
+    if (allow_video and content_type not in ALLOWED_VIDEO_TYPES and content_type not in ALLOWED_IMAGE_TYPES
+            and not (allow_audio and content_type in ALLOWED_AUDIO_TYPES)
+            and content_type in _SNIFFABLE_VIDEO_TYPES):
+        sniffed_ext = _sniff_video_container(file)
+        if sniffed_ext is not None:
+            content_type = {".mov": "video/quicktime", ".webm": "video/webm"}.get(sniffed_ext, "video/mp4")
 
     if content_type in ALLOWED_IMAGE_TYPES:
         kind = "image"
@@ -109,7 +145,7 @@ def save_upload_file(
             detail=f"Unsupported file type '{content_type}'. Allowed: {', '.join(sorted(allowed))}",
         )
 
-    ext = os.path.splitext(file.filename or "")[1].lower()
+    ext = sniffed_ext or os.path.splitext(file.filename or "")[1].lower()
     if ext not in SAFE_EXTENSIONS[kind]:
         # Unknown/dangerous extension (".html", ".svg", ".php"...): ignore the
         # client's filename and pick one that matches the declared type.

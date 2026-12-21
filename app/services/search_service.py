@@ -38,23 +38,41 @@ def search_users(db: Session, query: str, limit: int, offset: int):
     return total, rows
 
 
-def search_songs(db: Session, query: str, limit: int, offset: int):
+SONG_SCAN_LIMIT = 1000  # matches checked per query for privacy before paginating
+
+
+def search_songs(db: Session, query: str, limit: int, offset: int, viewer_id: int | None = None):
     """Case-insensitive substring match on an audio track's title or
     artist.
 
     `%` / `_` in the query are matched literally (autoescape), as in
     search_hashtags — song titles like "100% Hits" or "Chill_Vibes" must not
-    turn the search into a match-everything wildcard."""
+    turn the search into a match-everything wildcard.
+
+    With a viewer, sounds the viewer may not see are left out — the same
+    rules as using them (content_audio_service.require_audio_usable): the
+    original audio of a private account's reel you don't follow, anything
+    from a blocked account, someone else's unused voice recording. Rows
+    are returned as (audio, can_use, unavailable_reason); a sound you can
+    see but not reuse (remixing turned off) stays, with can_use False."""
     term = query.lower()
     base = db.query(models.Audio).filter(
         or_(
             func.lower(models.Audio.title).contains(term, autoescape=True),
             func.lower(models.Audio.artist).contains(term, autoescape=True),
         )
-    )
-    total = base.count()
-    rows = base.order_by(models.Audio.title.asc()).offset(offset).limit(limit).all()
-    return total, rows
+    ).order_by(models.Audio.title.asc(), models.Audio.id.asc())
+    if viewer_id is None:
+        total = base.count()
+        return total, [(a, None, None) for a in base.offset(offset).limit(limit).all()]
+    from app.services.content_audio_service import audio_availability
+
+    visible = []
+    for audio in base.limit(SONG_SCAN_LIMIT).all():
+        shown, can_use, reason = audio_availability(db, audio, viewer_id)
+        if shown:
+            visible.append((audio, can_use, reason))
+    return len(visible), visible[offset:offset + limit]
 
 
 def search_hashtags(db: Session, query: str, limit: int, offset: int):
