@@ -81,6 +81,23 @@ def _get_comment_or_404(db: Session, comment_id: int) -> models.Comment:
     return comment
 
 
+def _require_author_visible_for(db: Session, author: models.User | None, viewer_id: int | None) -> None:
+    """The post / reel detail rule (content_routes._require_author_visible),
+    applied to every comment action on that content: a block in either
+    direction -> 404, a private account the viewer doesn't follow -> 403
+    "This account is private". The owner always passes."""
+    if author is None or author.id == viewer_id:
+        return
+    if viewer_id is not None and is_blocked(db, viewer_id, author.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
+    if author.is_private:
+        follows = viewer_id is not None and db.query(models.Follow.id).filter(
+            models.Follow.follower_id == viewer_id, models.Follow.following_id == author.id
+        ).first() is not None
+        if not follows:
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is private")
+
+
 def _guard_reel_comment(
     db: Session,
     comment: models.Comment,
@@ -89,11 +106,17 @@ def _guard_reel_comment(
     writing: bool = False,
     reading_thread: bool = False,
 ) -> None:
-    """Applies the reel's upload-page settings to an action on one of its
-    comments. No-op for comments on posts. `writing` = adding a reply
-    (refused while comments are off); `reading_thread` = listing replies
-    (refused while comments are hidden). Either way the reel itself must be
-    viewable (private / not-yet-published reels 404)."""
+    """Applies the content's rules to an action on one of its comments
+    (reply, like, list replies). The post / reel author must be visible to
+    the viewer (blocked -> 404, private account not followed -> 403), as on
+    the detail page. Reels also apply their upload-page settings: `writing`
+    = adding a reply (refused while comments are off); `reading_thread` =
+    listing replies (refused while comments are hidden); the reel itself
+    must be viewable (not-yet-published reels 404)."""
+    if comment.post_id is not None:
+        _require_author_visible_for(db, _get_post_or_404(db, comment.post_id).user, viewer_id)
+    elif comment.reel_id is not None:
+        _require_author_visible_for(db, _get_reel_or_404(db, comment.reel_id).user, viewer_id)
     if comment.reel_id is None:
         if comment.post_id is not None and reading_thread:
             # Posts: only the owner's GLOBAL hide-comments switch applies.
@@ -217,6 +240,7 @@ async def add_comment(
     post = _get_post_or_404(db, post_id)
     if is_blocked(db, current_user.id, post.user_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not found")
+    _require_author_visible_for(db, post.user, current_user.id)
     _enforce_owner_comment_settings(db, post.user_id, current_user.id)
     comment = models.Comment(post_id=post_id, user_id=current_user.id, content=payload.content)
     db.add(comment)
@@ -232,6 +256,7 @@ async def _create_media_comment(db: Session, owner_id: int, post_id: int | None,
     is_gif = content_type == "image/gif"
     if content_type not in {"image/jpeg", "image/png", "image/webp", "image/gif"}:
         raise HTTPException(status_code=400, detail="Only JPEG, PNG, WebP, and GIF comments are supported")
+    _require_author_visible_for(db, db.get(models.User, owner_id), current_user.id)
     settings = db.query(models.UserCommentSettings).filter_by(user_id=owner_id).first()
     if is_gif and settings and not settings.allow_gif_comments:
         raise HTTPException(status_code=403, detail="GIF comments are disabled")
@@ -287,6 +312,7 @@ def get_comments(
     )
     viewer_id = current_user.id if current_user else None
     post = _get_post_or_404(db, post_id)
+    _require_author_visible_for(db, post.user, viewer_id)
     require_comments_visible(post, viewer_id)
     query = _restrict_filtered(query, post.user_id, viewer_id, db)
     total = query.count()
@@ -309,6 +335,7 @@ async def add_reel_comment(
     reel = _get_reel_or_404(db, reel_id)
     if is_blocked(db, current_user.id, reel.user_id):
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not found")
+    _require_author_visible_for(db, reel.user, current_user.id)
     require_reel_viewable(db, reel, current_user.id)
     require_comments_open(reel)
     _enforce_owner_comment_settings(db, reel.user_id, current_user.id)
@@ -334,6 +361,7 @@ def get_reel_comments(
     )
     viewer_id = current_user.id if current_user else None
     reel = _get_reel_or_404(db, reel_id)
+    _require_author_visible_for(db, reel.user, viewer_id)
     require_reel_viewable(db, reel, viewer_id)
     require_comments_visible(reel, viewer_id)
     query = _restrict_filtered(query, reel.user_id, viewer_id, db)
@@ -844,6 +872,7 @@ async def add_reel_comment_by_uid(
     if is_blocked(db, current_user.id, reel.user_id):
         raise HTTPException(status_code=403, detail="Not found")
 
+    _require_author_visible_for(db, reel.user, current_user.id)
     require_reel_viewable(db, reel, current_user.id)
     require_comments_open(reel)
     _enforce_owner_comment_settings(db, reel.user_id, current_user.id)
@@ -888,6 +917,7 @@ def get_reel_comments_by_uid(
     reel = _get_reel_by_uid_or_404(db, reel_uid)
     viewer_id = current_user.id if current_user else None
 
+    _require_author_visible_for(db, reel.user, viewer_id)
     require_reel_viewable(db, reel, viewer_id)
     require_comments_visible(reel, viewer_id)
 
@@ -980,17 +1010,7 @@ def _get_post_by_uid_or_404(db: Session, post_uid: str) -> models.Post:
 
 
 def _require_post_author_visible(db: Session, post: models.Post, viewer_id: int | None) -> None:
-    author = post.user
-    if author is None or author.id == viewer_id:
-        return
-    if viewer_id is not None and is_blocked(db, viewer_id, author.id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Not found")
-    if author.is_private:
-        follows = viewer_id is not None and db.query(models.Follow.id).filter(
-            models.Follow.follower_id == viewer_id, models.Follow.following_id == author.id
-        ).first() is not None
-        if not follows:
-            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is private")
+    _require_author_visible_for(db, post.user, viewer_id)
 
 
 @router.post("/api/posts/uid/{post_uid}/comments",

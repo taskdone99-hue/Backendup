@@ -93,3 +93,108 @@ def test_new_reels_get_a_uid_and_old_ones_are_backfilled(client, db, make_user, 
     client.login(make_user("u"))
     r = client.post("/api/reels", files={"file": ("r.mp4", b"x", "video/mp4")}, data={"title": "Test title"})
     assert r.status_code == 201 and len(r.json()["video_uid"]) == 36
+
+
+# ---------------------------------------------------------------- 22 Dec: comment visibility = detail-page visibility
+
+import pytest
+
+
+def _content(kind, owner, make_post, make_reel):
+    if kind == "post":
+        p = make_post(owner, post_uid=f"post-{owner.username}")
+        return p.id, f"post-{owner.username}"
+    r = make_reel(owner, video_uid=f"reel-{owner.username}", upload_status="PUBLISHED")
+    return r.id, f"reel-{owner.username}"
+
+
+def _seed_comment(db, kind, cid, author):
+    c = models.Comment(user_id=author.id, content="existing", **{f"{kind}_id": cid})
+    db.add(c); db.commit(); db.refresh(c)
+    return c.id
+
+
+def _all_actions(client, kind, cid, uid, comment_id):
+    """status codes of every comment action a viewer can try on the content."""
+    return {
+        "create_id": client.post(f"/api/{kind}s/{cid}/comments", json={"content": "x"}).status_code,
+        "create_uid": client.post(f"/api/{kind}s/uid/{uid}/comments", json={"content": "x"}).status_code,
+        "create_global": client.post(f"/api/comments/{kind}/uid/{uid}", json={"content": "x"}).status_code,
+        "photo": client.post(f"/api/{kind}s/{cid}/comments/media", data={"caption": ""},
+                             files={"media": ("a.png", io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"0" * 64), "image/png")}).status_code,
+        "list_id": client.get(f"/api/{kind}s/{cid}/comments").status_code,
+        "list_uid": client.get(f"/api/{kind}s/uid/{uid}/comments").status_code,
+        "reply": client.post(f"/api/comments/{comment_id}/reply", json={"content": "x"}).status_code,
+        "like": client.post(f"/api/comments/{comment_id}/like").status_code,
+        "replies": client.get(f"/api/comments/{comment_id}/replies").status_code,
+    }
+
+
+@pytest.mark.parametrize("kind", ["post", "reel"])
+def test_private_account_comments_need_a_follow(client, db, make_user, make_post, make_reel, follow, kind, monkeypatch):
+    monkeypatch.setattr(media_service, "save_upload_file", lambda *a, **k: ("/static/comments/x.png", "image"))
+    owner, fan, stranger = make_user("p_owner", is_private=True), make_user("p_fan"), make_user("p_stranger")
+    follow(fan, owner)
+    cid, uid = _content(kind, owner, make_post, make_reel)
+    comment_id = _seed_comment(db, kind, cid, fan)
+    client.login(stranger)
+    got = _all_actions(client, kind, cid, uid, comment_id)
+    assert set(got.values()) == {403}, got                                       # nothing leaks or is written
+    assert db.query(models.Comment).filter_by(**{f"{kind}_id": cid}).count() == 1
+    assert db.query(models.Like).filter_by(target_id=comment_id).count() == 0
+    client.login(None)
+    assert client.get(f"/api/{kind}s/{cid}/comments").status_code == 403         # anonymous too
+    detail = client.get(f"/api/{kind}s/{cid}").status_code
+    assert detail == 403                                                         # same rule as the detail page
+    client.login(fan)
+    got = _all_actions(client, kind, cid, uid, comment_id)
+    assert got["create_id"] == got["create_uid"] == got["create_global"] == got["photo"] == got["reply"] == 201, got
+    assert got["list_id"] == got["list_uid"] == got["like"] == got["replies"] == 200, got
+    client.login(owner)
+    assert client.get(f"/api/{kind}s/{cid}/comments").json()["total"] == 5
+
+
+@pytest.mark.parametrize("kind", ["post", "reel"])
+def test_blocked_users_cannot_read_reply_or_like(client, db, make_user, make_post, make_reel, kind, monkeypatch):
+    monkeypatch.setattr(media_service, "save_upload_file", lambda *a, **k: ("/static/comments/x.png", "image"))
+    owner, blocked, other = make_user("b_owner"), make_user("b_blocked"), make_user("b_other")
+    db.add(models.UserBlock(blocker_id=owner.id, blocked_id=blocked.id)); db.commit()
+    cid, uid = _content(kind, owner, make_post, make_reel)
+    comment_id = _seed_comment(db, kind, cid, other)
+    client.login(blocked)
+    got = _all_actions(client, kind, cid, uid, comment_id)
+    assert got["create_id"] == 403 and got["photo"] == 403                       # unchanged responses
+    assert got["create_uid"] in (403, 404) and got["create_global"] in (403, 404)
+    assert got["list_id"] == got["list_uid"] == got["reply"] == got["like"] == got["replies"] == 404, got
+    assert db.query(models.Comment).filter_by(**{f"{kind}_id": cid}).count() == 1
+    assert db.query(models.Like).filter_by(target_id=comment_id).count() == 0
+    client.login(other)                                                          # everyone else unaffected
+    assert client.post(f"/api/comments/{comment_id}/reply", json={"content": "fine"}).status_code == 201
+
+
+@pytest.mark.parametrize("kind", ["post", "reel"])
+def test_public_non_followers_can_comment(client, db, make_user, make_post, make_reel, kind):
+    owner, stranger = make_user("o_public"), make_user("o_stranger")
+    cid, uid = _content(kind, owner, make_post, make_reel)
+    client.login(stranger)
+    first = client.post(f"/api/{kind}s/{cid}/comments", json={"content": "hello"})
+    assert first.status_code == 201
+    assert client.post(f"/api/{kind}s/uid/{uid}/comments", json={"content": "again"}).status_code == 201
+    assert client.post(f"/api/comments/{first.json()['id']}/reply", json={"content": "r"}).status_code == 201
+    assert client.post(f"/api/comments/{first.json()['id']}/like").json()["likes_count"] == 1
+    assert client.get(f"/api/{kind}s/{cid}/comments").json()["total"] == 2
+
+
+def test_long_video_comments_follow_the_video_visibility(client, db, make_user):
+    """Long videos have per-video visibility: a public video of a private account
+    is visible (and commentable) like on its detail page; a private video is not."""
+    owner, stranger = make_user("v_owner", is_private=True), make_user("v_stranger")
+    db.add(models.Video(user_id=owner.id, video_uid="vis-pub", title="t", video_url="/static/videos/x.mp4",
+                        upload_status="PUBLISHED", visibility="public"))
+    db.add(models.Video(user_id=owner.id, video_uid="vis-priv", title="t", video_url="/static/videos/y.mp4",
+                        upload_status="PUBLISHED", visibility="private"))
+    db.commit()
+    client.login(stranger)
+    assert client.post("/api/videos/uid/vis-pub/comments", json={"content": "hi"}).status_code == 201
+    assert client.post("/api/videos/uid/vis-priv/comments", json={"content": "hi"}).status_code == 404
+    assert client.get("/api/videos/uid/vis-priv/comments").status_code == 404
