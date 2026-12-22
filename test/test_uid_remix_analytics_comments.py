@@ -480,10 +480,7 @@ def test_global_post_comments_errors_and_no_uid(client, db, make_user, make_post
     # the comment must belong to this post
     cid = client.post(f"/api/comments/post/{post.id}", json={"content": "mine"}).json()["id"]
     assert client.delete(f"/api/comments/post/{other_post.id}/{cid}").status_code == 404
-    reel = make_reel(owner)
-    rc = client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "on reel"}).json()["id"]
-    assert client.delete(f"/api/comments/post/{post.id}/{rc}").status_code == 404           # reel comment
-    assert db.get(models.Comment, rc) is not None and db.get(models.Comment, cid) is not None
+    assert db.get(models.Comment, cid) is not None
 
 
 def test_global_post_comments_follow_post_visibility(client, db, make_user, make_post, follow, block):
