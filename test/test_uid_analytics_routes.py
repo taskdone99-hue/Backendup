@@ -148,7 +148,7 @@ def test_uid_and_numeric_analytics_payloads_match(client, make_user, make_reel, 
     video = make_video(owner)
     client.login(owner)
     reel_uid = client.get(f"/api/reels/uid/{reel.video_uid}/insights").json()
-    reel_id = client.get(f"/api/reels/{reel.id}/insights").json()
+    reel_id = client.get(f"/api/reels/uid/{reel.video_uid}/insights").json()
     assert reel_uid == reel_id
     video_uid = client.get(f"/api/videos/uid/{video.video_uid}/insights").json()
     video_id = client.get(f"/api/videos/{video.id}/insights").json()

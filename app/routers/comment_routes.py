@@ -623,7 +623,6 @@ def get_post_likes(
     return schemas.PaginatedLikesResponse(total=total, limit=limit, offset=offset, items=items)
 
 
-@router.get("/api/reels/{reel_id}/likes", response_model=schemas.PaginatedLikesResponse)
 def get_reel_likes(
     reel_id: int,
     limit: int = Query(20, ge=1, le=100),

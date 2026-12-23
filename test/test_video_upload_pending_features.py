@@ -9,7 +9,7 @@ def test_comment_dm_automation_owner_can_save_and_read(client, make_user, make_r
     client.login(owner)
 
     response = client.put(
-        f"/api/videos/{reel.id}/comment-dm-automation",
+        f"/api/reel-tools/uid/{reel.video_uid}/comment-dm-automation",
         json={
             "enabled": True,
             "greeting": "Thanks for commenting!",
@@ -25,7 +25,7 @@ def test_comment_dm_automation_owner_can_save_and_read(client, make_user, make_r
     assert response.json()["enabled"] is True
     assert response.json()["follow_gate_enabled"] is True
 
-    read = client.get(f"/api/videos/{reel.id}/comment-dm-automation")
+    read = client.get(f"/api/reel-tools/uid/{reel.video_uid}/comment-dm-automation")
     assert read.status_code == 200
     assert read.json()["greeting"] == "Thanks for commenting!"
 
@@ -35,7 +35,7 @@ def test_comment_dm_automation_rejects_non_http_urls(client, make_user, make_ree
     reel = make_reel(owner)
     client.login(owner)
     response = client.put(
-        f"/api/videos/{reel.id}/comment-dm-automation",
+        f"/api/reel-tools/uid/{reel.video_uid}/comment-dm-automation",
         json={"enabled": True, "message": "Hi", "button_url": "javascript:alert(1)"},
     )
     assert response.status_code == 400
@@ -48,7 +48,7 @@ def test_reel_caption_upload_list_and_delete(client, make_user, make_reel, monke
     monkeypatch.setattr(video_routes, "STATIC_ROOT", tmp_path)
 
     response = client.post(
-        f"/api/videos/{reel.id}/captions",
+        f"/api/reel-tools/uid/{reel.video_uid}/captions",
         data={"language": "English"},
         files={"file": ("captions.vtt", b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n", "text/vtt")},
     )
@@ -57,11 +57,11 @@ def test_reel_caption_upload_list_and_delete(client, make_user, make_reel, monke
     assert track["format"] == "vtt"
     assert track["language"] == "English"
 
-    listed = client.get(f"/api/videos/{reel.id}/captions")
+    listed = client.get(f"/api/reel-tools/uid/{reel.video_uid}/captions")
     assert listed.status_code == 200
     assert len(listed.json()["items"]) == 1
 
-    deleted = client.delete(f"/api/videos/{reel.id}/captions/{track['id']}")
+    deleted = client.delete(f"/api/reel-tools/uid/{reel.video_uid}/captions/{track['id']}")
     assert deleted.status_code == 204
 
 
@@ -83,7 +83,8 @@ def test_reel_draft_is_private_until_published(client, make_user, monkeypatch):
     drafts = client.get("/api/videos/drafts"); print("DRAFT ERROR:", drafts.status_code, drafts.text)
     assert drafts.status_code == 200
     assert any(item["id"] == draft["id"] for item in drafts.json())
-    assert client.get(f"/api/reels/{draft['id']}").status_code == 404
+    # a draft is not a reel yet (drafts have no reel UID): the owner has no reels
+    assert client.get(f"/api/users/{owner.id}/reels").json()["total"] == 0
 
     published = client.post(f"/api/videos/drafts/{draft['id']}/publish")
     assert published.status_code == 201, published.text
@@ -183,8 +184,8 @@ _VTT = b"WEBVTT\n\n00:00:01.000 --> 00:00:02.000\nHello\n"
 _SRT = b"1\n00:00:01,000 --> 00:00:02,000\nHello\n"
 
 
-def _upload_caption(client, reel_id, language, name="c.vtt", body=_VTT):
-    return client.post(f"/api/videos/{reel_id}/captions", data={"language": language},
+def _upload_caption(client, reel_uid, language, name="c.vtt", body=_VTT):
+    return client.post(f"/api/reel-tools/uid/{reel_uid}/captions", data={"language": language},
                        files={"file": (name, body, "text/plain")})
 
 
@@ -194,14 +195,14 @@ def test_caption_language_spellings_share_one_track(client, make_user, make_reel
     client.login(owner)
     monkeypatch.setattr(video_routes, "STATIC_ROOT", tmp_path)
 
-    first = _upload_caption(client, reel.id, "en")
+    first = _upload_caption(client, reel.video_uid, "en")
     assert first.status_code == 201, first.text
     assert first.json()["language"] == "English"
     for spelling, name, body in (("English", "c.srt", _SRT), ("EN", "c.vtt", _VTT), (" english ", "c.srt", _SRT)):
-        again = _upload_caption(client, reel.id, spelling, name, body)
+        again = _upload_caption(client, reel.video_uid, spelling, name, body)
         assert again.status_code == 201, again.text
         assert again.json()["id"] == first.json()["id"], spelling
-    assert len(client.get(f"/api/videos/{reel.id}/captions").json()["items"]) == 1
+    assert len(client.get(f"/api/reel-tools/uid/{reel.video_uid}/captions").json()["items"]) == 1
     # only the latest file is kept on disk
     assert len(list((tmp_path / "captions").iterdir())) == 1
 
@@ -214,9 +215,9 @@ def test_caption_reupload_replaces_legacy_code_row(client, make_user, make_reel,
     db.commit()
     client.login(owner)
     monkeypatch.setattr(video_routes, "STATIC_ROOT", tmp_path)
-    r = _upload_caption(client, reel.id, "Hindi")
+    r = _upload_caption(client, reel.video_uid, "Hindi")
     assert r.status_code == 201, r.text
-    items = client.get(f"/api/videos/{reel.id}/captions").json()["items"]
+    items = client.get(f"/api/reel-tools/uid/{reel.video_uid}/captions").json()["items"]
     assert [(i["language"], i["id"]) for i in items] == [("Hindi", r.json()["id"])]
 
 
@@ -230,7 +231,7 @@ def test_caption_upload_rejects_unusable_tracks(client, make_user, make_reel, mo
     reel = make_reel(owner)
     client.login(owner)
     monkeypatch.setattr(video_routes, "STATIC_ROOT", tmp_path)
-    r = _upload_caption(client, reel.id, language, name, body)
+    r = _upload_caption(client, reel.video_uid, language, name, body)
     assert r.status_code == 400 and message in r.json()["message"], r.text
-    assert client.get(f"/api/videos/{reel.id}/captions").json()["items"] == []
+    assert client.get(f"/api/reel-tools/uid/{reel.video_uid}/captions").json()["items"] == []
     assert not (tmp_path / "captions").exists() or not list((tmp_path / "captions").iterdir())

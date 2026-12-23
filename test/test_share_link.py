@@ -51,7 +51,7 @@ def test_link_endpoints_return_p_and_r_urls(client, make_user, make_post, make_r
     owner = make_user("owner")
     post, reel = make_post(owner), make_reel(owner)
     assert client.get(f"/api/share/{post.id}/link").json()["url"] == f"{BASE}/p/{post.id}"
-    assert client.get(f"/api/share/reels/{reel.id}/link").json()["url"] == f"{BASE}/r/{reel.id}"
+    assert client.get(f"/api/share/reels/uid/{reel.video_uid}/link").json()["url"] == f"{BASE}/r/{reel.video_uid}"
 
 
 def test_link_unknown_content_is_404(client):
@@ -71,11 +71,11 @@ def test_link_for_private_account_requires_following(
     assert client.get(f"/api/share/{post.id}/link").status_code == 403
     client.login(outsider)
     assert client.get(f"/api/share/{post.id}/link").status_code == 403
-    assert client.get(f"/api/share/reels/{reel.id}/link").status_code == 403
+    assert client.get(f"/api/share/reels/uid/{reel.video_uid}/link").status_code == 403
 
     client.login(follower)
     assert client.get(f"/api/share/{post.id}/link").status_code == 200
-    assert client.get(f"/api/share/reels/{reel.id}/link").status_code == 200
+    assert client.get(f"/api/share/reels/uid/{reel.video_uid}/link").status_code == 200
     client.login(owner)
     assert client.get(f"/api/share/{post.id}/link").status_code == 200
 
@@ -169,7 +169,7 @@ def test_reel_page_has_video_preview_tags(client, make_user, make_reel):
     reel = make_reel(
         owner, caption="dance", video_url="/static/reels/x.mp4", thumbnail_url="/static/thumbnails/x.jpg"
     )
-    page = client.get(f"/r/{reel.id}").text
+    page = client.get(f"/r/{reel.video_uid}").text
     assert 'property="og:type" content="video.other"' in page
     assert f'og:video" content="{BASE}/static/reels/x.mp4"' in page
     assert f'og:image" content="{BASE}/static/thumbnails/x.jpg"' in page
@@ -179,7 +179,7 @@ def test_reel_page_has_video_preview_tags(client, make_user, make_reel):
 def test_reel_page_private_account_is_generic(client, make_user, make_reel):
     owner = make_user("priv", is_private=True)
     reel = make_reel(owner, caption="hush", thumbnail_url="/static/thumbnails/x.jpg")
-    page = client.get(f"/r/{reel.id}").text
+    page = client.get(f"/r/{reel.video_uid}").text
     assert "hush" not in page and "x.mp4" not in page and "og:image" not in page
 
 

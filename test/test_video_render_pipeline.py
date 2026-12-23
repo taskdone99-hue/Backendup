@@ -646,7 +646,7 @@ def test_draft_publish_render_failure_keeps_the_draft(client, make_user, media_r
 def test_reel_metadata_route_rerenders(client, make_user, media_root, src, db):
     client.login(make_user("meta_me"))
     reel = client.post("/api/reels", **_reel_form(src)).json()
-    r = client.put(f"/api/videos/{reel['id']}/metadata", json={"editor_state": {"trim": {"start": 0, "end": 2.5}}})
+    r = client.put(f"/api/videos/uid/{reel['video_uid']}/metadata", json={"editor_state": {"trim": {"start": 0, "end": 2.5}}})
     assert r.status_code == 200
     assert _probe(r.json()["video_url"])["duration"] == pytest.approx(2.5, abs=0.3)
     r = client.put(f"/api/videos/uid/{reel['video_uid']}/metadata", json={"editor_state": {"trim": {"start": 0, "end": 1.5}}})
@@ -1003,3 +1003,82 @@ def test_real_segoe_ui_emoji_on_windows(monkeypatch):
     with Image.open(out) as img:
         pixels = [p for p in img.convert("RGBA").getdata() if p[3] > 200]
     assert any(r_ > 180 and g > 140 and b < 100 for r_, g, b, _ in pixels)   # a yellow face, not a black outline
+
+
+# ---------------------------------------------------------------- text background box (any font)
+
+def _text_fonts():
+    found = [c for c in vr.font_candidates() if Path(c).is_file()]
+    return found[:4] or [None]
+
+
+@pytest.mark.parametrize("font", _text_fonts(), ids=lambda f: Path(f).name if f else "no-font")
+def test_text_background_box_is_solid_and_timed(client, make_user, media_root, black_clip, monkeypatch, font):
+    if font is None:
+        pytest.skip("no text font on this machine")
+    monkeypatch.setenv("RENDER_FONT_FILE", font)
+    client.login(make_user("text_box"))
+    state = {"texts": [{"text": "Later", "x": 0.5, "y": 0.5, "color": "#ffffff", "background": "#ff0000",
+                        "start": 2, "end": 4}]}
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                    data={"title": "x", "editor_state": __import__("json").dumps(state)})
+    assert r.status_code == 201, r.text
+    url = r.json()["video_url"]
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", "3", "-i", str(_path(url)), "-frames:v", "1",
+                          "-f", "image2pipe", "-vcodec", "png", "pipe:1"], capture_output=True, check=True)
+    img = Image.open(io.BytesIO(out.stdout)).convert("RGB")
+    cx, cy = img.width // 2, img.height // 2
+    centre_row = [img.getpixel((x, cy)) for x in range(cx - 20, cx + 21)]
+    # every pixel across the text is the red box or the white glyphs, never a dark outline
+    assert min(p[0] for p in centre_row) > 150, centre_row
+    assert any(p[1] < 80 for p in centre_row) and any(p[1] > 200 for p in centre_row)   # red box + white text
+    assert max(_pixel(url, 1, 0.5, 0.5)) < 40                                            # not shown before 2 s
+
+
+def test_text_background_opacity_is_applied(client, make_user, media_root, black_clip, db):
+    client.login(make_user("text_box_half"))
+    state = {"texts": [{"text": "__", "x": 0.5, "y": 0.5, "background": "#ff0000", "background_opacity": 0.5}]}
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                    data={"title": "x", "editor_state": __import__("json").dumps(state)})
+    assert r.status_code == 201, r.text
+    if vr.find_font() is None:
+        pytest.skip("no text font on this machine")
+    url = r.json()["video_url"]
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", "1", "-i", str(_path(url)), "-frames:v", "1",
+                          "-f", "image2pipe", "-vcodec", "png", "pipe:1"], capture_output=True, check=True)
+    img = Image.open(io.BytesIO(out.stdout)).convert("RGB")
+    column = [img.getpixel((img.width // 2, y)) for y in range(img.height // 2 - 30, img.height // 2 + 31)]
+    box = [p for p in column if p[1] < 30 and p[0] > 40]          # pure box pixels, not white glyph / its anti-aliasing
+    assert len(box) >= 10, column
+    reds = sorted(p[0] for p in box)
+    assert reds[-1] < 170, reds                         # never full red: the opacity is applied everywhere
+    assert 110 < reds[len(reds) // 2] < 145, reds       # typical box pixel = 50% of #ff0000 over black
+
+
+# ---------------------------------------------------------------- Windows font folders
+
+def test_windows_font_folder_from_systemroot_and_localappdata(monkeypatch, tmp_path):
+    monkeypatch.delenv("WINDIR", raising=False)
+    monkeypatch.setenv("SystemRoot", str(tmp_path / "Win"))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    dirs = vr._windows_font_dirs()
+    assert tmp_path / "Win" / "Fonts" in dirs
+    assert tmp_path / "Local" / "Microsoft" / "Windows" / "Fonts" in dirs
+    assert str(tmp_path / "Win" / "Fonts" / "seguiemj.ttf") in vr.emoji_font_candidates()
+    assert str(tmp_path / "Win" / "Fonts" / "arial.ttf") in vr.font_candidates()
+
+
+def test_render_emoji_font_env_comes_first(monkeypatch, tmp_path):
+    custom = _colr_emoji_font(tmp_path / "custom.ttf")
+    monkeypatch.setenv("RENDER_EMOJI_FONT", str(custom))
+    assert vr.find_emoji_font() == str(custom)
+
+
+@pytest.mark.skipif(__import__("os").name != "nt", reason="Windows only: C:\\Windows\\Fonts fallback")
+def test_windows_fonts_found_without_windir(monkeypatch):
+    monkeypatch.delenv("RENDER_EMOJI_FONT", raising=False)
+    monkeypatch.delenv("WINDIR", raising=False)
+    monkeypatch.delenv("SystemRoot", raising=False)
+    assert Path(vr.find_emoji_font()).resolve() == Path(r"C:\Windows\Fonts\seguiemj.ttf").resolve()
+    report = vr.environment_report()
+    assert report["emoji_font_ok"] is True, report["problems"]          # really draws colour, not just found

@@ -137,12 +137,10 @@ _REV = dict(model=models.ReelRevenueShare,
             label="Revenue split")
 
 # Watch-time split: numeric id, published UID, reel UID.
-_register("/api/videos/{video_id}/watch-time-split", "video_id", _reel_by_id, **_WT)
 _register("/api/videos/uid/{video_uid}/watch-time-split", "video_uid", _reel_by_uid, **_WT)
 _register("/api/reels/{reel_uid}/watch-time-split", "reel_uid", _reel_by_uid, **_WT)
 
 # Revenue split: reel UID (PUT+GET); GET only for the routes whose PUT is in video_routes.
 _register("/api/reels/{reel_uid}/revenue-split", "reel_uid", _reel_by_uid, **_REV)
-_register("/api/videos/{video_id}/revenue-split", "video_id", _reel_by_id, with_put=False, **_REV)
 _register("/api/videos/uid/{video_uid}/revenue-split", "video_uid", _reel_or_long_video_by_uid,
           with_put=False, **_REV)

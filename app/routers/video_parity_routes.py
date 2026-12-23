@@ -382,7 +382,6 @@ class VideoRemixIn(BaseModel):
     audio_id: int = Field(gt=0)
 
 
-@router.post("/api/videos/{video_id}/audio-remix", status_code=201)
 def create_video_remix(video_id: int, payload: VideoRemixIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
     _visible_video(db, video_id, user.id)
     audio = db.query(models.Audio).filter(models.Audio.id == payload.audio_id).first()
@@ -401,7 +400,6 @@ def create_video_remix(video_id: int, payload: VideoRemixIn, db: Session = Depen
     return {"id": row.id, "video_id": video_id, "user_id": user.id, "audio_id": row.audio_id, "created_at": row.created_at}
 
 
-@router.get("/api/videos/{video_id}/remixes")
 def list_video_remixes(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
                        db: Session = Depends(get_db), user=Depends(get_current_user)):
     _visible_video(db, video_id, user.id)

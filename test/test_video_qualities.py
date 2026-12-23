@@ -40,7 +40,7 @@ def test_reel_qualities_generated_without_upscaling(client, make_user, make_reel
     reel = make_reel(owner, video_url="/static/reels/src.mp4", video_uid="reel-q-1")
     client.login(viewer)
 
-    first = client.get(f"/api/reels/{reel.id}/qualities")
+    first = client.get(f"/api/reels/uid/{reel.video_uid}/qualities")
     assert first.status_code == 200, first.text
     body = first.json()
     # Nothing is returned as playable before FFmpeg has produced it.
@@ -64,10 +64,10 @@ def test_reel_qualities_generated_without_upscaling(client, make_user, make_reel
         assert w % 2 == 0 and h % 2 == 0
         assert q["mime_type"] == "video/mp4"
 
-    one = client.get(f"/api/reels/{reel.id}/qualities?quality=240p")
+    one = client.get(f"/api/reels/uid/{reel.video_uid}/qualities?quality=240p")
     assert one.status_code == 200 and one.json()["quality"] == "240p"
-    assert client.get(f"/api/reels/{reel.id}/qualities?quality=720p").status_code == 404
-    assert client.get(f"/api/reels/{reel.id}/qualities?quality=1080p").status_code == 400
+    assert client.get(f"/api/reels/uid/{reel.video_uid}/qualities?quality=720p").status_code == 404
+    assert client.get(f"/api/reels/uid/{reel.video_uid}/qualities?quality=1080p").status_code == 400
 
 
 def test_video_qualities_landscape(client, db, make_user, static_root):
@@ -106,11 +106,11 @@ def test_no_fake_urls_for_remote_or_missing_source(client, db, make_user, make_r
     owner = make_user("o")
     client.login(owner)
     remote = make_reel(owner, video_url="https://cdn.example.com/r.mp4")
-    body = client.get(f"/api/reels/{remote.id}/qualities").json()
+    body = client.get(f"/api/reels/uid/{remote.video_uid}/qualities").json()
     assert body["status"] == "unavailable" and body["qualities"] == []
     assert body["unavailable_qualities"] == vqs.SUPPORTED_QUALITIES and body["reason"]
     missing = make_reel(owner, video_url="/static/reels/missing.mp4")
-    assert client.get(f"/api/reels/{missing.id}/qualities").json()["qualities"] == []
+    assert client.get(f"/api/reels/uid/{missing.video_uid}/qualities").json()["qualities"] == []
     assert db.query(models.MediaVariant).count() == 0
 
 
@@ -119,7 +119,7 @@ def test_tiny_source_offers_nothing_and_failed_jobs_are_hidden(client, db, make_
     client.login(owner)
     _make_clip(static_root / "reels" / "tiny.mp4", 128, 96, seconds=0.5)
     tiny = make_reel(owner, video_url="/static/reels/tiny.mp4")
-    body = client.get(f"/api/reels/{tiny.id}/qualities").json()
+    body = client.get(f"/api/reels/uid/{tiny.video_uid}/qualities").json()
     assert body["qualities"] == [] and body["unavailable_qualities"] == vqs.SUPPORTED_QUALITIES
 
     _make_clip(static_root / "reels" / "ok.mp4", 320, 240, seconds=0.5)
@@ -127,8 +127,8 @@ def test_tiny_source_offers_nothing_and_failed_jobs_are_hidden(client, db, make_
     def boom(*a, **k):
         raise RuntimeError("encoder exploded")
     monkeypatch.setattr(vqs, "transcode", boom)
-    client.get(f"/api/reels/{reel.id}/qualities")
-    body = client.get(f"/api/reels/{reel.id}/qualities").json()
+    client.get(f"/api/reels/uid/{reel.video_uid}/qualities")
+    body = client.get(f"/api/reels/uid/{reel.video_uid}/qualities").json()
     assert body["qualities"] == [] and body["failed_qualities"] == ["144p", "240p"]
     assert body["status"] == "failed"
 

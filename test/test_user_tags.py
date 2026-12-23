@@ -120,7 +120,7 @@ def test_reel_tag_notifies(client, db, make_user, make_reel):
     owner, friend = make_user("owner"), make_user("friend")
     reel = make_reel(owner)
     client.login(owner)
-    assert client.post(f"/api/reels/{reel.id}/tags", json=tag_body(friend)).status_code == 201
+    assert client.post(f"/api/reels/uid/{reel.video_uid}/tags", json=tag_body(friend)).status_code == 201
     n = notifs(db, friend, models.NotificationType.tag)
     assert n[0].message == "owner tagged you in a reel" and n[0].target_type == "reel"
 
@@ -220,7 +220,7 @@ def test_only_owner_can_tag(client, make_user, make_post, make_reel, make_story)
     owner, other, friend = make_user("owner"), make_user("other"), make_user("friend")
     post, reel, story = make_post(owner), make_reel(owner), make_story(owner)
     client.login(other)
-    for path in (f"/api/posts/{post.id}/tags", f"/api/reels/{reel.id}/tags",
+    for path in (f"/api/posts/{post.id}/tags", f"/api/reels/uid/{reel.video_uid}/tags",
                  f"/api/stories/{story.id}/tags"):
         assert client.post(path, json=tag_body(friend)).status_code == 403, path
 
@@ -371,7 +371,7 @@ def test_decline_pending_tag_removes_it(client, db, make_user, make_reel, set_ta
     set_tag_settings(friend, approve_tags_manually=True)
     reel = make_reel(owner)
     client.login(owner)
-    client.post(f"/api/reels/{reel.id}/tags", json=tag_body(friend))
+    client.post(f"/api/reels/uid/{reel.video_uid}/tags", json=tag_body(friend))
 
     client.login(friend)
     assert client.post(f"/api/tags/reel/{reel.id}/decline").status_code == 200
@@ -808,13 +808,13 @@ def test_post_create_with_tags_following_and_pending(client, db, strict):
 def test_reel_tags_following_and_pending(client, db, make_reel, strict):
     stranger_reel, ok_reel = make_reel(strict["stranger"]), make_reel(strict["ok"])
     client.login(strict["stranger"])
-    r = client.post(f"/api/reels/{stranger_reel.id}/tags", json=tag_body(strict["friend"]))
+    r = client.post(f"/api/reels/uid/{stranger_reel.video_uid}/tags", json=tag_body(strict["friend"]))
     assert r.status_code == 403
     client.login(strict["ok"])
-    r = client.post(f"/api/reels/{ok_reel.id}/tags", json=tag_body(strict["friend"]))
+    r = client.post(f"/api/reels/uid/{ok_reel.video_uid}/tags", json=tag_body(strict["friend"]))
     assert r.status_code == 201 and r.json()["tags"][0]["is_approved"] is False
     client.login(strict["viewer"])
-    assert client.get(f"/api/reels/{ok_reel.id}/tags").json()["tags"] == []
+    assert client.get(f"/api/reels/uid/{ok_reel.video_uid}/tags").json()["tags"] == []
 
 
 def test_upload_lifecycle_initiate_enforces_tag_rules(client, db, strict):

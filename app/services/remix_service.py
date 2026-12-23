@@ -18,7 +18,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app import models
-from app.services import media_service
+from app.services import editor_filters, media_service
 
 logger = logging.getLogger(__name__)
 
@@ -65,8 +65,13 @@ def validate_remix_params(
     if speed not in REMIX_SPEEDS:
         raise _bad("speed must be one of: " + ", ".join(f"{s:g}" for s in REMIX_SPEEDS))
     filter_name = (filter_name or DEFAULT_FILTER).strip().lower()
+    # The camera filters are entries 1-4 of the editor catalog (GET /api/filters):
+    # accept their numeric id or an alias too ("2" -> "warm"); the name is stored.
+    entry = editor_filters.lookup(filter_name)
+    if entry is not None and entry.key in REMIX_FILTERS:
+        filter_name = entry.key
     if filter_name not in REMIX_FILTERS:
-        raise _bad(f"filter must be one of: {', '.join(REMIX_FILTERS)}")
+        raise _bad(f"filter must be one of: {', '.join(REMIX_FILTERS)} (or their ids 1-4 from GET /api/filters)")
     start = float(audio_start_seconds or 0)
     if not math.isfinite(start):
         raise _bad("audio_start_seconds must be a number")

@@ -213,10 +213,6 @@ def _period_interactions(db: Session, reel_id: int, start: datetime | None) -> d
     }
 
 
-@router.post(
-    "/api/reels/{reel_id}/insights/events",
-    status_code=status.HTTP_201_CREATED,
-)
 def record_reel_insight_event(
     reel_id: int,
     data: ReelInsightEventIn,
@@ -280,7 +276,6 @@ def record_reel_insight_event(
     }
 
 
-@router.get("/api/reels/{reel_id}/insights")
 def reel_insights_overview(
     reel_id: int,
     period: InsightsPeriod = Query("lifetime"),
@@ -450,7 +445,6 @@ def _source_breakdown(db: Session, reel_id: int) -> dict:
     }
 
 
-@router.get("/api/reels/{reel_id}/insights/engagement")
 def reel_insights_engagement(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -481,7 +475,6 @@ def reel_insights_engagement(
     }
 
 
-@router.get("/api/reels/{reel_id}/insights/reach")
 def reel_insights_reach(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -491,7 +484,6 @@ def reel_insights_reach(
     return {"reel_id": reel_id, **_reach_counts(db, reel_id)}
 
 
-@router.get("/api/reels/{reel_id}/insights/views")
 def reel_insights_views(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -501,7 +493,6 @@ def reel_insights_views(
     return {"reel_id": reel_id, **_view_breakdown(db, reel_id)}
 
 
-@router.get("/api/reels/{reel_id}/insights/interactions")
 def reel_insights_interactions(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -511,7 +502,6 @@ def reel_insights_interactions(
     return {"reel_id": reel_id, **_engagement_counts(db, reel_id)}
 
 
-@router.get("/api/reels/{reel_id}/insights/timeline")
 def reel_insights_timeline(
     reel_id: int,
     period: InsightsPeriod = Query("7d"),
@@ -604,7 +594,6 @@ def reel_insights_timeline(
     }
 
 
-@router.get("/api/reels/{reel_id}/insights/impact-rates")
 def reel_insights_impact_rates(
     reel_id: int,
     period: InsightsPeriod = Query("lifetime"),
@@ -653,7 +642,6 @@ def reel_insights_impact_rates(
     }
 
 
-@router.get("/api/reels/{reel_id}/insights/retention")
 def reel_insights_retention(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -704,7 +692,6 @@ def reel_insights_retention(
     }
 
 
-@router.get("/api/reels/{reel_id}/insights/sources")
 def reel_insights_sources(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -755,7 +742,6 @@ def _age_on(dob, today):
     )
 
 
-@router.get("/api/reels/{reel_id}/audience")
 def reel_audience_summary(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -800,7 +786,6 @@ def reel_audience_summary(
     }
 
 
-@router.get("/api/reels/{reel_id}/audience/viewers")
 def reel_audience_viewers_status(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -815,7 +800,6 @@ def reel_audience_viewers_status(
     }
 
 
-@router.get("/api/reels/{reel_id}/audience/age")
 def reel_audience_age(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -866,7 +850,6 @@ def reel_audience_age(
     }
 
 
-@router.get("/api/reels/{reel_id}/audience/countries")
 def reel_audience_countries(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -883,7 +866,6 @@ def reel_audience_countries(
     }
 
 
-@router.get("/api/reels/{reel_id}/audience/gender")
 def reel_audience_gender(
     reel_id: int,
     db: Session = Depends(get_db),

@@ -58,8 +58,11 @@ def test_valid_uid_event_then_owner_sees_same_data_via_uid_and_numeric(
     client.login(owner)
     by_uid = client.get(f"/api/{kind}/uid/{item.video_uid}/insights")
     by_id = client.get(f"/api/{kind}/{item.id}/insights")
-    assert by_uid.status_code == by_id.status_code == 200
-    assert by_uid.json() == by_id.json()
+    assert by_uid.status_code == 200
+    if kind == "reels":  # reels are UID-only since 23 Dec: the numeric route is gone
+        assert by_id.status_code in (404, 405)
+    else:
+        assert by_id.status_code == 200 and by_uid.json() == by_id.json()
     assert by_uid.json()["views"] == 1
     # numeric id is still reported internally for relationships
     assert by_uid.json().get(f"{kind[:-1]}_id") == item.id
@@ -83,8 +86,9 @@ def test_duplicate_client_event_id_via_uid_counts_once(
         or second.json().get("deduplicated") is True
 
     # a retry through the legacy numeric route is the same logical event
+    # (long videos only: the numeric reel route was removed 23 Dec)
     third = client.post(f"/api/{kind}/{item.id}/insights/events", json=body)
-    assert third.status_code in (200, 201)
+    assert third.status_code in ((200, 201) if kind == "videos" else (404, 405))
 
     client.login(owner)
     assert _views(client, kind, item.video_uid) == 1

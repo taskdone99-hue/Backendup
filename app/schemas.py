@@ -1567,7 +1567,7 @@ class PaginatedPendingTagsResponse(BaseModel):
 
 
 class VideoMetadataUpdate(BaseModel):
-    """PUT /api/videos/:id/metadata — every field optional so callers can patch just one.
+    """PUT /api/videos/uid/{video_uid}/metadata — every field optional so callers can patch just one.
     `location` follows the same shape/semantics as PUT /api/posts/:id's `location`
     field: omit to leave unchanged, send `null` to clear it, or a name(+coordinates)
     object to set/replace it."""
@@ -1600,7 +1600,7 @@ class ThumbnailUploadResponse(BaseModel):
 #      engagement-settings | audience | visibility | schedule ----
 
 class VideoLanguageUpdate(BaseModel):
-    """PUT /api/videos/:id/language"""
+    """PUT /api/reel-tools/uid/{reel_uid}/language"""
     language: str = Field(
         ...,
         max_length=50,
@@ -1616,12 +1616,12 @@ class VideoLanguageUpdate(BaseModel):
 
 
 class VideoAIContentUpdate(BaseModel):
-    """PUT /api/videos/:id/ai-content"""
+    """PUT /api/videos/uid/{video_uid}/ai-content"""
     ai_generated: bool = Field(..., description="The upload page's 'AI-Generated Content' switch")
 
 
 class VideoEngagementSettingsUpdate(BaseModel):
-    """PUT /api/videos/:id/engagement-settings — send one or more switches."""
+    """PUT /api/reel-tools/uid/{reel_uid}/engagement-settings — send one or more switches."""
     comments_enabled: bool | None = Field(default=None, description="false = nobody can add new comments")
     hide_like_count: bool | None = Field(default=None, description="true = like count/likers hidden from everyone but the owner")
     hide_comments: bool | None = Field(default=None, description="true = comment thread hidden from everyone but the owner")
@@ -1641,22 +1641,22 @@ class VideoEngagementSettingsUpdate(BaseModel):
 
 
 class VideoAudienceUpdate(BaseModel):
-    """PUT /api/videos/:id/audience — visibility audience, not age category."""
+    """PUT /api/reel-tools/uid/{reel_uid}/audience — visibility audience, not age category."""
     audience: ReelAudience = Field(..., description="everyone, followers, or close_friends")
 
 
 class VideoAgeRestrictionUpdate(BaseModel):
-    """PUT /api/videos/:id/age-restriction."""
+    """PUT /api/videos/uid/{video_uid}/age-restriction."""
     age_restriction: AgeRestrictionInput = Field(..., description="18_plus (UI: 18+) or below_18 (UI: All ages); null clears the label")
 
 
 class VideoVisibilityUpdate(BaseModel):
-    """PUT /api/videos/:id/visibility"""
+    """PUT /api/videos/uid/{video_uid}/visibility"""
     visibility: ReelVisibility = Field(..., description="'public', 'private' or 'members'")
 
 
 class VideoScheduleUpdate(BaseModel):
-    """PUT /api/videos/:id/schedule — `scheduled_at` is read as UTC when it
+    """PUT /api/reel-tools/uid/{reel_uid}/schedule — `scheduled_at` is read as UTC when it
     carries no timezone offset, converted to UTC when it does."""
     schedule_enabled: bool
     scheduled_at: datetime | None = Field(
@@ -2155,8 +2155,30 @@ class FilterOut(BaseModel):
     category: str | None = None
 
 
+class EditorFilterPreview(BaseModel):
+    image_url: str                  # GET /api/filters/{id}/preview (JPEG rendered with this filter)
+    css_filter: str                 # CSS approximation for a live preview in the app
+
+
+class EditorFilterFfmpeg(BaseModel):
+    filter: str                     # FFmpeg -vf chain at full intensity ("" = no change)
+    supports_intensity: bool
+    intensity_range: list[float] | None = None
+
+
+class EditorFilterOut(BaseModel):
+    """Video editor filter (reels, long videos, clips). Select it by `id`."""
+    id: int
+    name: str
+    type: str
+    description: str
+    preview: EditorFilterPreview
+    ffmpeg: EditorFilterFfmpeg
+
+
 class FiltersResponse(BaseModel):
-    items: list[FilterOut]
+    items: list[FilterOut]                              # Snap camera filters (unchanged)
+    editor_filters: list[EditorFilterOut] = []          # video editor filters, numeric ids
 
 
 class SnapOut(BaseModel):

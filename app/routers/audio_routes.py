@@ -301,9 +301,9 @@ def _reel_visible(db: Session, reel_id: int, viewer_id: int | None) -> bool:
     )
 
 
-def _share_url(reel_id: int | None) -> str | None:
+def _share_url(reel_uid: str | None) -> str | None:
     base = os.getenv("PUBLIC_BASE_URL", "").rstrip("/")
-    return f"{base}/r/{reel_id}" if base and reel_id else None  # public share page of the original reel
+    return f"{base}/r/{reel_uid}" if base and reel_uid else None  # public share page of the original reel (by UID)
 
 
 def _audio_detail(db: Session, audio: models.Audio, viewer_id: int | None) -> schemas.AudioDetailOut:
@@ -345,7 +345,7 @@ def _audio_detail(db: Session, audio: models.Audio, viewer_id: int | None) -> sc
     original_visible = original is not None and _reel_visible(db, original.id, viewer_id)
     if original_visible:
         out.original_reel = schemas.AudioOriginalReelOut.model_validate(original)
-        out.share_url = _share_url(original.id)
+        out.share_url = _share_url(original.video_uid)
 
     # Can this viewer press Remix, and where does it publish?
     reason = None

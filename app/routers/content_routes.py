@@ -50,7 +50,7 @@ from app.services.location_service import resolve_location_from_form, find_or_cr
 from app.services.hashtag_service import extract_hashtags, register_hashtags, sync_post_hashtags
 from app.services.mention_service import sync_mentions
 from app.services import remix_rules, remix_service
-from app.services import content_audio_service, video_render_service
+from app.services import clip_service, content_audio_service, editor_filters, video_render_service
 from app.services.notification_service import notify_user
 from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_blocked
 
@@ -902,6 +902,14 @@ def delete_post(
             models.Like.target_type == models.LikeTargetType.comment,
             models.Like.target_id.in_(comment_ids),
         ).delete(synchronize_session=False)
+        # Replies first, then top-level comments: comments.parent_id is a
+        # self-referencing FK with no ON DELETE CASCADE, and MySQL/MariaDB
+        # check it row by row, so one `DELETE ... WHERE post_id = ?` fails
+        # (error 1451 -> HTTP 500) when a parent row is removed before its
+        # reply. Same order as delete_reel / delete_comment.
+        db.query(models.Comment).filter(
+            models.Comment.post_id == post_id, models.Comment.parent_id.isnot(None)
+        ).delete(synchronize_session=False)
         db.query(models.Comment).filter(models.Comment.post_id == post_id).delete(
             synchronize_session=False
         )
@@ -910,6 +918,11 @@ def delete_post(
         models.Like.target_type == models.LikeTargetType.post,
         models.Like.target_id == post_id,
     ).delete(synchronize_session=False)
+    # Audio.source_post_id is a nullable FK to posts (no cascade): keep the
+    # sound, drop the reference — same as Audio.source_reel_id in delete_reel.
+    db.query(models.Audio).filter(models.Audio.source_post_id == post_id).update(
+        {models.Audio.source_post_id: None}, synchronize_session=False
+    )
 
     media_urls = list(dict.fromkeys([post.media_url] + [m.media_url for m in post.media_items]))
     db.delete(post)  # cascades saved_posts/media_items/hashtag_rows via the ORM relationship
@@ -982,7 +995,13 @@ def unsave_post(
 
 @reels_router.post("", response_model=schemas.ReelDetailOut, status_code=status.HTTP_201_CREATED)
 async def create_reel(
-    file: UploadFile,
+    file: UploadFile | None = File(default=None, description="The video. Required unless `clips` is sent."),
+    clips: list[UploadFile] | None = File(
+        default=None, description="Multi-clip editor: 2-10 video files joined in this order (instead of `file`).",
+    ),
+    clip_settings: str | None = Form(
+        default=None, description=clip_service.CLIP_SETTINGS_DESCRIPTION,
+    ),
     title: str | None = Form(default=None, description="Required (max 150 characters)"),
     caption: str | None = Form(default=None),
     thumbnail: UploadFile | None = File(default=None),
@@ -1020,7 +1039,8 @@ async def create_reel(
     ),
     filter_id: str | None = Form(
         default=None, max_length=100,
-        description="Optional frontend filter identifier, e.g. smooth_blur. The client must apply the filter to the uploaded video.",
+        description="Optional editor filter: numeric id from GET /api/filters (editor_filters). "
+        "Applied to the video by the server renderer. Unknown ids answer 400.",
     ),
     playback_speed: float | None = Form(
         default=None, description="Optional playback speed: 1, 2, or 3. Applied to the video on the server.",
@@ -1075,6 +1095,7 @@ async def create_reel(
         raise HTTPException(status_code=400, detail="location_longitude must be between -180 and 180")
 
     clean_title = require_title(title)   # mandatory, before anything is saved
+    file, clip_files, clip_specs = clip_service.pick_upload(file, clips, clip_settings)
     tag_ids = _parse_ids(tag_user_ids, "tag_user_ids")
     if tag_ids:
         # Before anything is saved: the reel doesn't exist yet, so only its
@@ -1112,6 +1133,7 @@ async def create_reel(
     # renders them into the published file (video_render_service): trim,
     # crop, zoom, rotation, filters, effects, text, speed and the sound.
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
+    filter_id = editor_filters.require_valid(filter_id)   # 400 on unknown ids
     if playback_speed is not None and playback_speed not in (1, 2, 3):
         raise HTTPException(status_code=400, detail="playback_speed must be one of 1, 2, or 3")
     if playback_speed is not None:
@@ -1141,12 +1163,22 @@ async def create_reel(
 
     # Disk writes and FFmpeg are blocking: run them in the threadpool so this
     # async handler never stalls the event loop for other requests.
-    url, kind = await run_in_threadpool(save_upload_file, file, "reels", allow_video=True)
-    if kind != "video":
-        await run_in_threadpool(delete_media_file, url)
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST, detail="Reels must be a video file"
-        )
+    if clip_files:
+        # Multi-clip editor: join the clips into one source file; from here on
+        # it is handled exactly like a single uploaded `file`.
+        joined = await run_in_threadpool(
+            lambda: clip_service.store_and_join(clip_files, clip_specs, "reels",
+                                                max_total_seconds=clip_service.REEL_MAX_SECONDS))
+        url = joined["video_url"]
+        parsed_editor_state = editor_state_service.check_object(
+            clip_service.state_with_clips(parsed_editor_state, joined))
+    else:
+        url, kind = await run_in_threadpool(save_upload_file, file, "reels", allow_video=True)
+        if kind != "video":
+            await run_in_threadpool(delete_media_file, url)
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST, detail="Reels must be a video file"
+            )
 
     thumbnail_url = None
     custom_thumbnail = False
@@ -1373,7 +1405,6 @@ def get_trending_reels(
     return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
 
 
-@reels_router.get("/{reel_id}/audience-options")
 def get_reel_audience_options(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -1398,7 +1429,6 @@ def get_reel_audience_options(
     }
 
 
-@reels_router.get("/{reel_id}", response_model=schemas.ReelDetailOut)
 def get_reel(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -1605,7 +1635,6 @@ def _apply_reel_updates(
     return new_tags
 
 
-@reels_router.put("/{reel_id}", response_model=schemas.ReelDetailOut)
 async def update_reel(
     reel_id: int,
     payload: schemas.ReelUpdate,
@@ -1666,7 +1695,6 @@ async def update_reel_metadata_by_uid(
     return await update_reel(reel.id, payload, db, current_user)
 
 
-@reels_router.delete("/{reel_id}", response_model=schemas.MessageResponse)
 def delete_reel(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -1815,9 +1843,9 @@ def _remix_details_form(
     location_latitude: str | None = Form(default=None, description="-90..90"),
     location_longitude: str | None = Form(default=None, description="-180..180"),
     location_place_id: str | None = Form(default=None),
-    audience: str | None = Form(default=None, description="Same values as PUT /api/reels/{id}"),
-    visibility: str | None = Form(default=None, description="Same values as PUT /api/reels/{id}"),
-    age_restriction: str | None = Form(default=None, description="Same values as PUT /api/reels/{id}"),
+    audience: str | None = Form(default=None, description="Same values as PUT /api/reels/uid/{reel_uid}/metadata"),
+    visibility: str | None = Form(default=None, description="Same values as PUT /api/reels/uid/{reel_uid}/metadata"),
+    age_restriction: str | None = Form(default=None, description="Same values as PUT /api/reels/uid/{reel_uid}/metadata"),
     language: str | None = Form(default=None, description="Max 50 chars"),
     ai_generated: str | None = Form(default=None, description="true | false"),
     comments_enabled: str | None = Form(default=None, description="true | false"),
@@ -1984,11 +2012,6 @@ def _apply_remix_details(db: Session, remix: models.Reel, details: dict, current
         _run_async(tag_service.notify_new_tags, db, "reel", remix.id, current_user, new_tags)
 
 
-@reels_router.post(
-    "/{reel_id}/audio-remix",
-    response_model=schemas.ReelDetailOut,
-    status_code=status.HTTP_201_CREATED,
-)
 def remix_reel_audio(
     reel_id: int,
     file: UploadFile,
@@ -2022,7 +2045,6 @@ def remix_reel_audio(
                                voice_file=voice_file, voice_title=voice_title)
 
 
-@reels_router.get("/{reel_id}/remixes", response_model=schemas.PaginatedReelDetailResponse)
 def get_reel_remixes(
     reel_id: int,
     limit: int = Query(20, ge=1, le=100),
@@ -2669,7 +2691,6 @@ def get_video_remixes_by_uid(
     return _get_remixes_for_original(db, original, limit, offset, viewer_id)
 
 
-@reels_router.post("/{reel_id}/save", response_model=schemas.MessageResponse)
 def save_reel(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -2681,7 +2702,6 @@ def save_reel(
     return schemas.MessageResponse(message="Reel saved")
 
 
-@reels_router.delete("/{reel_id}/save", response_model=schemas.MessageResponse)
 def unsave_reel(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -2708,9 +2728,6 @@ def _all_reel_tags(db: Session, reel_id: int) -> list[models.ReelTag]:
     )
 
 
-@reels_router.post(
-    "/{reel_id}/tags", response_model=schemas.ReelTagsResponse, status_code=status.HTTP_201_CREATED
-)
 async def tag_reel_people(
     reel_id: int,
     payload: schemas.TagPeopleRequest,
@@ -2734,7 +2751,6 @@ async def tag_reel_people(
     return schemas.ReelTagsResponse(message="Tagged", tags=_all_reel_tags(db, reel_id))
 
 
-@reels_router.get("/{reel_id}/tags", response_model=schemas.ReelTagsResponse)
 def get_reel_tags(
     reel_id: int,
     db: Session = Depends(get_db),
@@ -2749,7 +2765,6 @@ def get_reel_tags(
     )
 
 
-@reels_router.delete("/{reel_id}/tags/{user_id}", response_model=schemas.MessageResponse)
 def remove_reel_tag(
     reel_id: int,
     user_id: int,
@@ -2804,3 +2819,56 @@ def unsave_reel_by_uid(
     require_reel_viewable(db, reel, current_user.id)
     _unsave_target(db, current_user.id, models.SavedItemType.reel, reel.id)
     return schemas.MessageResponse(message="Reel unsaved")
+
+
+# UID routes for reel tags and the Share Reel audience picker (23 Dec): the
+# numeric /api/reels/{reel_id}/... routes were removed — reels are addressed
+# by video_uid only. Same rules and response formats as before.
+
+@reels_router.get("/uid/{reel_uid}/audience-options")
+def get_reel_audience_options_by_uid(
+    reel_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Choices for the Share Reel audience picker. Owner only (403)."""
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    return get_reel_audience_options(reel.id, db, current_user)
+
+
+@reels_router.post(
+    "/uid/{reel_uid}/tags", response_model=schemas.ReelTagsResponse, status_code=status.HTTP_201_CREATED
+)
+async def tag_reel_people_by_uid(
+    payload: schemas.TagPeopleRequest,
+    reel_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Tag people on your reel (`{"tags": [{"user_id", "x_position", "y_position"}]}`).
+    Same rules as tagging people on a post — see tag_service."""
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    return await tag_reel_people(reel.id, payload, db, current_user)
+
+
+@reels_router.get("/uid/{reel_uid}/tags", response_model=schemas.ReelTagsResponse)
+def get_reel_tags_by_uid(
+    reel_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """People tagged on a reel the viewer can see."""
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    return get_reel_tags(reel.id, db, current_user)
+
+
+@reels_router.delete("/uid/{reel_uid}/tags/{user_id}", response_model=schemas.MessageResponse)
+def remove_reel_tag_by_uid(
+    user_id: int = Path(..., gt=0),
+    reel_uid: str = Path(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Remove a tag: the reel owner can remove any tag, a tagged user can untag themselves."""
+    reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    return remove_reel_tag(reel.id, user_id, db, current_user)

@@ -42,7 +42,7 @@ def test_long_video_remix_by_uid_create_replace_and_list(client, db, make_user):
     assert listing.status_code == 200
     assert listing.json()["total"] == 1 and listing.json()["items"][0]["audio_id"] == a2.id
     # same data as the numeric route
-    assert client.get(f"/api/videos/{video.id}/remixes").json()["total"] == 1
+    assert client.get(f"/api/videos/uid/{video.video_uid}/remixes").json()["total"] == 1
 
 
 @pytest.mark.parametrize("payload", [{}, {"audio_id": 0}, {"audio_id": "5"}, {"audio_id": True}, None])

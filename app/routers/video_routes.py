@@ -48,7 +48,7 @@ from app.auth import get_current_user
 from app.database import get_db
 from app.services.media_service import delete_media_file, generate_video_thumbnail, save_upload_file, STATIC_ROOT, _public_url
 from app.services.location_service import find_or_create_location
-from app.services import editor_state_service, media_jobs, video_settings_service as vss
+from app.services import editor_filters, editor_state_service, media_jobs, video_settings_service as vss
 from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/reel-tools", tags=["legacy reel upload settings"])
@@ -207,8 +207,6 @@ def upload_video(
     return _to_reel_detail(db, video, current_user.id)
 
 
-@videos_router.post("/{video_id}/thumbnail", response_model=schemas.ThumbnailUploadResponse)
-@router.post("/{video_id}/thumbnail", response_model=schemas.ThumbnailUploadResponse)
 def upload_thumbnail(
     video_id: int,
     file: UploadFile,
@@ -222,8 +220,6 @@ def upload_thumbnail(
     return schemas.ThumbnailUploadResponse(message="Thumbnail updated", thumbnail_url=url)
 
 
-@videos_router.put("/{video_id}/metadata", response_model=schemas.ReelDetailOut)
-@router.put("/{video_id}/metadata", response_model=schemas.ReelDetailOut)
 def update_video_metadata(
     video_id: int,
     payload: schemas.VideoMetadataUpdate,
@@ -269,16 +265,6 @@ def update_video_metadata(
     return _to_reel_detail(db, video, current_user.id)
 
 
-@videos_router.post(
-    "/{video_id}/collaborators",
-    response_model=schemas.CollaboratorsResponse,
-    status_code=status.HTTP_201_CREATED,
-)
-@router.post(
-    "/{video_id}/collaborators",
-    response_model=schemas.CollaboratorsResponse,
-    status_code=status.HTTP_201_CREATED,
-)
 def add_collaborator(
     video_id: int,
     payload: schemas.CollaboratorAddRequest,
@@ -317,10 +303,6 @@ def add_collaborator(
 
 
 
-@videos_router.put(
-    "/{video_id}/revenue-split",
-    response_model=schemas.RevenueSplitResponse,
-)
 def update_revenue_split(
     video_id: int,
     payload: schemas.RevenueSplitUpdateRequest,
@@ -465,15 +447,6 @@ def _detail(db: Session, video: models.Reel, current_user: models.User) -> schem
     return _to_reel_detail(db, video, current_user.id)
 
 
-@videos_router.put(
-    "/{video_id}/language",
-    response_model=schemas.VideoLanguageResponse,
-)
-@router.put(
-    "/{video_id}/language",
-    response_model=schemas.VideoLanguageResponse,
-    summary="Set the video's language",
-)
 def update_video_language(
     video_id: int,
     payload: schemas.VideoLanguageUpdate,
@@ -497,15 +470,6 @@ def update_video_language(
         video=_detail(db, video, current_user),
     )
 
-@videos_router.put(
-    "/{video_id}/ai-content",
-    response_model=schemas.VideoAIContentResponse,
-)
-@router.put(
-    "/{video_id}/ai-content",
-    response_model=schemas.VideoAIContentResponse,
-    summary="Turn the 'AI-generated content' label on or off",
-)
 def update_video_ai_content(
     video_id: int,
     payload: schemas.VideoAIContentUpdate,
@@ -527,16 +491,6 @@ def update_video_ai_content(
     )
 
 
-@videos_router.put(
-    "/{video_id}/engagement-settings",
-    response_model=schemas.VideoEngagementSettingsResponse,
-    summary="Comments on/off, hide like count, hide comments",
-)
-@router.put(
-    "/{video_id}/engagement-settings",
-    response_model=schemas.VideoEngagementSettingsResponse,
-    summary="Comments on/off, hide like count, hide comments",
-)
 def update_video_engagement_settings(
     video_id: int,
     payload: schemas.VideoEngagementSettingsUpdate,
@@ -575,16 +529,6 @@ def update_video_engagement_settings(
     )
 
 
-@videos_router.put(
-    "/{video_id}/audience",
-    response_model=schemas.VideoAudienceResponse,
-    summary="Set who can view the video (everyone, followers, close_friends)",
-)
-@router.put(
-    "/{video_id}/audience",
-    response_model=schemas.VideoAudienceResponse,
-    summary="Set who can view the video (everyone, followers, close_friends)",
-)
 def update_video_audience(
     video_id: int,
     payload: schemas.VideoAudienceUpdate,
@@ -606,16 +550,6 @@ def update_video_audience(
     )
 
 
-@videos_router.put(
-    "/{video_id}/age-restriction",
-    response_model=schemas.VideoAgeRestrictionResponse,
-    summary="Set the video's age restriction",
-)
-@router.put(
-    "/{video_id}/age-restriction",
-    response_model=schemas.VideoAgeRestrictionResponse,
-    summary="Set the video's age restriction",
-)
 def update_video_age_restriction(
     video_id: int,
     payload: schemas.VideoAgeRestrictionUpdate,
@@ -641,16 +575,6 @@ def update_video_age_restriction(
         video=_detail(db, video, current_user),
     )
 
-@videos_router.put(
-    "/{video_id}/visibility",
-    response_model=schemas.VideoVisibilityResponse,
-    summary="Set who can see the video (public, private, members)",
-)
-@router.put(
-    "/{video_id}/visibility",
-    response_model=schemas.VideoVisibilityResponse,
-    summary="Set who can see the video (public, private, members)",
-)
 def update_video_visibility(
     video_id: int,
     payload: schemas.VideoVisibilityUpdate,
@@ -681,16 +605,6 @@ def update_video_visibility(
     )
 
 
-@videos_router.put(
-    "/{video_id}/schedule",
-    response_model=schemas.VideoScheduleResponse,
-    summary="Schedule the video to go live at a future time",
-)
-@router.put(
-    "/{video_id}/schedule",
-    response_model=schemas.VideoScheduleResponse,
-    summary="Schedule the video to go live at a future time",
-)
 def update_video_schedule(
     video_id: int,
     payload: schemas.VideoScheduleUpdate,
@@ -746,16 +660,6 @@ def update_video_schedule(
     )
 
 
-@videos_router.delete(
-    "/{video_id}/schedule",
-    response_model=schemas.VideoScheduleResponse,
-    summary="Cancel the schedule",
-)
-@router.delete(
-    "/{video_id}/schedule",
-    response_model=schemas.VideoScheduleResponse,
-    summary="Cancel the schedule",
-)
 def delete_video_schedule(
     video_id: int,
     db: Session = Depends(get_db),
@@ -948,7 +852,6 @@ def _caption_track_for_language(db: Session, reel_id: int, canonical_language: s
     return None
 
 
-@videos_router.post("/{video_id}/captions", response_model=schemas.ReelCaptionTrackOut, status_code=status.HTTP_201_CREATED)
 def upload_reel_captions(
     video_id: int,
     file: UploadFile,
@@ -1016,7 +919,6 @@ def upload_reel_captions(
     return track
 
 
-@videos_router.get("/{video_id}/captions", response_model=schemas.ReelCaptionTracksResponse)
 def list_reel_captions(
     video_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
@@ -1025,7 +927,6 @@ def list_reel_captions(
     return schemas.ReelCaptionTracksResponse(items=items)
 
 
-@videos_router.delete("/{video_id}/captions/{caption_id}", status_code=status.HTTP_204_NO_CONTENT)
 def delete_reel_captions(
     video_id: int, caption_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
@@ -1089,6 +990,7 @@ def create_reel_draft(
     current_user: models.User = Depends(get_current_user),
 ):
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
+    filter_id = editor_filters.require_valid(filter_id)   # 400 on unknown ids
     # Same camera fields as POST /api/reels, stored the same way, so the
     # draft publishes (and renders) exactly like a direct upload.
     if playback_speed is not None and playback_speed not in (1, 2, 3):
@@ -1256,7 +1158,6 @@ def _owned_automation_video(db: Session, video_id: int, current_user: models.Use
     return _get_owned_video_or_404(db, video_id, current_user)
 
 
-@videos_router.put("/{video_id}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut)
 def upsert_comment_dm_automation(
     video_id: int, payload: schemas.CommentDMAutomationUpdate, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
@@ -1272,9 +1173,119 @@ def upsert_comment_dm_automation(
     return automation
 
 
-@videos_router.get("/{video_id}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut | None)
 def get_comment_dm_automation(
     video_id: int, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
     _owned_automation_video(db, video_id, current_user)
     return db.query(models.ReelCommentDMAutomation).filter(models.ReelCommentDMAutomation.reel_id == video_id).first()
+
+# ==========================================================================
+# Published reels — settings by reel UID (23 Dec).
+#
+# The numeric /api/reel-tools/{video_id}/... and /api/videos/{video_id}/...
+# reel routes were removed: reels are addressed by video_uid only. These are
+# their UID versions — same handlers, rules and response formats; owner only
+# (404 unknown UID, 403 someone else's reel). The pre-publish UID settings
+# (/api/reels/{reel_uid}/...) answer 409 for a published reel and point here.
+# Metadata, ai-content, age-restriction, visibility and revenue-split already
+# had reel UID routes: /api/videos/uid/{video_uid}/<setting>.
+# ==========================================================================
+
+def _reel_id_for_uid(db: Session, reel_uid: str, current_user: models.User) -> int:
+    return _get_owned_video_by_uid_or_404(db, reel_uid, current_user).id
+
+
+@router.post("/uid/{reel_uid}/thumbnail", response_model=schemas.ThumbnailUploadResponse)
+def upload_thumbnail_by_uid(
+    reel_uid: str, file: UploadFile,
+    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return upload_thumbnail(_reel_id_for_uid(db, reel_uid, current_user), file, db, current_user)
+
+
+@router.post("/uid/{reel_uid}/collaborators", response_model=schemas.CollaboratorsResponse,
+             status_code=status.HTTP_201_CREATED)
+def add_collaborator_by_uid(
+    reel_uid: str, payload: schemas.CollaboratorAddRequest,
+    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return add_collaborator(_reel_id_for_uid(db, reel_uid, current_user), payload, db, current_user)
+
+
+@router.put("/uid/{reel_uid}/language", response_model=schemas.VideoLanguageResponse)
+def update_video_language_by_uid(
+    reel_uid: str, payload: schemas.VideoLanguageUpdate,
+    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return update_video_language(_reel_id_for_uid(db, reel_uid, current_user), payload, db, current_user)
+
+
+@router.put("/uid/{reel_uid}/engagement-settings", response_model=schemas.VideoEngagementSettingsResponse)
+def update_video_engagement_settings_by_uid(
+    reel_uid: str, payload: schemas.VideoEngagementSettingsUpdate,
+    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return update_video_engagement_settings(_reel_id_for_uid(db, reel_uid, current_user), payload, db, current_user)
+
+
+@router.put("/uid/{reel_uid}/audience", response_model=schemas.VideoAudienceResponse)
+def update_video_audience_by_uid(
+    reel_uid: str, payload: schemas.VideoAudienceUpdate,
+    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return update_video_audience(_reel_id_for_uid(db, reel_uid, current_user), payload, db, current_user)
+
+
+@router.put("/uid/{reel_uid}/schedule", response_model=schemas.VideoScheduleResponse)
+def update_video_schedule_by_uid(
+    reel_uid: str, payload: schemas.VideoScheduleUpdate,
+    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return update_video_schedule(_reel_id_for_uid(db, reel_uid, current_user), payload, db, current_user)
+
+
+@router.delete("/uid/{reel_uid}/schedule", response_model=schemas.VideoScheduleResponse)
+def delete_video_schedule_by_uid(
+    reel_uid: str, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return delete_video_schedule(_reel_id_for_uid(db, reel_uid, current_user), db, current_user)
+
+
+@router.post("/uid/{reel_uid}/captions", response_model=schemas.ReelCaptionTrackOut,
+             status_code=status.HTTP_201_CREATED)
+def upload_reel_captions_by_uid(
+    reel_uid: str, file: UploadFile, language: str = Form(..., min_length=2, max_length=50),
+    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    """Upload an SRT or VTT subtitle track. One track per language; re-upload replaces it."""
+    return upload_reel_captions(_reel_id_for_uid(db, reel_uid, current_user), file, language, db, current_user)
+
+
+@router.get("/uid/{reel_uid}/captions", response_model=schemas.ReelCaptionTracksResponse)
+def list_reel_captions_by_uid(
+    reel_uid: str, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return list_reel_captions(_reel_id_for_uid(db, reel_uid, current_user), db, current_user)
+
+
+@router.delete("/uid/{reel_uid}/captions/{caption_id}", status_code=status.HTTP_204_NO_CONTENT)
+def delete_reel_captions_by_uid(
+    reel_uid: str, caption_id: int, db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    return delete_reel_captions(_reel_id_for_uid(db, reel_uid, current_user), caption_id, db, current_user)
+
+
+@router.put("/uid/{reel_uid}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut)
+def upsert_comment_dm_automation_by_uid(
+    reel_uid: str, payload: schemas.CommentDMAutomationUpdate,
+    db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return upsert_comment_dm_automation(_reel_id_for_uid(db, reel_uid, current_user), payload, db, current_user)
+
+
+@router.get("/uid/{reel_uid}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut | None)
+def get_comment_dm_automation_by_uid(
+    reel_uid: str, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+):
+    return get_comment_dm_automation(_reel_id_for_uid(db, reel_uid, current_user), db, current_user)

@@ -1,7 +1,7 @@
 """
 What a shared link opens. GET /api/share/{post_id}/link and
-/api/share/reels/{reel_id}/link hand out `{PUBLIC_BASE_URL}/p/{id}` and
-`/r/{id}`; these are the routes that answer those URLs.
+/api/share/reels/uid/{reel_uid}/link hand out `{PUBLIC_BASE_URL}/p/{id}` and
+`/r/{reel_uid}`; these are the routes that answer those URLs.
 
 Each returns a small, self-contained HTML page for people who don't have the
 app open (browser, or a chat app's link-preview crawler): Open Graph / Twitter
@@ -54,7 +54,7 @@ def _app_name() -> str:
     return os.getenv("APP_NAME", "").strip() or "the app"
 
 
-def _deep_link(kind_path: str, content_id: int) -> str | None:
+def _deep_link(kind_path: str, content_id: int | str) -> str | None:
     scheme = os.getenv("APP_DEEP_LINK_SCHEME", "").strip().lower()
     if scheme and _SCHEME_RE.match(scheme):
         return f"{scheme}://{kind_path}/{content_id}"
@@ -198,10 +198,11 @@ def post_landing(post_id: int, db: Session = Depends(get_db)):
     ))
 
 
-@router.get("/r/{reel_id}", response_class=HTMLResponse)
-def reel_landing(reel_id: int, db: Session = Depends(get_db)):
-    open_url = _deep_link("r", reel_id)
-    reel = db.query(models.Reel).filter(models.Reel.id == reel_id).first()
+@router.get("/r/{reel_uid}", response_class=HTMLResponse)
+def reel_landing(reel_uid: str, db: Session = Depends(get_db)):
+    """Public reel page, by the reel's video_uid (UID only, like every reel API)."""
+    open_url = _deep_link("r", reel_uid)
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == reel_uid).first() if len(reel_uid) <= 64 else None
     if reel is None:
         return _unavailable(404, None, open_url)
     if not _author_publicly_visible(reel.user):
@@ -214,7 +215,7 @@ def reel_landing(reel_id: int, db: Session = Depends(get_db)):
     name = _app_name()
     title = f"{_who(reel.user)} on {name}"
     description = _snippet(reel.caption, f"Watch this reel on {name}")
-    canonical = f"{_base_url()}/r/{reel_id}" if _base_url() else None
+    canonical = f"{_base_url()}/r/{reel.video_uid}" if _base_url() else None
     return HTMLResponse(_page(
         title=title,
         description=description,

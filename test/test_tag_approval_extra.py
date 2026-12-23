@@ -39,7 +39,9 @@ def scene(client, make_user, manual):
 def _tag(client, owner, me, kind, obj):
     client.login(owner)
     plural = {"story": "stories"}.get(kind, kind + "s")
-    r = client.post(f"/api/{plural}/{obj.id}/tags", json=tag_body(me))
+    # reels are addressed by UID only (23 Dec); posts / stories keep their id
+    path = f"/api/reels/uid/{obj.video_uid}/tags" if kind == "reel" else f"/api/{plural}/{obj.id}/tags"
+    r = client.post(path, json=tag_body(me))
     assert r.status_code == 201, r.text
 
 

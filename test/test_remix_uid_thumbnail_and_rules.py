@@ -95,7 +95,7 @@ def test_numeric_and_video_path_remix_also_get_uid(client, make_user, make_reel,
     creator, fan = make_user("rn_creator"), make_user("rn_fan")
     original = _reel(make_reel, creator)
     client.login(fan)
-    r1 = client.post(f"/api/reels/{original.id}/audio-remix", data={"title": "My remix"}, files={"file": ("r.mp4", b"x", "video/mp4")})
+    r1 = client.post(f"/api/reels/uid/{original.video_uid}/audio-remix", data={"title": "My remix"}, files={"file": ("r.mp4", b"x", "video/mp4")})
     r2 = _remix(client, original.video_uid, path="videos")
     assert r1.status_code == r2.status_code == 201
     assert r1.json()["video_uid"] and r2.json()["video_uid"]
@@ -110,7 +110,7 @@ def test_remixing_disabled_blocks_others_but_not_owner(client, make_user, make_r
     client.login(fan)
     for r in (_remix(client, original.video_uid),
               _remix(client, original.video_uid, path="videos"),
-              client.post(f"/api/reels/{original.id}/audio-remix", data={"title": "My remix"}, files={"file": ("r.mp4", b"x", "video/mp4")})):
+              client.post(f"/api/reels/uid/{original.video_uid}/audio-remix", data={"title": "My remix"}, files={"file": ("r.mp4", b"x", "video/mp4")})):
         assert r.status_code == 403, r.text
         assert "Remixing is disabled" in r.text
     client.login(creator)
@@ -135,7 +135,7 @@ def test_turning_remixing_off_blocks_reuse_of_its_sound(client, db, make_user, m
     video = _long_video(db, make_user("rs_vowner"))
     r = client.post(f"/api/videos/uid/{video.video_uid}/audio-remix", json={"audio_id": audio_id})
     assert r.status_code == 403
-    r = client.post(f"/api/videos/{video.id}/audio-remix", json={"audio_id": audio_id})
+    r = client.post(f"/api/videos/uid/{video.video_uid}/audio-remix", json={"audio_id": audio_id})
     assert r.status_code == 403
     # nor creating a new reel with that audio_id
     r = client.post("/api/reels", data={"audio_id": str(audio_id), "title": "Reuse"}, files={"file": ("r.mp4", b"x", "video/mp4")})
@@ -156,11 +156,11 @@ def test_numeric_long_video_remix_respects_visibility(client, db, make_user, sta
     lib = models.Audio(title="lib", audio_url=f"/static/audio/{uuid.uuid4().hex}.mp3")
     db.add(lib); db.commit()
     client.login(fan)
-    assert client.post(f"/api/videos/{video.id}/audio-remix", json={"audio_id": lib.id}).status_code == 404
-    assert client.get(f"/api/videos/{video.id}/remixes").status_code == 404
+    assert client.post(f"/api/videos/uid/{video.video_uid}/audio-remix", json={"audio_id": lib.id}).status_code == 404
+    assert client.get(f"/api/videos/uid/{video.video_uid}/remixes").status_code == 404
     client.login(owner)
-    assert client.post(f"/api/videos/{video.id}/audio-remix", json={"audio_id": lib.id}).status_code == 201
-    assert client.get(f"/api/videos/{video.id}/remixes").json()["total"] == 1
+    assert client.post(f"/api/videos/uid/{video.video_uid}/audio-remix", json={"audio_id": lib.id}).status_code == 201
+    assert client.get(f"/api/videos/uid/{video.video_uid}/remixes").json()["total"] == 1
 
 
 def test_get_reel_by_uid_respects_privacy(client, make_user, make_reel):

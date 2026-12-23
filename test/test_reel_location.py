@@ -190,7 +190,7 @@ def test_update_video_metadata_sets_and_clears_location(seeded_user):
     assert created["location"] is None
 
     set_resp = client.put(
-        f"/api/videos/{created['id']}/metadata",
+        f"/api/videos/uid/{created['video_uid']}/metadata",
         headers=_auth_headers(seeded_user),
         json={"location": {"name": "Golconda Fort", "latitude": 17.3833, "longitude": 78.4011}},
     )
@@ -198,7 +198,7 @@ def test_update_video_metadata_sets_and_clears_location(seeded_user):
     assert set_resp.json()["location"]["name"] == "Golconda Fort"
 
     clear_resp = client.put(
-        f"/api/videos/{created['id']}/metadata",
+        f"/api/videos/uid/{created['video_uid']}/metadata",
         headers=_auth_headers(seeded_user),
         json={"location": None},
     )

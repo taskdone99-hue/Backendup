@@ -47,7 +47,7 @@ def test_reel_detail_includes_collaborator_after_accept(client, db, make_user, m
     accept = client.post(f"/api/creator-collaborations/{request_id}/accept")
     assert accept.status_code == 200, accept.text
 
-    detail = client.get(f"/api/reels/{reel.id}")
+    detail = client.get(f"/api/reels/uid/{reel.video_uid}")
     assert detail.status_code == 200, detail.text
     body = detail.json()
     assert "collaborators" in body
@@ -60,21 +60,21 @@ def test_reel_tags_lifecycle(client, make_user, make_reel):
     reel = make_reel(owner)
     client.login(owner)
 
-    created = client.post(f"/api/reels/{reel.id}/tags", json={"tags": [{"user_id": friend.id}]})
+    created = client.post(f"/api/reels/uid/{reel.video_uid}/tags", json={"tags": [{"user_id": friend.id}]})
     assert created.status_code == 201, created.text
     assert created.json()["tags"][0]["user"]["id"] == friend.id
 
-    fetched = client.get(f"/api/reels/{reel.id}/tags")
+    fetched = client.get(f"/api/reels/uid/{reel.video_uid}/tags")
     assert fetched.status_code == 200, fetched.text
     assert len(fetched.json()["tags"]) == 1
 
-    detail = client.get(f"/api/reels/{reel.id}")
+    detail = client.get(f"/api/reels/uid/{reel.video_uid}")
     assert detail.json()["tags_count"] == 1
 
-    removed = client.delete(f"/api/reels/{reel.id}/tags/{friend.id}")
+    removed = client.delete(f"/api/reels/uid/{reel.video_uid}/tags/{friend.id}")
     assert removed.status_code == 200, removed.text
 
-    fetched_again = client.get(f"/api/reels/{reel.id}/tags")
+    fetched_again = client.get(f"/api/reels/uid/{reel.video_uid}/tags")
     assert len(fetched_again.json()["tags"]) == 0
 
 
@@ -83,7 +83,7 @@ def test_reel_tag_forbidden_for_non_owner(client, make_user, make_reel):
     reel = make_reel(owner)
     client.login(stranger)
 
-    response = client.post(f"/api/reels/{reel.id}/tags", json={"tags": [{"user_id": someone.id}]})
+    response = client.post(f"/api/reels/uid/{reel.video_uid}/tags", json={"tags": [{"user_id": someone.id}]})
     assert response.status_code == 403
 
 
@@ -91,7 +91,7 @@ def test_reel_share_link(client, make_user, make_reel):
     owner = make_user("jane")
     reel = make_reel(owner)
 
-    response = client.get(f"/api/share/reels/{reel.id}/link")
+    response = client.get(f"/api/share/reels/uid/{reel.video_uid}/link")
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["reel_id"] == reel.id

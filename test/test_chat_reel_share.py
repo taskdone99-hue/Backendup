@@ -151,7 +151,7 @@ def test_deleted_reel_leaves_message_as_unavailable_card(client, make_user, make
     _send(client, cid, shared_reel_id=reel.id, content="look")
 
     client.login(owner)
-    assert client.delete(f"/api/reels/{reel.id}").status_code == 200
+    assert client.delete(f"/api/reels/uid/{reel.video_uid}").status_code == 200
 
     client.login(bob)
     msg = _messages(client, cid)[0]

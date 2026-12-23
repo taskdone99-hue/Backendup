@@ -23,7 +23,7 @@ def test_engagement_screen_endpoints(client, db, make_user, make_reel):
     db.commit()
 
     client.login(owner)
-    response = client.get(f"/api/reels/{reel.id}/insights/engagement")
+    response = client.get(f"/api/reels/uid/{reel.video_uid}/insights/engagement")
     assert response.status_code == 200
     payload = response.json()
     assert payload["reach"]["total_reach"] == 1
@@ -41,7 +41,7 @@ def test_engagement_screen_endpoints(client, db, make_user, make_reel):
         ("sources", "data"),
         ("interactions", "likes"),
     ]:
-        result = client.get(f"/api/reels/{reel.id}/insights/{suffix}")
+        result = client.get(f"/api/reels/uid/{reel.video_uid}/insights/{suffix}")
         assert result.status_code == 200
         assert expected_key in result.json()
 
@@ -52,5 +52,5 @@ def test_engagement_endpoints_are_owner_only(client, make_user, make_reel):
     reel = make_reel(owner)
     client.login(other)
     for suffix in ("engagement", "reach", "views", "sources", "interactions"):
-        response = client.get(f"/api/reels/{reel.id}/insights/{suffix}")
+        response = client.get(f"/api/reels/uid/{reel.video_uid}/insights/{suffix}")
         assert response.status_code == 403

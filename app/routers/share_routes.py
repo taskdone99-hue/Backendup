@@ -1,6 +1,6 @@
 import os
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Path, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -224,19 +224,21 @@ def get_share_link(
     return schemas.ShareLinkResponse(post_id=post_id, url=f"{base}/p/{post_id}")
 
 
-@router.get("/reels/{reel_id}/link", response_model=schemas.ReelShareLinkResponse)
+@router.get("/reels/uid/{reel_uid}/link", response_model=schemas.ReelShareLinkResponse)
 def get_reel_share_link(
-    reel_id: int,
+    reel_uid: str = Path(..., min_length=1, max_length=64),
     db: Session = Depends(get_db),
     current_user: models.User | None = Depends(get_current_user_optional),
 ):
-    """Generate a shareable deep-link URL for a reel — the reels page only
-    had the post version of this (get_share_link above), so a reel share
-    button had nowhere to fetch its link from. Same visibility rule as the
-    post version; the link opens GET /r/{id}."""
-    reel = _get_content_or_404(db, models.ShareContentType.reel, reel_id)
+    """Generate a shareable deep-link URL for a reel, by its video_uid (the
+    numeric /api/share/reels/{reel_id}/link was removed: reels are addressed
+    by UID only). Same visibility rule as the post version; the link opens
+    GET /r/{reel_uid}. Response format unchanged: {reel_id, url}."""
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == reel_uid).first()
+    if reel is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reel not found")
     _require_author_visible(db, reel.user, current_user.id if current_user else None)
     require_reel_viewable(db, reel, current_user.id if current_user else None)
 
     base = PUBLIC_BASE_URL or "https://app.example.com"
-    return schemas.ReelShareLinkResponse(reel_id=reel_id, url=f"{base}/r/{reel_id}")
+    return schemas.ReelShareLinkResponse(reel_id=reel.id, url=f"{base}/r/{reel.video_uid}")

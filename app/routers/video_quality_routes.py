@@ -90,7 +90,6 @@ def get_reel_qualities_by_uid(
     return _reel_response(db, background, reel, viewer, quality)
 
 
-@router.get("/api/reels/{reel_id}/qualities")
 def get_reel_qualities(
     reel_id: int,
     background: BackgroundTasks,

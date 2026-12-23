@@ -283,7 +283,7 @@ def test_D1_non_follower_cannot_remix_a_private_accounts_reel(client, make_user,
     assert r.status_code == 403 and r.json()["message"] == "This account is private"
     alias = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(), data={"title": "Test title"})
     assert alias.status_code == 403
-    assert client.post(f"/api/reels/{original.id}/audio-remix", files=_clip(), data={"title": "Test title"}).status_code == 403
+    assert client.post(f"/api/reels/uid/{original.video_uid}/audio-remix", files=_clip(), data={"title": "Test title"}).status_code == 403
     # its sound can't be reused either
     assert client.post("/api/reels", data={"title": "Test title", "audio_id": str(audio_id)}, files=_clip()).status_code == 403
     assert client.get(f"/api/reels/uid/{original.video_uid}/remixes").status_code == 403
@@ -329,7 +329,7 @@ def test_D2_missing_token_is_401(client, original):
 def test_side_by_side_rejected_on_every_remix_route(client, make_user, original, db, route):
     client.login(make_user(f"sbs_{route}"))
     url = {"reel_uid": f"/api/reels/uid/{original.video_uid}/audio-remix",
-           "reel_id": f"/api/reels/{original.id}/audio-remix",
+           "reel_id": f"/api/reels/uid/{original.video_uid}/audio-remix",
            "videos_alias": f"/api/videos/uid/{original.video_uid}/audio-remix"}[route]
     before = db.query(models.Reel).count()
     for value in ("side_by_side", "SIDE_BY_SIDE", " side_by_side "):
@@ -434,7 +434,7 @@ def test_remix_collaborator_self_and_blocked(client, make_user, original, db):
 @pytest.mark.parametrize("route", ["reel_id", "videos_alias"])
 def test_caption_fields_on_other_remix_routes(client, make_user, original, route):
     client.login(make_user(f"cap_route_{route}"))
-    url = {"reel_id": f"/api/reels/{original.id}/audio-remix",
+    url = {"reel_id": f"/api/reels/uid/{original.video_uid}/audio-remix",
            "videos_alias": f"/api/videos/uid/{original.video_uid}/audio-remix"}[route]
     r = client.post(url, files=_clip(), data={"caption": "c", "title": "T", "hashtags": '["a","b"]',
                                                "location_name": "Goa", "comments_enabled": "false"})
@@ -449,7 +449,7 @@ def test_caption_fields_on_other_remix_routes(client, make_user, original, route
 def test_put_reel_edit_info_unchanged_after_refactor(client, make_user, original, db):
     client.login(make_user("cap_put"))
     remix = _remix(client, original, caption="before").json()
-    r = client.put(f"/api/reels/{remix['id']}", json={"caption": "after #new", "title": "T2",
+    r = client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"caption": "after #new", "title": "T2",
                                                        "location": {"name": "Pune"}, "comments_enabled": False})
     assert r.status_code == 200, r.text
     assert r.json()["caption"] == "after #new" and r.json()["location_name"] == "Pune"
@@ -471,7 +471,7 @@ def test_put_metadata_replaces_collaborators_and_sets_location_by_id(client, mak
     assert [c["user"]["id"] for c in r.json()["collaborators"]] == [c2.id]
     assert r.json()["location"]["id"] == loc.id and r.json()["location_name"] == "Lalbagh"
 
-    r = client.put(f"/api/reels/{remix['id']}", json={"collaborator_user_ids": [], "location_id": None})
+    r = client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"collaborator_user_ids": [], "location_id": None})
     assert r.json()["collaborators"] == [] and r.json()["location"] is None
     assert r.json()["caption"] == "v1"   # untouched fields stay
 
@@ -479,7 +479,7 @@ def test_put_metadata_replaces_collaborators_and_sets_location_by_id(client, mak
 def test_put_location_with_details(client, make_user, original):
     client.login(make_user("ed_loc"))
     remix = _remix(client, original).json()
-    r = client.put(f"/api/reels/{remix['id']}", json={"location": {
+    r = client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"location": {
         "name": "Cubbon Park", "city": "Bengaluru", "country": "India", "place_id": "gp_123",
         "latitude": 12.97, "longitude": 77.59}})
     assert r.status_code == 200, r.text
@@ -495,14 +495,14 @@ def test_put_location_with_details(client, make_user, original):
 def test_put_metadata_validation(client, make_user, original, payload, status):
     client.login(make_user(f"ed_bad_{status}_{len(str(payload))}"))
     remix = _remix(client, original).json()
-    assert client.put(f"/api/reels/{remix['id']}", json=payload).status_code == status
+    assert client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json=payload).status_code == status
 
 
 def test_put_self_as_collaborator_rejected(client, make_user, original):
     me = make_user("ed_self")
     client.login(me)
     remix = _remix(client, original).json()
-    assert client.put(f"/api/reels/{remix['id']}", json={"collaborator_user_ids": [me.id]}).status_code == 400
+    assert client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"collaborator_user_ids": [me.id]}).status_code == 400
 
 
 def test_removing_collaborator_with_revenue_share_is_409(client, make_user, original, db):
@@ -510,7 +510,7 @@ def test_removing_collaborator_with_revenue_share_is_409(client, make_user, orig
     client.login(me)
     remix = _remix(client, original, collaborator_user_ids=str(c1.id)).json()
     db.add(models.ReelRevenueShare(reel_id=remix["id"], user_id=c1.id, percentage=30)); db.commit()
-    r = client.put(f"/api/reels/{remix['id']}", json={"collaborator_user_ids": []})
+    r = client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"collaborator_user_ids": []})
     assert r.status_code == 409
     assert db.query(models.ReelCollaborator).filter_by(reel_id=remix["id"]).count() == 1
 
@@ -520,12 +520,12 @@ def test_editing_caption_records_and_notifies_mentions(client, make_user, origin
     follow(friend, me)
     client.login(me)
     remix = _remix(client, original, caption="no mentions yet").json()
-    r = client.put(f"/api/reels/{remix['id']}", json={"caption": "now with @ed_men_f"})
+    r = client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"caption": "now with @ed_men_f"})
     assert r.status_code == 200
     n = db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention,
                                                 target_id=remix["id"]).count()
     assert n == 1
-    client.put(f"/api/reels/{remix['id']}", json={"caption": "still @ed_men_f"})   # not notified twice
+    client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"caption": "still @ed_men_f"})   # not notified twice
     assert db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention,
                                                    target_id=remix["id"]).count() == 1
 
@@ -547,11 +547,11 @@ def test_title_cant_be_cleared_but_old_untitled_reels_still_edit(client, make_us
     client.login(me)
     remix = _remix(client, original, title="First").json()
     assert remix["title"] == "First"
-    assert client.put(f"/api/reels/{remix['id']}", json={"title": "Second"}).json()["title"] == "Second"
+    assert client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"title": "Second"}).json()["title"] == "Second"
     for bad in ({"title": None}, {"title": "  "}):
-        assert client.put(f"/api/reels/{remix['id']}", json=bad).status_code == 400
+        assert client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json=bad).status_code == 400
     old = make_reel(me, video_uid=str(uuid.uuid4()))                 # created before titles were required
-    assert client.put(f"/api/reels/{old.id}", json={"caption": "still editable"}).status_code == 200
+    assert client.put(f"/api/reels/uid/{old.video_uid}/metadata", json={"caption": "still editable"}).status_code == 200
 
 
 def test_draft_publish_needs_title(client, db, make_user):
@@ -573,12 +573,12 @@ def test_remix_ownership_and_attribution(client, make_user, original, db):
     db.refresh(original)
     assert original.user_id == a.id and original.remixed_from_id is None
     client.login(a)
-    assert client.put(f"/api/reels/{remix['id']}", json={"caption": "mine now"}).status_code == 403
-    assert client.delete(f"/api/reels/{remix['id']}").status_code == 403
-    assert client.get(f"/api/reels/{original.id}").json()["remix_of"] is None
+    assert client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"caption": "mine now"}).status_code == 403
+    assert client.delete(f"/api/reels/uid/{remix['video_uid']}").status_code == 403
+    assert client.get(f"/api/reels/uid/{original.video_uid}").json()["remix_of"] is None
     client.login(b)
-    assert client.put(f"/api/reels/{original.id}", json={"caption": "x"}).status_code == 403
-    assert client.put(f"/api/reels/{remix['id']}", json={"caption": "edited by me"}).status_code == 200
+    assert client.put(f"/api/reels/uid/{original.video_uid}/metadata", json={"caption": "x"}).status_code == 403
+    assert client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"caption": "edited by me"}).status_code == 200
 
 
 def test_long_video_remix_attribution_block_and_remove(client, make_user, db):

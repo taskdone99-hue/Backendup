@@ -64,7 +64,7 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app import models
-from app.services import media_service
+from app.services import editor_filters, media_service
 
 logger = logging.getLogger("video_render")
 
@@ -89,6 +89,7 @@ FONT_CANDIDATES = (
 KNOWN_STATE_KEYS = {
     "trim", "crop", "zoom", "rotation", "filters", "filter", "filter_id", "effects", "texts", "stickers",
     "playback_speed", "audio", "client_rendered",
+    "clips",   # multi-clip metadata: already applied when the clips were joined (clip_service)
 }
 # keys inside editor_state.effects that are player settings, not effects
 EFFECT_CONTROL_KEYS = ("playback_speed", "speed", "mute", "muted")
@@ -230,8 +231,16 @@ def _filter_items(value, skipped: list[str]) -> list[tuple[str, float]]:
             continue
         if isinstance(item, str):
             name, intensity = item, 1.0
+        elif isinstance(item, int) and not isinstance(item, bool):
+            # a bare catalog id: "filter": 2 / "filters": [2] (GET /api/filters)
+            name, intensity = str(item), 1.0
         elif isinstance(item, dict):
-            name = item.get("name") or item.get("id") or item.get("type")
+            # a numeric catalog id (GET /api/filters) or a name; first one the catalog knows wins,
+            # otherwise the old order (name, id, type) so unknown names are still reported
+            candidates = [item.get(k) for k in ("filter_id", "id", "name", "type")]
+            candidates = [str(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in candidates]
+            name = next((c for c in candidates if editor_filters.lookup(c) is not None), None) \
+                or item.get("name") or item.get("id") or item.get("type")
             intensity = _num(item.get("intensity", 1.0), f"filter {name} intensity", skipped, low=0, high=1)
             intensity = 1.0 if intensity is None else intensity
         else:
@@ -240,7 +249,8 @@ def _filter_items(value, skipped: list[str]) -> list[tuple[str, float]]:
         if not isinstance(name, str) or not name.strip():
             skipped.append(f"filters: item without a name {item!r}")
             continue
-        out.append((name.strip().lower(), intensity))
+        entry = editor_filters.lookup(name)
+        out.append((entry.key if entry else name.strip().lower(), intensity))
     return out
 
 
@@ -366,8 +376,11 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
 
     s.filters = _filter_items(state.get("filters"), sk) + _filter_items(state.get("filter"), sk)
     filter_id = getattr(row, "filter_id", None) or state.get("filter_id")
+    if isinstance(filter_id, int) and not isinstance(filter_id, bool):
+        filter_id = str(filter_id)
     if isinstance(filter_id, str) and filter_id.strip():
-        s.filters.append((filter_id.strip().lower(), 1.0))
+        entry = editor_filters.lookup(filter_id)   # numeric id or name -> catalog key
+        s.filters.append((entry.key if entry else filter_id.strip().lower(), 1.0))
     if kind == "reel" and getattr(row, "remix_filter", None):
         s.filters.append((row.remix_filter.lower(), 1.0))
     # The app sends some player controls inside `effects` (e.g.
@@ -441,30 +454,9 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
 # ---------------------------------------------------------------- filters
 
 def _filter_chain(name: str, i: float) -> str | None:
-    i = max(0.0, min(1.0, i))
-    table = {
-        "natural": "", "normal": "", "none": "", "original": "", "raw": "",
-        "warm": f"colorbalance=rs={0.12 * i:.3f}:gs={0.03 * i:.3f}:bs={-0.12 * i:.3f},eq=saturation={1 + 0.1 * i:.3f}",
-        "cool": f"colorbalance=rs={-0.1 * i:.3f}:bs={0.12 * i:.3f}",
-        "cold": f"colorbalance=rs={-0.1 * i:.3f}:bs={0.12 * i:.3f}",
-        "neon": f"eq=saturation={1 + 0.8 * i:.3f}:contrast={1 + 0.15 * i:.3f},hue=h={20 * i:.1f}",
-        "vivid": f"eq=saturation={1 + 0.5 * i:.3f}",
-        "vibrant": f"eq=saturation={1 + 0.5 * i:.3f}",
-        "bright": f"eq=brightness={0.1 * i:.3f}",
-        "dark": f"eq=brightness={-0.1 * i:.3f}:contrast={1 + 0.1 * i:.3f}",
-        "moody": f"eq=brightness={-0.08 * i:.3f}:saturation={1 - 0.3 * i:.3f}",
-        "fade": f"eq=contrast={1 - 0.2 * i:.3f}:brightness={0.05 * i:.3f}:saturation={1 - 0.3 * i:.3f}",
-        "faded": f"eq=contrast={1 - 0.2 * i:.3f}:brightness={0.05 * i:.3f}:saturation={1 - 0.3 * i:.3f}",
-        "bw": f"hue=s={1 - i:.3f}", "mono": f"hue=s={1 - i:.3f}", "grayscale": f"hue=s={1 - i:.3f}",
-        "black_white": f"hue=s={1 - i:.3f}", "blackandwhite": f"hue=s={1 - i:.3f}",
-        "sepia": "colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131",
-        "vintage": f"colorchannelmixer=.393:.769:.189:0:.349:.686:.168:0:.272:.534:.131,eq=contrast={1 - 0.1 * i:.3f}",
-        "grain": f"noise=alls={max(1, round(25 * i))}:allf=t",
-        "smooth_blur": f"gblur=sigma={max(0.5, 2.5 * i):.2f}",
-        "soft": f"gblur=sigma={max(0.5, 1.5 * i):.2f}",
-        "sharpen": f"unsharp=5:5:{1.2 * i:.2f}", "sharp": f"unsharp=5:5:{1.2 * i:.2f}",
-    }
-    return table.get(name)
+    """Colour filter by catalog name / alias / numeric id (see editor_filters,
+    which GET /api/filters also serves). "" = no change, None = unknown."""
+    return editor_filters.chain(name, i)
 
 
 def _effect_chain(name: str, value: float) -> str | None:
@@ -570,7 +562,9 @@ def _sticker_png(item: dict, width_px: int, out: Path, skipped: list[str], label
                 skipped.append(f"{label}: no emoji font on the server (set RENDER_EMOJI_FONT)")
                 return False
             try:
-                font = ImageFont.truetype(font_path, 109)  # Noto Color Emoji's bitmap size
+                # 109 px is Noto Color Emoji's only bitmap size; scalable colour
+                # fonts (Segoe UI Emoji's COLR glyphs) draw at any size.
+                font = ImageFont.truetype(font_path, 109)
             except OSError:
                 font = ImageFont.truetype(font_path, 96)
             canvas = Image.new("RGBA", (160 * max(1, len(item["value"])), 160))
@@ -618,7 +612,10 @@ _WINDOWS_ABSOLUTE = re.compile(r"^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)
 
 
 def _check_path(path: str, windows: bool | None = None) -> str:
-    """Absolute, no control characters. Windows (C:\\..., \\\\server\\share\\...) and POSIX paths."""
+    """Validate a file path the renderer hands to FFmpeg (a temp file it made
+    or a file under STATIC_ROOT): it must be absolute and contain no control
+    characters (a newline would end the filtergraph option). Windows paths
+    (C:\\..., \\\\server\\share\\...) and POSIX paths are both accepted."""
     if windows is None:
         windows = os.name == "nt"
     if not isinstance(path, str) or not path or _CONTROL_CHARS.search(path):
@@ -634,8 +631,11 @@ def _ff_escape(value: str, specials: str) -> str:
 
 
 def _escape_path(path: str, windows: bool | None = None) -> str:
-    """Filter option value inside -filter_complex: escaped for the option level (\\ ' :)
-    then the filtergraph level (\\ ' [ ] , ;). Windows separators become "/"."""
+    """Path as a filter option value inside -filter_complex (drawtext textfile /
+    fontfile). FFmpeg unescapes twice: the option value (\\ ' :) and then the
+    filtergraph (\\ ' [ ] , ;), so both levels are applied, value level first.
+    On Windows the separators become "/" (FFmpeg accepts them), so only the
+    drive colon needs escaping: C:\\Temp\\a.txt -> C\\\\:/Temp/a.txt."""
     if windows is None:
         windows = os.name == "nt"
     _check_path(path, windows)
@@ -645,8 +645,11 @@ def _escape_path(path: str, windows: bool | None = None) -> str:
 
 
 def _input_path(path: str, windows: bool | None = None) -> str:
-    """Path passed as its own -i argument: validated, not escaped."""
+    """Path passed as its own argv item (-i): validated, never escaped —
+    FFmpeg reads it verbatim, so escaping would corrupt it."""
     return _check_path(path, windows)
+
+
 # ---------------------------------------------------------------- command
 
 def _edited_size(info: dict, s: RenderSettings) -> tuple[int, int]:
@@ -761,9 +764,8 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
         if font_src is None:
             skipped.append("texts: no font file on the server (set RENDER_FONT_FILE)")
         else:
-            # Copy the font next to the text files so every path in the
-            # filtergraph is plain [A-Za-z0-9_/.] (system font paths can
-            # contain "[", "," or ":" which the graph parser treats specially).
+            # Copy the font next to the text files (short path, same folder);
+            # every path in the graph goes through _escape_path either way.
             font = str(workdir / ("font" + Path(font_src).suffix.lower()))
             shutil.copyfile(font_src, font)
             for n, item in enumerate(settings.texts):
@@ -1148,14 +1150,16 @@ def environment_report() -> dict:
                                   "(sudo apt-get install -y ffmpeg)")
     if report["text_font"] is None:
         report["problems"].append("No text font: texts / text stickers are skipped "
-                                  "(sudo apt-get install -y fonts-dejavu-core, or set RENDER_FONT_FILE)")
+                                  "(Linux: sudo apt-get install -y fonts-dejavu-core; Windows: "
+                                  "RENDER_FONT_FILE=C:\\Windows\\Fonts\\arial.ttf)")
     configured = os.getenv("RENDER_EMOJI_FONT")
     if configured and not Path(configured).is_file():
         report["problems"].append(f"RENDER_EMOJI_FONT={configured} does not exist")
     if report["emoji_font"] is None:
         report["problems"].append("No colour emoji font: emoji stickers are skipped "
-                                  "(sudo apt-get install -y fonts-noto-color-emoji and set "
-                                  "RENDER_EMOJI_FONT=/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf)")
+                                  "(Linux: sudo apt-get install -y fonts-noto-color-emoji, "
+                                  "RENDER_EMOJI_FONT=/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf; "
+                                  "Windows: RENDER_EMOJI_FONT=C:\\Windows\\Fonts\\seguiemj.ttf)")
     else:
         with tempfile.TemporaryDirectory() as work:
             probe_png = Path(work) / "emoji.png"

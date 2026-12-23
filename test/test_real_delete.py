@@ -1,5 +1,6 @@
 """
-DELETE /api/reels/{reel_id} — the Home reel delete.
+DELETE /api/reels/uid/{reel_uid} — the Home reel delete (the numeric
+/api/reels/{reel_id} route was removed 23 Dec; same handler).
 
 The regression these cover: a reel that any other table still pointed at
 couldn't be deleted at all. The delete handler cleared some of those
@@ -24,8 +25,8 @@ def _error(response):
     return body.get("message", body.get("detail", ""))
 
 
-def _delete(client, reel_id):
-    return client.delete(f"/api/reels/{reel_id}")
+def _delete(client, reel_uid):
+    return client.delete(f"/api/reels/uid/{reel_uid}")
 
 
 # ------------------------------------------------------------ permissions
@@ -36,7 +37,7 @@ def test_owner_can_delete(client, db, make_user, make_reel):
     reel = make_reel(owner)
     client.login(owner)
 
-    response = _delete(client, reel.id)
+    response = _delete(client, reel.video_uid)
 
     assert response.status_code == 200, response.text
     assert db.query(models.Reel).filter(models.Reel.id == reel.id).first() is None
@@ -47,7 +48,7 @@ def test_non_owner_gets_403(client, db, make_user, make_reel):
     reel = make_reel(owner)
     client.login(stranger)
 
-    response = _delete(client, reel.id)
+    response = _delete(client, reel.video_uid)
 
     assert response.status_code == 403
     assert "your own" in _error(response).lower()
@@ -63,7 +64,7 @@ def test_tagged_collaborator_cannot_delete(client, db, make_user, make_reel):
     db.commit()
     client.login(collaborator)
 
-    assert _delete(client, reel.id).status_code == 403
+    assert _delete(client, reel.video_uid).status_code == 403
 
 
 def test_missing_reel_returns_404(client, db, make_user):
@@ -80,8 +81,8 @@ def test_double_delete_returns_404(client, db, make_user, make_reel):
     reel = make_reel(owner)
     client.login(owner)
 
-    assert _delete(client, reel.id).status_code == 200
-    assert _delete(client, reel.id).status_code == 404
+    assert _delete(client, reel.video_uid).status_code == 200
+    assert _delete(client, reel.video_uid).status_code == 404
 
 
 def test_missing_reel_404s_before_the_ownership_check(client, db, make_user):
@@ -95,7 +96,7 @@ def test_anonymous_cannot_delete(client, db, make_user, make_reel):
     owner = make_user("owner")
     reel = make_reel(owner)
 
-    response = _delete(client, reel.id)
+    response = _delete(client, reel.video_uid)
 
     assert response.status_code == 401
     assert db.query(models.Reel).filter(models.Reel.id == reel.id).first() is not None
@@ -122,7 +123,7 @@ def test_delete_reel_referenced_by_a_collaboration_request(
     db.refresh(request)
     client.login(owner)
 
-    response = _delete(client, reel.id)
+    response = _delete(client, reel.video_uid)
 
     assert response.status_code == 200, response.text
     db.expire_all()
@@ -151,7 +152,7 @@ def test_accepted_collaboration_request_keeps_its_status(client, db, make_user, 
     db.refresh(request)
     client.login(owner)
 
-    assert _delete(client, reel.id).status_code == 200
+    assert _delete(client, reel.video_uid).status_code == 200
 
     db.expire_all()
     refreshed = db.query(models.CreatorCollaborationRequest).get(request.id)
@@ -205,7 +206,7 @@ def test_delete_reel_with_every_related_record(client, db, make_user, make_reel)
     db.commit()
     client.login(owner)
 
-    response = _delete(client, reel.id)
+    response = _delete(client, reel.video_uid)
 
     assert response.status_code == 200, response.text
     db.expire_all()
@@ -229,7 +230,7 @@ def test_delete_reel_in_a_series(client, db, make_user, make_reel):
     db.commit()
     client.login(owner)
 
-    assert _delete(client, reel.id).status_code == 200
+    assert _delete(client, reel.video_uid).status_code == 200
 
     db.expire_all()
     assert db.query(models.SeriesReel).count() == 0
@@ -247,7 +248,7 @@ def test_audio_survives_its_source_reel(client, db, make_user, make_reel):
     db.refresh(audio)
     client.login(owner)
 
-    assert _delete(client, reel.id).status_code == 200
+    assert _delete(client, reel.video_uid).status_code == 200
 
     db.expire_all()
     refreshed = db.query(models.Audio).get(audio.id)
@@ -273,7 +274,7 @@ def test_saved_collection_entries_are_cleaned_up(client, db, make_user, make_ree
     db.commit()
     client.login(owner)
 
-    assert _delete(client, reel.id).status_code == 200
+    assert _delete(client, reel.video_uid).status_code == 200
 
     db.expire_all()
     assert db.query(models.SavedItem).count() == 0
@@ -307,7 +308,7 @@ def test_other_reels_are_untouched(client, db, make_user, make_reel):
     db.commit()
     client.login(owner)
 
-    assert _delete(client, doomed.id).status_code == 200
+    assert _delete(client, doomed.video_uid).status_code == 200
 
     db.expire_all()
     assert db.query(models.Reel).filter(models.Reel.id == keeper.id).count() == 1
@@ -343,7 +344,7 @@ def test_failed_delete_leaves_the_reel_intact(client, db, make_user, make_reel, 
         raise IntegrityError("simulated", None, Exception("FK still referenced"))
 
     monkeypatch.setattr(db, "commit", _boom)
-    response = _delete(client, reel.id)
+    response = _delete(client, reel.video_uid)
     monkeypatch.setattr(db, "commit", real_commit)
 
     assert response.status_code == 409
@@ -362,7 +363,7 @@ def test_media_files_are_removed(client, db, make_user, make_reel, monkeypatch):
     monkeypatch.setattr(content_routes, "delete_media_file", removed.append)
     client.login(owner)
 
-    assert _delete(client, reel.id).status_code == 200
+    assert _delete(client, reel.video_uid).status_code == 200
     assert removed == ["/static/reels/x.mp4", "/static/t.jpg"]
 
 
@@ -384,5 +385,5 @@ def test_media_files_are_kept_when_the_delete_fails(
     )
     client.login(owner)
 
-    assert _delete(client, reel.id).status_code == 409
+    assert _delete(client, reel.video_uid).status_code == 409
     assert removed == []

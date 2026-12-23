@@ -319,18 +319,18 @@ def test_global_hide_like_count_applies_to_existing_reels(client, make_user, mak
 
     client.login(fan)
     for r in (r1, r2):
-        d = client.get(f"/api/reels/{r.id}").json()
+        d = client.get(f"/api/reels/uid/{r.video_uid}").json()
         assert d["likes_count"] is None and d["like_count_hidden"] is True
         assert d["hide_like_count"] is False  # the per-reel switch itself is untouched
-        assert client.get(f"/api/reels/{r.id}/likes").status_code == 403
+        assert client.get(f"/api/reels/uid/{r.video_uid}/likes").status_code == 403
     assert all(i["likes_count"] is None for i in client.get("/api/reels/feed").json()["items"])
     assert all(i["likes_count"] is None for i in client.get(f"/api/users/{owner.id}/reels").json()["items"])
     liked = client.post("/api/likes", json={"target_type": "reel", "target_id": r1.id})
     assert liked.json()["likes_count"] is None
 
     client.login(owner)
-    assert client.get(f"/api/reels/{r1.id}").json()["likes_count"] == 1
-    assert client.get(f"/api/reels/{r1.id}/likes").status_code == 200
+    assert client.get(f"/api/reels/uid/{r1.video_uid}").json()["likes_count"] == 1
+    assert client.get(f"/api/reels/uid/{r1.video_uid}/likes").status_code == 200
 
 
 def test_global_hide_comments_applies_to_existing_reels(client, make_user, make_reel, db):
@@ -341,12 +341,12 @@ def test_global_hide_comments_applies_to_existing_reels(client, make_user, make_
     _settings(client, hide_comments=True)
     client.login(fan)
     for r in (r1, r2):
-        assert client.get(f"/api/reels/{r.id}/comments").status_code == 403
-        d = client.get(f"/api/reels/{r.id}").json()
+        assert client.get(f"/api/reels/uid/{r.video_uid}/comments").status_code == 403
+        d = client.get(f"/api/reels/uid/{r.video_uid}").json()
         assert d["comments_hidden"] is True and d["hide_comments"] is False
     assert client.get(f"/api/comments/{top.id}/replies").status_code == 403
     client.login(owner)
-    assert client.get(f"/api/reels/{r1.id}/comments").status_code == 200
+    assert client.get(f"/api/reels/uid/{r1.video_uid}/comments").status_code == 200
 
 
 def test_per_reel_settings_keep_working_when_global_is_off(client, make_user, make_reel, db):
@@ -355,17 +355,17 @@ def test_per_reel_settings_keep_working_when_global_is_off(client, make_user, ma
     _like(db, fan, models.LikeTargetType.reel, reel.id)
     _comment(db, fan, reel_id=reel.id)
     client.login(owner)
-    client.put(f"/api/videos/{reel.id}/engagement-settings",
+    client.put(f"/api/reel-tools/uid/{reel.video_uid}/engagement-settings",
                json={"hide_like_count": True, "hide_comments": True, "comments_enabled": False})
     client.login(fan)
-    d = client.get(f"/api/reels/{reel.id}").json()
+    d = client.get(f"/api/reels/uid/{reel.video_uid}").json()
     assert d["likes_count"] is None and d["like_count_hidden"] is True and d["comments_hidden"] is True
     assert (d["hide_like_count"], d["hide_comments"], d["comments_enabled"]) == (True, True, False)
-    assert client.get(f"/api/reels/{reel.id}/comments").status_code == 403
-    assert client.post(f"/api/reels/{reel.id}/comments", json={"content": "x"}).status_code == 403
+    assert client.get(f"/api/reels/uid/{reel.video_uid}/comments").status_code == 403
+    assert client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "x"}).status_code == 403
     # the owner's *other* reel is unaffected
-    assert client.get(f"/api/reels/{other.id}").json()["like_count_hidden"] is False
-    assert client.get(f"/api/reels/{other.id}/comments").status_code == 200
+    assert client.get(f"/api/reels/uid/{other.video_uid}").json()["like_count_hidden"] is False
+    assert client.get(f"/api/reels/uid/{other.video_uid}/comments").status_code == 200
 
 
 def test_per_reel_and_global_combine_with_or(client, make_user, make_reel, db):
@@ -373,28 +373,28 @@ def test_per_reel_and_global_combine_with_or(client, make_user, make_reel, db):
     reel = make_reel(owner)
     _like(db, fan, models.LikeTargetType.reel, reel.id)
     client.login(owner)
-    client.put(f"/api/videos/{reel.id}/engagement-settings", json={"hide_like_count": True})
+    client.put(f"/api/reel-tools/uid/{reel.video_uid}/engagement-settings", json={"hide_like_count": True})
     _settings(client, hide_like_count=True)
 
     client.login(owner)  # turn the GLOBAL one off: the per-reel one still hides
     _settings(client, hide_like_count=False)
     client.login(fan)
-    assert client.get(f"/api/reels/{reel.id}").json()["likes_count"] is None
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["likes_count"] is None
 
     client.login(owner)  # now per-reel off, global on: still hidden
-    client.put(f"/api/videos/{reel.id}/engagement-settings", json={"hide_like_count": False})
+    client.put(f"/api/reel-tools/uid/{reel.video_uid}/engagement-settings", json={"hide_like_count": False})
     _settings(client, hide_like_count=True)
     client.login(fan)
-    assert client.get(f"/api/reels/{reel.id}").json()["likes_count"] is None
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["likes_count"] is None
 
     client.login(owner)  # both off: visible
     _settings(client, hide_like_count=False)
     client.login(fan)
-    assert client.get(f"/api/reels/{reel.id}").json()["likes_count"] == 1
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["likes_count"] == 1
 
 
 def test_reel_flags_default_to_visible(client, make_user, make_reel):
-    d = client.get(f"/api/reels/{make_reel(make_user('o')).id}").json()
+    d = client.get(f"/api/reels/uid/{make_reel(make_user('o')).video_uid}").json()
     assert (d["like_count_hidden"], d["comments_hidden"]) == (False, False)
 
 
@@ -403,9 +403,9 @@ def test_global_settings_do_not_change_comments_enabled(client, make_user, make_
     reel = make_reel(owner)
     client.login(owner)
     _settings(client, hide_comments=True, hide_like_count=True)
-    assert client.get(f"/api/reels/{reel.id}").json()["comments_enabled"] is True
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["comments_enabled"] is True
     client.login(fan)
-    assert client.post(f"/api/reels/{reel.id}/comments", json={"content": "ok"}).status_code == 201
+    assert client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "ok"}).status_code == 201
 
 
 # ============================================================ 2. editor_state: posts
@@ -517,7 +517,7 @@ def test_create_reel_stores_and_returns_editor_state(client, make_user, fake_upl
     rid = r.json()["id"]
     assert db.get(models.Reel, rid).editor_state == EDITOR_STATE
     client.login(fan)
-    assert client.get(f"/api/reels/{rid}").json()["editor_state"] == EDITOR_STATE
+    assert client.get(f"/api/reels/uid/{r.json()['video_uid']}").json()["editor_state"] == EDITOR_STATE
     assert client.get("/api/reels/feed").json()["items"][0]["editor_state"] == EDITOR_STATE
 
 
@@ -548,14 +548,14 @@ def test_video_metadata_update_replaces_clears_and_preserves(client, make_user, 
     owner = make_user("owner")
     reel = make_reel(owner, editor_state={"old": 1})
     client.login(owner)
-    r = client.put(f"/api/videos/{reel.id}/metadata", json={"editor_state": EDITOR_STATE})
+    r = client.put(f"/api/videos/uid/{reel.video_uid}/metadata", json={"editor_state": EDITOR_STATE})
     assert r.status_code == 200 and r.json()["editor_state"] == EDITOR_STATE
 
-    r = client.put(f"/api/videos/{reel.id}/metadata", json={"title": "New title"})
+    r = client.put(f"/api/videos/uid/{reel.video_uid}/metadata", json={"title": "New title"})
     assert r.json()["title"] == "New title" and r.json()["editor_state"] == EDITOR_STATE
 
-    assert client.put(f"/api/videos/{reel.id}/metadata", json={"editor_state": {"x": 1}}).json()["editor_state"] == {"x": 1}
-    assert client.put(f"/api/videos/{reel.id}/metadata", json={"editor_state": None}).json()["editor_state"] is None
+    assert client.put(f"/api/videos/uid/{reel.video_uid}/metadata", json={"editor_state": {"x": 1}}).json()["editor_state"] == {"x": 1}
+    assert client.put(f"/api/videos/uid/{reel.video_uid}/metadata", json={"editor_state": None}).json()["editor_state"] is None
     db.refresh(reel)
     assert reel.editor_state is None
 
@@ -564,28 +564,28 @@ def test_video_metadata_editor_state_validation_and_owner_only(client, make_user
     owner, other = make_user("owner"), make_user("other")
     reel = make_reel(owner, editor_state={"keep": 1})
     client.login(owner)
-    assert client.put(f"/api/videos/{reel.id}/metadata", json={"editor_state": [1]}).status_code == 400
+    assert client.put(f"/api/videos/uid/{reel.video_uid}/metadata", json={"editor_state": [1]}).status_code == 400
     monkeypatch.setattr(editor_state_service, "MAX_EDITOR_STATE_BYTES", 100)
-    assert client.put(f"/api/videos/{reel.id}/metadata", json={"editor_state": {"b": "x" * 300}}).status_code == 413
+    assert client.put(f"/api/videos/uid/{reel.video_uid}/metadata", json={"editor_state": {"b": "x" * 300}}).status_code == 413
     client.login(other)
-    assert client.put(f"/api/videos/{reel.id}/metadata", json={"editor_state": {"h": 1}}).status_code == 403
+    assert client.put(f"/api/videos/uid/{reel.video_uid}/metadata", json={"editor_state": {"h": 1}}).status_code == 403
     client.login(owner)
-    assert client.get(f"/api/reels/{reel.id}").json()["editor_state"] == {"keep": 1}
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["editor_state"] == {"keep": 1}
 
 
 def test_other_reel_settings_do_not_wipe_editor_state(client, make_user, make_reel):
     owner = make_user("owner")
     reel = make_reel(owner, editor_state=EDITOR_STATE)
     client.login(owner)
-    assert client.put(f"/api/videos/{reel.id}/language", json={"language": "English"}).json()["video"]["editor_state"] == EDITOR_STATE
-    assert client.put(f"/api/videos/{reel.id}/visibility", json={"visibility": "public"}).json()["video"]["editor_state"] == EDITOR_STATE
-    assert client.get(f"/api/reels/{reel.id}").json()["editor_state"] == EDITOR_STATE
+    assert client.put(f"/api/reel-tools/uid/{reel.video_uid}/language", json={"language": "English"}).json()["video"]["editor_state"] == EDITOR_STATE
+    assert client.put(f"/api/videos/uid/{reel.video_uid}/visibility", json={"visibility": "public"}).json()["video"]["editor_state"] == EDITOR_STATE
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["editor_state"] == EDITOR_STATE
 
 
 def test_editor_state_default_null_for_existing_records(client, make_user, make_post, make_reel):
     u = make_user("u")
     assert client.get(f"/api/posts/{make_post(u).id}").json()["editor_state"] is None
-    assert client.get(f"/api/reels/{make_reel(u).id}").json()["editor_state"] is None
+    assert client.get(f"/api/reels/uid/{make_reel(u).video_uid}").json()["editor_state"] is None
 
 
 # ============================================================ regression + docs
@@ -729,7 +729,7 @@ def test_hidden_words_crud_and_filtering(client, db, make_user, make_post, make_
 
     client.login(troll)
     client.post(f"/api/posts/{post.id}/comments", json={"content": "SPOILERS: he dies"})
-    client.post(f"/api/reels/{reel.id}/comments", json={"content": "huge spoilers here"})
+    client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "huge spoilers here"})
     client.login(fan)
     client.post(f"/api/posts/{post.id}/comments", json={"content": "great shot"})
 
@@ -747,7 +747,7 @@ def test_hidden_words_crud_and_filtering(client, db, make_user, make_post, make_
         client.login(viewer)
         assert client.get(f"/api/posts/{post.id}/comments").json()["total"] == expected, viewer.username
     client.login(fan)
-    assert client.get(f"/api/reels/{reel.id}/comments").json()["total"] == 0
+    assert client.get(f"/api/reels/uid/{reel.video_uid}/comments").json()["total"] == 0
 
     client.login(owner)
     assert client.delete(f"/api/users/me/hidden-words/{w.json()['id']}").status_code == 200
@@ -923,20 +923,20 @@ def test_pattern_builder_edges():
 # Every comment API: posts, reels (id + uid), replies, videos (id + uid)
 # --------------------------------------------------------------------------
 
-def test_reel_comment_apis_by_id_and_uid(client, hw_accounts, make_reel):
+def test_reel_comment_apis_by_uid_only(client, hw_accounts, make_reel):
     owner, commenter, viewer = hw_accounts
     reel = make_reel(owner, video_uid=str(uuid.uuid4()))
     _save_words(client, owner, "spam")
     client.login(commenter)
-    client.post(f"/api/reels/{reel.id}/comments", json={"content": "SPAM spam"})
+    client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "SPAM spam"})
     client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "fine"})
     client.login(viewer)
-    assert _contents(client.get(f"/api/reels/{reel.id}/comments")) == ["fine"]
     assert _contents(client.get(f"/api/reels/uid/{reel.video_uid}/comments")) == ["fine"]
-    assert client.get(f"/api/reels/{reel.id}").json()["comments_count"] == 1
+    assert client.get(f"/api/reels/{reel.id}/comments").status_code == 404   # ID comment route removed
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["comments_count"] == 1
     assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["comments_count"] == 1
     client.login(commenter)
-    assert client.get(f"/api/reels/{reel.id}").json()["comments_count"] == 2
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["comments_count"] == 2
 
 
 def test_replies_and_replies_count(client, hw_accounts, make_post):
@@ -959,19 +959,19 @@ def test_replies_and_replies_count(client, hw_accounts, make_post):
     assert client.get(f"/api/posts/{post.id}/comments").json()["items"][0]["replies_count"] == 2
 
 
-def test_video_comment_apis_by_id_and_uid(client, hw_accounts, hw_make_video):
+def test_video_comment_apis_by_uid_only(client, hw_accounts, hw_make_video):
     owner, commenter, viewer = hw_accounts
     video = hw_make_video(owner)
     _save_words(client, owner, "fake")
     client.login(commenter)
-    client.post(f"/api/videos/{video.id}/comments", json={"content": "FAKE video"})
+    client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "FAKE video"})
     client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "so fake"})
     client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "great edit"})
 
     client.login(viewer)
-    by_id = client.get(f"/api/videos/{video.id}/comments").json()
     by_uid = client.get(f"/api/videos/uid/{video.video_uid}/comments").json()
-    assert by_id["total"] == by_uid["total"] == 1
+    assert by_uid["total"] == 1
+    assert client.get(f"/api/videos/{video.id}/comments").status_code == 404   # ID comment route removed
     assert [i["content"] for i in by_uid["items"]] == ["great edit"]
     client.login(owner)
     assert client.get(f"/api/videos/uid/{video.video_uid}/comments").json()["total"] == 1

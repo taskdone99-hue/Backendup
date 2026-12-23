@@ -31,7 +31,7 @@ def _record(db: Session, model, uid: str, user, *, allow_published: bool = False
     """Fetch an upload by its stored UID and enforce ownership/pre-publish state.
 
     `allow_published` is used for long videos (models.Video): they have no
-    separate published-ID settings API, so schedule / collaborators / cover /
+    separate published settings API (reels: /api/reel-tools/uid/{reel_uid}/...), so schedule / collaborators / cover /
     engagement settings keep working on these UID routes after publish."""
     row = db.query(model).filter(model.video_uid == uid).first()
 
@@ -47,7 +47,7 @@ def _record(db: Session, model, uid: str, user, *, allow_published: bool = False
     if row.upload_status == "PUBLISHED" and not allow_published:
         raise HTTPException(
             status_code=409,
-            detail="Upload is already published; use the published-ID settings API",
+            detail="Upload is already published; use the published-reel settings API (/api/reel-tools/uid/{reel_uid}/...)",
         )
 
     return row

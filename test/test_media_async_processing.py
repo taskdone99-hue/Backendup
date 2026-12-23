@@ -76,10 +76,11 @@ def test_reel_async_upload_returns_202_then_publishes(client, db, make_user, cli
     assert body["reel"]["caption"] == "hello" and body["reel"]["thumbnail_url"] is None
     assert body["media"]["video_url"] and _file(body["media"]["video_url"], media_root).is_file()
     reel_id = body["record_id"]
+    reel_uid = body["reel"]["video_uid"]
 
     # Hidden from other people while processing.
     client.login(viewer)
-    assert client.get(f"/api/reels/{reel_id}").status_code == 404
+    assert client.get(f"/api/reels/uid/{reel_uid}").status_code == 404
 
     assert run_jobs() == 1
     client.login(owner)
@@ -90,7 +91,7 @@ def test_reel_async_upload_returns_202_then_publishes(client, db, make_user, cli
     assert _file(status["media"]["thumbnail_url"], media_root).is_file()
 
     client.login(viewer)
-    reel = client.get(f"/api/reels/{reel_id}").json()
+    reel = client.get(f"/api/reels/uid/{reel_uid}").json()
     assert reel["thumbnail_url"] == status["media"]["thumbnail_url"]
 
 

@@ -75,7 +75,7 @@ def test_remix_backfills_audio_and_lists_under_remixes(client, db, make_user, ma
 
     client.login(remixer)
     resp = client.post(
-        f"/api/reels/{original.id}/audio-remix",
+        f"/api/reels/uid/{original.video_uid}/audio-remix",
         data={"title": "Test title", "caption": "my remix"},
         files={"file": ("remix.mp4", b"fake video bytes", "video/mp4")},
     )
@@ -86,7 +86,7 @@ def test_remix_backfills_audio_and_lists_under_remixes(client, db, make_user, ma
     db.refresh(original)
     assert original.audio_id == remix_body["audio"]["id"]
 
-    remixes = client.get(f"/api/reels/{original.id}/remixes")
+    remixes = client.get(f"/api/reels/uid/{original.video_uid}/remixes")
     assert remixes.status_code == 200, remixes.text
     ids = [r["id"] for r in remixes.json()["items"]]
     assert remix_body["id"] in ids
