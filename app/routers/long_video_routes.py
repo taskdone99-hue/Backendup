@@ -23,7 +23,8 @@ from app.services.media_service import (
 from types import SimpleNamespace
 
 from app.services import (
-    content_audio_service, editor_state_service, media_jobs, remix_rules, tag_service, video_render_service,
+    clip_service, content_audio_service, editor_filters, editor_state_service, media_jobs, remix_rules, tag_service,
+    video_render_service,
 )
 from app.services.engagement import shares_count
 from app.routers.media_job_routes import accepted_upload_response
@@ -50,7 +51,7 @@ class VideoCreate(BaseModel):
     audio_id: int | None = Field(default=None, gt=0)
     recording_duration_seconds: float | None = Field(default=None, ge=0, le=3600)
     timer_duration_seconds: float | None = Field(default=None, ge=0, le=60)
-    filter_id: str | None = Field(default=None, max_length=50)
+    filter_id: int | str | None = Field(default=None, description="Numeric id from GET /api/filters (editor_filters)")
     playback_speed: float | None = Field(default=None, gt=0, le=4)
     audio_start_seconds: float | None = Field(default=None, ge=0)
     tag_user_ids: list[int] = Field(default_factory=list)
@@ -86,7 +87,7 @@ class VideoUpdate(BaseModel):
     audio_id: int | None = Field(default=None, gt=0)
     recording_duration_seconds: float | None = Field(default=None, ge=0, le=3600)
     timer_duration_seconds: float | None = Field(default=None, ge=0, le=60)
-    filter_id: str | None = Field(default=None, max_length=50)
+    filter_id: int | str | None = Field(default=None, description="Numeric id from GET /api/filters (editor_filters)")
     playback_speed: float | None = Field(default=None, gt=0, le=4)
     audio_start_seconds: float | None = Field(default=None, ge=0)
     tag_user_ids: list[int] | None = None
@@ -134,6 +135,16 @@ def _validate_video_asset(url: str) -> tuple[Path, dict]:
     return path, metadata
 
 
+def _visible_comments_count(db: Session, row: models.Video, viewer_id: int | None) -> int:
+    """Comments + replies the viewer can see (Hidden Words / Restrict), the
+    same rule as GET /api/videos/uid/{video_uid}/comments."""
+    from app.services.privacy_service import filter_visible_comments
+    q = db.query(models.VideoComment).filter(models.VideoComment.video_id == row.id)
+    return filter_visible_comments(
+        db, q, row.user_id, viewer_id, models.VideoComment.content, models.VideoComment.user_id
+    ).count()
+
+
 def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = None) -> dict:
     owner = row.user
     save_count_hidden = bool(owner and owner.hide_saved_count and viewer_id != row.user_id)
@@ -174,6 +185,22 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
             if db is not None and not share_count_hidden else None
         ),
         "share_count_hidden": share_count_hidden,
+        # Live counts for the video screen (additive): they rise and fall with
+        # every like / unlike and comment / delete. Null when the creator
+        # hides like counts / comments, like share_count above.
+        "likes_count": (
+            db.query(models.VideoLike).filter(models.VideoLike.video_id == row.id).count()
+            if db is not None and not (owner and owner.hide_like_count and viewer_id != row.user_id) else None
+        ),
+        "is_liked": (
+            db.query(models.VideoLike.id).filter(models.VideoLike.video_id == row.id,
+                                                 models.VideoLike.user_id == viewer_id).first() is not None
+            if db is not None and viewer_id is not None else False
+        ),
+        "comments_count": (
+            _visible_comments_count(db, row, viewer_id)
+            if db is not None and not (owner and owner.hide_comments and viewer_id != row.user_id) else None
+        ),
         "saved_count": saves_count,
         "save_count_hidden": save_count_hidden,
         "like_count_hidden": bool(owner and owner.hide_like_count and viewer_id != row.user_id),
@@ -245,7 +272,12 @@ def _owned_by_uid(db: Session, video_uid: str, user: models.User) -> models.Vide
 
 @router.post("", status_code=status.HTTP_201_CREATED)
 def create_video(
-    file: UploadFile = File(..., description="Upload a horizontal video up to 7 minutes (MP4 recommended)"),
+    file: UploadFile | None = File(default=None, description="Upload a horizontal video up to 7 minutes (MP4 recommended). "
+                                   "Required unless `clips` is sent."),
+    clips: list[UploadFile] | None = File(
+        default=None, description="Multi-clip editor: 2-10 video files joined in this order (instead of `file`). "
+        "The joined video must be horizontal and up to 7 minutes."),
+    clip_settings: str | None = Form(default=None, description=clip_service.CLIP_SETTINGS_DESCRIPTION),
     title: str = Form(..., min_length=1, max_length=150),
     description: str | None = Form(default=None, max_length=5000),
     thumbnail: UploadFile | None = File(default=None, description="Optional custom thumbnail; generated automatically if omitted"),
@@ -259,7 +291,7 @@ def create_video(
     audio_id: int | None = Form(default=None, gt=0),
     recording_duration_seconds: float | None = Form(default=None, ge=0, le=3600),
     timer_duration_seconds: float | None = Form(default=None, ge=0, le=60),
-    filter_id: str | None = Form(default=None, max_length=50),
+    filter_id: str | None = Form(default=None, max_length=50, description="Numeric id from GET /api/filters (editor_filters)"),
     playback_speed: float | None = Form(default=None, gt=0, le=4),
     audio_start_seconds: float | None = Form(default=None, ge=0),
     tag_user_ids: str | None = Form(default=None, description="JSON array or comma-separated user IDs"),
@@ -288,6 +320,7 @@ def create_video(
     clean_title = title.strip()
     if not clean_title:
         raise HTTPException(status_code=422, detail="title is required")
+    file, clip_files, clip_specs = clip_service.pick_upload(file, clips, clip_settings)
 
     parsed_tags: list[str] = []
     if tags:
@@ -305,6 +338,7 @@ def create_video(
         raise HTTPException(status_code=422, detail="A maximum of 30 tags is allowed")
 
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
+    filter_id = editor_filters.require_valid(filter_id)   # 400 on unknown ids, before the file is saved
     _check_audio(db, audio_id, current_user)  # before the file is saved
     if audio_start_seconds is not None:
         if audio_id is None:
@@ -341,11 +375,19 @@ def create_video(
     video_url = None
     thumbnail_url = None
     try:
-        video_url, kind = save_upload_file(
-            file, "videos", allow_video=True, max_video_bytes=VIDEO_MAX_BYTES
-        )
-        if kind != "video":
-            raise HTTPException(status_code=400, detail="File must be a video")
+        if clip_files:
+            # Multi-clip editor: one joined source file, then the usual checks
+            joined = clip_service.store_and_join(clip_files, clip_specs, "videos",
+                                                 max_total_seconds=VIDEO_MAX_SECONDS, max_video_bytes=VIDEO_MAX_BYTES)
+            video_url = joined["video_url"]
+            parsed_editor_state = editor_state_service.check_object(
+                clip_service.state_with_clips(parsed_editor_state, joined))
+        else:
+            video_url, kind = save_upload_file(
+                file, "videos", allow_video=True, max_video_bytes=VIDEO_MAX_BYTES
+            )
+            if kind != "video":
+                raise HTTPException(status_code=400, detail="File must be a video")
 
         custom_thumbnail = bool(thumbnail is not None and thumbnail.filename)
         if process_async:
@@ -370,7 +412,8 @@ def create_video(
             description=description.strip() if description else None,
             video_url=video_url,
             thumbnail_url=thumbnail_url,
-            mime_type=file.content_type or mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+            mime_type=("video/mp4" if clip_files else file.content_type)
+            or mimetypes.guess_type(path.name)[0] or "application/octet-stream",
             file_size=path.stat().st_size,
             duration_seconds=metadata["duration_seconds"],
             width=metadata["width"],
@@ -494,7 +537,10 @@ def get_video(
     current_user: models.User = Depends(get_current_user),
 ):
     row = db.query(models.Video).filter(models.Video.id == video_id).first()
-    if not can_view_video(row, current_user.id):
+    # Same rule as GET /api/videos/uid/{video_uid}: blocked / private account
+    # not followed -> 404 too (by numeric id the block was not checked).
+    from app.routers.chat_routes import _video_visible_to
+    if row is None or not _video_visible_to(db, row, current_user.id):
         raise HTTPException(status_code=404, detail="Video not found")
     return _out(row, db, current_user.id)
 
@@ -509,6 +555,8 @@ def update_video_by_uid(
 ):
     row = _owned_by_uid(db, video_uid, current_user)
     updates = payload.model_dump(exclude_unset=True)
+    if "filter_id" in updates:
+        updates["filter_id"] = editor_filters.require_valid(updates["filter_id"])   # 400 on unknown ids
     if "audio_id" in updates:
         _check_audio(db, updates["audio_id"], current_user, row.audio_id)
     coordinates = updates.pop("location_coordinates", None)
@@ -546,6 +594,8 @@ def update_video(
 ):
     row = _owned(db, video_id, current_user)
     updates = payload.model_dump(exclude_unset=True)
+    if "filter_id" in updates:
+        updates["filter_id"] = editor_filters.require_valid(updates["filter_id"])   # 400 on unknown ids
     if "audio_id" in updates:
         _check_audio(db, updates["audio_id"], current_user, row.audio_id)
     coordinates = updates.pop("location_coordinates", None)
