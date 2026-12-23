@@ -44,7 +44,7 @@ from sqlalchemy.orm import Session
 
 from app.services.video_settings_service import normalize_age_restriction
 from app import models, schemas
-from app.auth import get_current_user
+from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.services.media_service import delete_media_file, generate_video_thumbnail, save_upload_file, STATIC_ROOT, _public_url
 from app.services.location_service import find_or_create_location
@@ -1263,9 +1263,31 @@ def upload_reel_captions_by_uid(
 
 @router.get("/uid/{reel_uid}/captions", response_model=schemas.ReelCaptionTracksResponse)
 def list_reel_captions_by_uid(
-    reel_uid: str, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
+    reel_uid: str, db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
 ):
-    return list_reel_captions(_reel_id_for_uid(db, reel_uid, current_user), db, current_user)
+    """Subtitle tracks of a reel / remix, for the player. Anyone who can watch
+    the reel can list them (it used to be owner-only, so viewers could never
+    display captions); same rules as opening the reel: unknown UID 404,
+    blocked 404, private account not followed 403, private / scheduled reel
+    404. Adding, replacing and deleting tracks stay owner-only."""
+    from app.routers.content_routes import _require_author_visible
+    from app.services.video_settings_service import require_reel_viewable
+
+    reel = db.query(models.Reel).filter(models.Reel.video_uid == reel_uid).first()
+    if reel is None:
+        raise HTTPException(status_code=404, detail="Video not found")
+    viewer_id = current_user.id if current_user else None
+    if viewer_id != reel.user_id:
+        _require_author_visible(db, reel.user, viewer_id)
+        require_reel_viewable(db, reel, viewer_id)
+    items = (
+        db.query(models.ReelCaptionTrack)
+        .filter(models.ReelCaptionTrack.reel_id == reel.id)
+        .order_by(models.ReelCaptionTrack.language.asc())
+        .all()
+    )
+    return schemas.ReelCaptionTracksResponse(items=items)
 
 
 @router.delete("/uid/{reel_uid}/captions/{caption_id}", status_code=status.HTTP_204_NO_CONTENT)

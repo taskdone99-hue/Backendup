@@ -29,16 +29,21 @@ def _video(db: Session, video_id: int):
         raise HTTPException(404, "Video not found")
     return row
 
-def _comment_dict(row: models.VideoComment, user: models.User | None = None, video_uid: str | None = None) -> dict:
-    """Single JSON shape for every video-comment response (id- and uid-based)."""
+def _comment_dict(row: models.VideoComment, user: models.User | None = None, video_uid: str | None = None,
+                  replies_count: int = 0) -> dict:
+    """Single JSON shape for every video-comment response (id- and uid-based).
+    `parent_id` is null for a top-level comment; `replies_count` counts the
+    replies the viewer can see (always 0 on a reply)."""
     out = {
         "id": row.id,
         "video_id": row.video_id,
         "user_id": row.user_id,
+        "parent_id": row.parent_id,
         "content": row.content,
         "media_url": row.media_url,
         "media_type": row.media_type,
         "created_at": row.created_at,
+        "replies_count": replies_count,
     }
     if video_uid is not None:
         out["video_uid"] = video_uid
@@ -46,44 +51,23 @@ def _comment_dict(row: models.VideoComment, user: models.User | None = None, vid
         out["user"] = schemas.UserSummaryOut.model_validate(user).model_dump()
     return out
 
-@router.post("/api/videos/{video_id}/comments", status_code=201)
-async def create_video_comment(video_id: int, payload: VideoCommentIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    # Same access rules as the uid route: hidden / private / blocked -> 404,
-    # and the owner's comment audience + blocked commenters apply.
-    video = _check_video_for_comments(db, db.get(models.Video, video_id), user.id)
-    _require_video_comments_open(video)
-    _enforce_owner_comment_settings(db, video.user_id, user.id)
-    row = models.VideoComment(video_id=video_id, user_id=user.id, content=payload.content.strip())
-    if not row.content:
-        raise HTTPException(400, "Comment cannot be empty")
-    db.add(row); db.commit(); db.refresh(row)
-    await comment_automation_service.on_video_comment_created(db, row)
-    db.refresh(row)
-    return _comment_dict(row)
-
-@router.get("/api/videos/{video_id}/comments")
-def list_video_comments(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    video = _check_video_for_comments(db, db.get(models.Video, video_id), user.id)
-    q = _visible_video_comments(db, video, user.id)
-    total = q.count()
-    rows = q.order_by(models.VideoComment.created_at.desc(), models.VideoComment.id.desc()).offset(offset).limit(limit).all()
-    return {"total": total, "limit": limit, "offset": offset, "items": [_comment_dict(r) for r in rows]}
-
-@router.delete("/api/videos/{video_id}/comments/{comment_id}")
-def delete_video_comment(video_id: int, comment_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    row = db.query(models.VideoComment).filter_by(id=comment_id, video_id=video_id).first()
-    if row is None: raise HTTPException(404, "Comment not found")
-    video = _video(db, video_id)
-    if row.user_id != user.id and video.user_id != user.id: raise HTTPException(403, "Not allowed to delete this comment")
-    _delete_video_comment_row(db, row)
-    return {"message": "Comment deleted"}
-
 
 def _delete_video_comment_row(db: Session, row: models.VideoComment) -> None:
-    media_url = row.media_url
+    """Delete a comment; a top-level comment takes its replies with it.
+    Replies are deleted first, in their own statement: parent_id is a
+    self-referencing column and MySQL/InnoDB checks it row by row, so a
+    parent must never be removed before its replies."""
+    replies = []
+    if row.parent_id is None:
+        replies = db.query(models.VideoComment).filter(models.VideoComment.parent_id == row.id).all()
+    media_urls = [r.media_url for r in replies if r.media_url] + ([row.media_url] if row.media_url else [])
+    if replies:
+        db.query(models.VideoComment).filter(models.VideoComment.parent_id == row.id).delete(
+            synchronize_session=False
+        )
     db.delete(row); db.commit()
-    if media_url:
-        delete_media_file(media_url)  # photo/GIF comment: remove the file too
+    for url in media_urls:
+        delete_media_file(url)  # photo/GIF comments: remove the files too
 
 # ==========================================================================
 # UID-based video comments — same behaviour as /api/reels/uid/{reel_uid}/comments
@@ -139,8 +123,9 @@ def delete_video_comment_by_uid(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    """Delete a video comment. Allowed for the comment's author and for the
-    video's owner (moderation). Photo/GIF comments also lose their file."""
+    """Delete a video comment or reply. Allowed for the comment's author and
+    for the video's owner (moderation). Deleting a top-level comment also
+    deletes its replies. Photo/GIF comments also lose their file."""
     video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
     if video is None:
         raise HTTPException(404, "Video not found")
@@ -153,12 +138,38 @@ def delete_video_comment_by_uid(
     return {"message": "Comment deleted", "comment_id": comment_id, "video_uid": video_uid}
 
 
-def _visible_video_comments(db: Session, video: models.Video, viewer_id: int | None):
-    """Hidden Words + Restrict, shared with post / reel comments."""
+def _visible_video_comments(db: Session, video: models.Video, viewer_id: int | None, parent_id: int | None = None):
+    """Hidden Words + Restrict, shared with post / reel comments. Top-level
+    comments when parent_id is None, otherwise the replies to parent_id."""
     q = db.query(models.VideoComment).filter(models.VideoComment.video_id == video.id)
+    if parent_id is None:
+        q = q.filter(models.VideoComment.parent_id.is_(None))
+    else:
+        q = q.filter(models.VideoComment.parent_id == parent_id)
     return filter_visible_comments(
         db, q, video.user_id, viewer_id, models.VideoComment.content, models.VideoComment.user_id
     )
+
+
+def _visible_reply_counts(db: Session, video: models.Video, viewer_id: int | None, parent_ids: list[int]) -> dict[int, int]:
+    """replies_count per top-level comment, with the same visibility rules as
+    GET .../replies, so the count and the replies list always agree."""
+    if not parent_ids:
+        return {}
+    from sqlalchemy import func
+    q = db.query(models.VideoComment.parent_id, func.count(models.VideoComment.id)).filter(
+        models.VideoComment.video_id == video.id, models.VideoComment.parent_id.in_(parent_ids)
+    )
+    q = filter_visible_comments(
+        db, q, video.user_id, viewer_id, models.VideoComment.content, models.VideoComment.user_id
+    )
+    return dict(q.group_by(models.VideoComment.parent_id).all())
+
+
+def _require_video_comments_visible(db: Session, video: models.Video, viewer_id: int | None) -> None:
+    owner = db.query(models.User).filter(models.User.id == video.user_id).first()
+    if owner is not None and owner.hide_comments and viewer_id != video.user_id:
+        raise HTTPException(403, "Comments are hidden on this video")
 
 
 @router.get("/api/videos/uid/{video_uid}/comments")
@@ -169,16 +180,82 @@ def list_video_comments_by_uid(
     db: Session = Depends(get_db),
     user: models.User | None = Depends(get_current_user_optional),
 ):
+    """Top-level comments (replies are listed by GET .../{comment_id}/replies
+    and counted in each item's replies_count)."""
     viewer_id = user.id if user else None
     video = _video_for_comments(db, video_uid, viewer_id)
-    owner = db.query(models.User).filter(models.User.id == video.user_id).first()
-    if owner is not None and owner.hide_comments and viewer_id != video.user_id:
-        raise HTTPException(403, "Comments are hidden on this video")
+    _require_video_comments_visible(db, video, viewer_id)
 
     q = _visible_video_comments(db, video, viewer_id)
     total = q.count()
     rows = (
         q.order_by(models.VideoComment.created_at.desc(), models.VideoComment.id.desc())
+        .offset(offset).limit(limit).all()
+    )
+    users = {
+        u.id: u for u in db.query(models.User).filter(models.User.id.in_({r.user_id for r in rows})).all()
+    } if rows else {}
+    counts = _visible_reply_counts(db, video, viewer_id, [r.id for r in rows])
+    return {
+        "total": total, "limit": limit, "offset": offset,
+        "items": [_comment_dict(r, users.get(r.user_id), video_uid, counts.get(r.id, 0)) for r in rows],
+    }
+
+
+# --------------------------------------------------------------------------
+# Replies — one level deep, same rules as post / reel comment replies.
+#   POST /api/videos/uid/{video_uid}/comments/{comment_id}/reply
+#   GET  /api/videos/uid/{video_uid}/comments/{comment_id}/replies
+# Delete a reply with DELETE /api/videos/uid/{video_uid}/comments/{comment_id}.
+# --------------------------------------------------------------------------
+
+def _video_comment_or_404(db: Session, video: models.Video, comment_id: int) -> models.VideoComment:
+    row = db.query(models.VideoComment).filter_by(id=comment_id, video_id=video.id).first()
+    if row is None:
+        raise HTTPException(404, "Comment not found")
+    return row
+
+
+@router.post("/api/videos/uid/{video_uid}/comments/{comment_id}/reply", status_code=201)
+def reply_to_video_comment(
+    video_uid: str,
+    comment_id: int,
+    payload: schemas.CommentCreate,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Reply to a top-level comment of a long video (`{"content": "..."}`,
+    1–2200 chars). Same checks as commenting on the video: login, video
+    visible (404), comments on (403), owner's comment audience (403)."""
+    video = _video_for_comments(db, video_uid, user.id)
+    _require_video_comments_open(video)
+    _enforce_owner_comment_settings(db, video.user_id, user.id)
+    parent = _video_comment_or_404(db, video, comment_id)
+    if parent.parent_id is not None:
+        raise HTTPException(400, "Replies can only be made to top-level comments")
+    row = models.VideoComment(video_id=video.id, user_id=user.id, parent_id=parent.id, content=payload.content)
+    db.add(row); db.commit(); db.refresh(row)
+    return _comment_dict(row, user, video_uid)
+
+
+@router.get("/api/videos/uid/{video_uid}/comments/{comment_id}/replies")
+def list_video_comment_replies(
+    video_uid: str,
+    comment_id: int,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    user: models.User | None = Depends(get_current_user_optional),
+):
+    """Replies to one comment, oldest first: `{total, limit, offset, items}`."""
+    viewer_id = user.id if user else None
+    video = _video_for_comments(db, video_uid, viewer_id)
+    _require_video_comments_visible(db, video, viewer_id)
+    parent = _video_comment_or_404(db, video, comment_id)
+    q = _visible_video_comments(db, video, viewer_id, parent_id=parent.id)
+    total = q.count()
+    rows = (
+        q.order_by(models.VideoComment.created_at.asc(), models.VideoComment.id.asc())
         .offset(offset).limit(limit).all()
     )
     users = {
@@ -231,7 +308,10 @@ async def create_video_media_comment_by_uid(
 
 @router.post("/api/videos/{video_id}/like")
 def like_video(video_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    if not can_view_video(_video(db, video_id), user.id):
+    # Same access rule as opening the video: a blocked user (either way) or a
+    # non-follower of a private account can't like it (blocks were not checked).
+    from app.routers.chat_routes import _video_visible_to
+    if not _video_visible_to(db, _video(db, video_id), user.id):
         raise HTTPException(404, "Video not found")
     row = db.query(models.VideoLike).filter_by(video_id=video_id, user_id=user.id).first()
     if row is None:
@@ -249,7 +329,8 @@ def unlike_video(video_id: int, db: Session = Depends(get_db), user: models.User
 
 @router.get("/api/videos/{video_id}/likes")
 def list_video_likes(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    if not can_view_video(_video(db, video_id), user.id):
+    from app.routers.chat_routes import _video_visible_to
+    if not _video_visible_to(db, _video(db, video_id), user.id):
         raise HTTPException(404, "Video not found")
     q = db.query(models.VideoLike).filter_by(video_id=video_id)
     total = q.count()

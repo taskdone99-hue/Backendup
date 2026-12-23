@@ -355,3 +355,56 @@ def test_reel_and_post_timestamps_are_timezone_aware(client, db, make_user, make
     value = client.get(f"/api/reels/uid/{reel.video_uid}").json()["created_at"]
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
     assert parsed.utcoffset() is not None and parsed.utcoffset().total_seconds() == 0, value
+
+
+# ---------------------------------------------------------------- long-video counts and blocks (23 Dec)
+
+def test_long_video_detail_counts_follow_likes_and_comments(client, db, make_user):
+    owner, fan, other = make_user("lc_owner"), make_user("lc_fan"), make_user("lc_other")
+    video = _video(db, owner)
+    client.login(fan)
+    d = client.get(f"/api/videos/{video.id}").json()
+    assert (d["likes_count"], d["is_liked"], d["comments_count"]) == (0, False, 0)
+    assert client.post(f"/api/videos/{video.id}/like").json()["likes_count"] == 1
+    client.login(other)
+    client.post(f"/api/videos/{video.id}/like")
+    c1 = client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "one"}).json()
+    client.post(f"/api/videos/uid/{video.video_uid}/comments/{c1['id']}/reply", json={"content": "reply"})
+    c2 = client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "two"}).json()
+    client.login(fan)
+    d = client.get(f"/api/videos/{video.id}").json()
+    assert (d["likes_count"], d["is_liked"], d["comments_count"]) == (2, True, 3)
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["comments_count"] == 3   # same by UID
+    assert client.delete(f"/api/videos/{video.id}/like").json()["likes_count"] == 1
+    client.login(other)
+    assert client.delete(f"/api/videos/uid/{video.video_uid}/comments/{c1['id']}").status_code == 200   # + its reply
+    client.login(fan)
+    d = client.get(f"/api/videos/{video.id}").json()
+    assert (d["likes_count"], d["is_liked"], d["comments_count"]) == (1, False, 1)
+    client.login(other)
+    client.delete(f"/api/videos/uid/{video.video_uid}/comments/{c2['id']}")
+    assert client.get(f"/api/videos/{video.id}").json()["comments_count"] == 0
+    assert db.query(models.VideoComment).filter_by(video_id=video.id).count() == 0
+
+    owner.hide_like_count = True
+    owner.hide_comments = True
+    db.commit()
+    d = client.get(f"/api/videos/{video.id}").json()
+    assert d["likes_count"] is None and d["comments_count"] is None
+    client.login(owner)
+    d = client.get(f"/api/videos/{video.id}").json()
+    assert d["likes_count"] == 1 and d["comments_count"] == 0     # the owner always sees them
+
+
+def test_blocked_user_cannot_like_or_open_a_video_by_id(client, db, make_user):
+    owner, blocked = make_user("bl_owner"), make_user("bl_user")
+    db.add(models.UserBlock(blocker_id=owner.id, blocked_id=blocked.id))
+    db.commit()
+    video = _video(db, owner)
+    client.login(blocked)
+    assert client.get(f"/api/videos/{video.id}").status_code == 404
+    assert client.get(f"/api/videos/uid/{video.video_uid}").status_code == 404
+    assert client.post(f"/api/videos/{video.id}/like").status_code == 404
+    assert client.get(f"/api/videos/{video.id}/likes").status_code == 404
+    assert db.query(models.VideoLike).filter_by(video_id=video.id).count() == 0
+

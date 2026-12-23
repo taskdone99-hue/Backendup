@@ -2,9 +2,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+
 from fastapi import HTTPException, status
 
-from app.schemas import EditorFilterOut, EditorFilterPreview, EditorFilterFfmpeg
+from app.schemas import (
+    EditorFilterOut,
+    EditorFilterPreview,
+    EditorFilterFfmpeg,
+)
 
 
 @dataclass(frozen=True)
@@ -17,6 +22,10 @@ class EditorFilter:
     ffmpeg_filter: str
     supports_intensity: bool = True
     aliases: tuple[str, ...] = ()
+
+    def chain(self, intensity: float = 1.0) -> str | None:
+        """Return this filter's FFmpeg chain."""
+        return chain(self.id, intensity)
 
 
 CATALOG: tuple[EditorFilter, ...] = (
@@ -58,7 +67,18 @@ CATALOG: tuple[EditorFilter, ...] = (
         supports_intensity=False,
         aliases=("none", "off"),
     ),
+    EditorFilter(
+        id=11,
+        key="bw",
+        name="Black & White",
+        description="Black and white monochrome effect.",
+        css_filter="grayscale(1)",
+        ffmpeg_filter="hue=s=0",
+        supports_intensity=True,
+        aliases=("black_and_white", "black-and-white", "black and white"),
+    ),
 )
+
 
 _BY_ID = {str(item.id): item for item in CATALOG}
 _BY_KEY = {item.key: item for item in CATALOG}
@@ -68,6 +88,10 @@ _BY_ALIAS = {
     for item in CATALOG
     for alias in item.aliases
 }
+
+# Backward-compatible exports.
+FILTERS = CATALOG
+BY_ID = {item.id: item for item in CATALOG}
 
 
 def lookup(value: object) -> EditorFilter | None:
@@ -122,7 +146,6 @@ def chain(name: object, intensity: float = 1.0) -> str | None:
     if amount == 1:
         return entry.ffmpeg_filter
 
-    # Blend the filter strength with the original image.
     if entry.key == "warm":
         saturation = 1.0 + (0.15 * amount)
         red = 1.0 + (0.04 * amount)
@@ -131,6 +154,10 @@ def chain(name: object, intensity: float = 1.0) -> str | None:
             f"eq=saturation={saturation:.4f}:"
             f"gamma_r={red:.4f}:gamma_b={blue:.4f}"
         )
+
+    if entry.key == "bw":
+        saturation = 1.0 - amount
+        return f"hue=s={saturation:.4f}"
 
     if entry.key == "neon":
         saturation = 1.0 + (0.8 * amount)
@@ -155,8 +182,9 @@ def list_filters() -> list[EditorFilterOut]:
             ffmpeg=EditorFilterFfmpeg(
                 filter=item.ffmpeg_filter,
                 supports_intensity=item.supports_intensity,
-                intensity_range=[0.0, 1.0]
-                if item.supports_intensity else None,
+                intensity_range=(
+                    [0.0, 1.0] if item.supports_intensity else None
+                ),
             ),
         )
         for item in CATALOG

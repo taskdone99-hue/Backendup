@@ -611,12 +611,22 @@ class PaginatedReelsResponse(BaseModel):
 # ---- Watch tracking (reel watch-time) ----
 
 class WatchStartRequest(BaseModel):
-    reel_id: int = Field(..., gt=0)
+    # Reels are addressed by their video_uid; the numeric reel_id is still
+    # accepted for older app builds. Exactly one of the two is required.
+    reel_uid: str | None = Field(default=None, min_length=1, max_length=36)
+    reel_id: int | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def _one_reel(self) -> "WatchStartRequest":
+        if (self.reel_uid is None) == (self.reel_id is None):
+            raise ValueError("Send reel_uid (or the legacy reel_id)")
+        return self
 
 
 class WatchStartResponse(BaseModel):
     session_id: int
     reel_id: int
+    reel_uid: str | None = None
     started_at: datetime
 
 
@@ -631,6 +641,7 @@ class WatchEndRequest(BaseModel):
 class WatchEndResponse(BaseModel):
     session_id: int
     reel_id: int
+    reel_uid: str | None = None
     watch_seconds: int
     counted: bool  # False when under the "ignore short sessions" floor
 
@@ -1478,6 +1489,22 @@ class PaginatedReelDetailResponse(BaseModel):
     limit: int
     offset: int
     items: list[ReelDetailOut]
+
+
+class UserReelOut(ReelDetailOut):
+    """Item of GET /api/users/{user_id}/reels: the reel detail with its UID
+    returned as `reel_uid` (same value) instead of `video_uid`. Every other
+    field — numeric `id` included — is unchanged, and other reel / remix /
+    long-video endpoints keep `video_uid`."""
+    video_uid: str | None = Field(default=None, exclude=True)
+    reel_uid: str | None = None
+
+
+class PaginatedUserReelResponse(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[UserReelOut]
 
 
 # ---- Tag controls, tagged feed, pending tags ----
@@ -3264,7 +3291,10 @@ class CreatorEarningsSummaryOut(BaseModel):
 class CreatorCollaborationCreate(BaseModel):
     partner_user_id: int = Field(..., gt=0)
     # Optional: propose collaborating on a reel you already own. If set, the
-    # reel must belong to the requester.
+    # reel must belong to the requester. Reels are addressed by their
+    # video_uid (`reel_uid`); the numeric `reel_id` is still accepted for
+    # older app builds. Send at most one of the two.
+    reel_uid: str | None = Field(default=None, min_length=1, max_length=36)
     reel_id: int | None = Field(default=None, gt=0)
     message: str | None = Field(default=None, max_length=500)
     proposed_revenue_share_percentage: int | None = Field(default=None, ge=0, le=100)
@@ -3277,12 +3307,19 @@ class CreatorCollaborationCreate(BaseModel):
     def strip_message(cls, v: str | None) -> str | None:
         return v.strip() if v is not None else v
 
+    @model_validator(mode="after")
+    def _one_reel(self) -> "CreatorCollaborationCreate":
+        if self.reel_uid is not None and self.reel_id is not None:
+            raise ValueError("Send reel_uid or reel_id, not both")
+        return self
+
 
 class CreatorCollaborationOut(BaseModel):
     id: int
     requester: UserSummaryOut
     partner: UserSummaryOut
     reel_id: int | None
+    reel_uid: str | None = None
     message: str | None
     proposed_revenue_share_percentage: int | None
     proposed_amount_cents: int | None
@@ -4252,7 +4289,9 @@ class _CommentDMFlowFields(BaseModel):
     name: str | None = Field(default=None, max_length=100)
     content_type: Literal["post", "reel", "video"] | None = Field(
         default=None, description="Scope to one post/reel/video; omit both for all your content")
-    content_id: int | None = Field(default=None, gt=0)
+    content_id: int | None = Field(default=None, gt=0, description="post: the numeric post id")
+    content_uid: str | None = Field(default=None, min_length=1, max_length=36,
+                                    description="reel / video: the video_uid (reels are addressed by UID)")
     reply_enabled: bool | None = Field(default=None, description="Step 1: post a public reply under the comment")
     reply_message: str | None = Field(default=None, max_length=140, examples=["Check your DMs!"])
     keywords: list[str] | None = Field(default=None, examples=[["LINK", "GUIDE"]])
@@ -4301,9 +4340,19 @@ class _CommentDMFlowFields(BaseModel):
 
     @model_validator(mode="after")
     def _scope(self):
-        sent = {"content_type", "content_id"} & self.model_fields_set
-        if sent and (len(sent) == 1 or (self.content_type is None) != (self.content_id is None)):
+        sent = {"content_type", "content_id", "content_uid"} & self.model_fields_set
+        if not sent:
+            return self
+        if "content_type" not in sent:
             raise ValueError("content_type and content_id must be sent together")
+        given = [v for v in (self.content_id, self.content_uid) if v is not None]
+        if self.content_type is None:
+            if given:
+                raise ValueError("content_type and content_id must be sent together")
+        elif len(given) != 1:
+            raise ValueError("Send content_type with content_id (post) or content_uid (reel / video)")
+        elif self.content_uid is not None and self.content_type == "post":
+            raise ValueError("Posts are addressed by their numeric content_id, not content_uid")
         return self
 
 
@@ -4324,6 +4373,7 @@ class CommentDMFlowAutomationOut(BaseModel):
     is_live: bool
     content_type: str | None
     content_id: int | None
+    content_uid: str | None = None  # reel / video: its video_uid
     reply_enabled: bool
     reply_message: str | None
     keywords: list[str]

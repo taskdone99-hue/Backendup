@@ -114,20 +114,26 @@ def _seed_comment(db, kind, cid, author):
     return c.id
 
 
+def _base(kind, cid, uid):
+    """Surviving comment routes: posts by numeric id, reels by UID."""
+    return f"/api/posts/{cid}/comments" if kind == "post" else f"/api/reels/uid/{uid}/comments"
+
+
 def _all_actions(client, kind, cid, uid, comment_id):
     """status codes of every comment action a viewer can try on the content."""
-    return {
-        "create_id": client.post(f"/api/{kind}s/{cid}/comments", json={"content": "x"}).status_code,
-        "create_uid": client.post(f"/api/{kind}s/uid/{uid}/comments", json={"content": "x"}).status_code,
-        "create_global": client.post(f"/api/comments/{kind}/uid/{uid}", json={"content": "x"}).status_code,
-        "photo": client.post(f"/api/{kind}s/{cid}/comments/media", data={"caption": ""},
+    base = _base(kind, cid, uid)
+    got = {
+        "create": client.post(base, json={"content": "x"}).status_code,
+        "photo": client.post(f"{base}/media", data={"caption": ""},
                              files={"media": ("a.png", io.BytesIO(b"\x89PNG\r\n\x1a\n" + b"0" * 64), "image/png")}).status_code,
-        "list_id": client.get(f"/api/{kind}s/{cid}/comments").status_code,
-        "list_uid": client.get(f"/api/{kind}s/uid/{uid}/comments").status_code,
+        "list": client.get(base).status_code,
         "reply": client.post(f"/api/comments/{comment_id}/reply", json={"content": "x"}).status_code,
         "like": client.post(f"/api/comments/{comment_id}/like").status_code,
         "replies": client.get(f"/api/comments/{comment_id}/replies").status_code,
     }
+    if kind == "reel":  # the global API covers reels and long videos only
+        got["create_global"] = client.post(f"/api/comments/reel/uid/{uid}", json={"content": "x"}).status_code
+    return got
 
 
 @pytest.mark.parametrize("kind", ["post", "reel"])
@@ -143,15 +149,15 @@ def test_private_account_comments_need_a_follow(client, db, make_user, make_post
     assert db.query(models.Comment).filter_by(**{f"{kind}_id": cid}).count() == 1
     assert db.query(models.Like).filter_by(target_id=comment_id).count() == 0
     client.login(None)
-    assert client.get(f"/api/{kind}s/{cid}/comments").status_code == 403         # anonymous too
-    detail = client.get(f"/api/{kind}s/{cid}").status_code
+    assert client.get(_base(kind, cid, uid)).status_code == 403                  # anonymous too
+    detail = client.get(f"/api/reels/uid/{uid}" if kind == "reel" else f"/api/{kind}s/{cid}").status_code
     assert detail == 403                                                         # same rule as the detail page
     client.login(fan)
     got = _all_actions(client, kind, cid, uid, comment_id)
-    assert got["create_id"] == got["create_uid"] == got["create_global"] == got["photo"] == got["reply"] == 201, got
-    assert got["list_id"] == got["list_uid"] == got["like"] == got["replies"] == 200, got
+    assert got["create"] == got["photo"] == got["reply"] == got.get("create_global", 201) == 201, got
+    assert got["list"] == got["like"] == got["replies"] == 200, got
     client.login(owner)
-    assert client.get(f"/api/{kind}s/{cid}/comments").json()["total"] == 5
+    assert client.get(_base(kind, cid, uid)).json()["total"] == (4 if kind == "reel" else 3)   # top-level only; the reply is not counted
 
 
 @pytest.mark.parametrize("kind", ["post", "reel"])
@@ -163,9 +169,11 @@ def test_blocked_users_cannot_read_reply_or_like(client, db, make_user, make_pos
     comment_id = _seed_comment(db, kind, cid, other)
     client.login(blocked)
     got = _all_actions(client, kind, cid, uid, comment_id)
-    assert got["create_id"] == 403 and got["photo"] == 403                       # unchanged responses
-    assert got["create_uid"] in (403, 404) and got["create_global"] in (403, 404)
-    assert got["list_id"] == got["list_uid"] == got["reply"] == got["like"] == got["replies"] == 404, got
+    if kind == "post":
+        assert got["create"] == 403 and got["photo"] == 403                     # unchanged responses
+    else:
+        assert got["create"] in (403, 404) and got["photo"] in (403, 404) and got["create_global"] in (403, 404), got
+    assert got["list"] == got["reply"] == got["like"] == got["replies"] == 404, got
     assert db.query(models.Comment).filter_by(**{f"{kind}_id": cid}).count() == 1
     assert db.query(models.Like).filter_by(target_id=comment_id).count() == 0
     client.login(other)                                                          # everyone else unaffected
@@ -177,12 +185,44 @@ def test_public_non_followers_can_comment(client, db, make_user, make_post, make
     owner, stranger = make_user("o_public"), make_user("o_stranger")
     cid, uid = _content(kind, owner, make_post, make_reel)
     client.login(stranger)
-    first = client.post(f"/api/{kind}s/{cid}/comments", json={"content": "hello"})
+    first = client.post(_base(kind, cid, uid), json={"content": "hello"})
     assert first.status_code == 201
-    assert client.post(f"/api/{kind}s/uid/{uid}/comments", json={"content": "again"}).status_code == 201
+    assert client.post(_base(kind, cid, uid), json={"content": "again"}).status_code == 201
     assert client.post(f"/api/comments/{first.json()['id']}/reply", json={"content": "r"}).status_code == 201
     assert client.post(f"/api/comments/{first.json()['id']}/like").json()["likes_count"] == 1
-    assert client.get(f"/api/{kind}s/{cid}/comments").json()["total"] == 2
+    assert client.get(_base(kind, cid, uid)).json()["total"] == 2
+
+
+def test_removed_comment_routes_are_gone(client, db, make_user, make_post, make_reel):
+    """22 Dec: posts comment by numeric id only; reels and long videos by UID only."""
+    owner, viewer = make_user("rm_owner"), make_user("rm_viewer")
+    post = make_post(owner, post_uid="rm-post")
+    reel = make_reel(owner, video_uid="rm-reel")
+    video = _video(db, owner, "rm-video")
+    client.login(viewer)
+    gone = [
+        ("post", f"/api/posts/uid/{post.post_uid}/comments"),
+        ("get", f"/api/posts/uid/{post.post_uid}/comments"),
+        ("post", f"/api/posts/uid/{post.post_uid}/comments/media"),
+        ("delete", f"/api/posts/uid/{post.post_uid}/comments/1"),
+        ("post", f"/api/reels/{reel.id}/comments"),
+        ("get", f"/api/reels/{reel.id}/comments"),
+        ("post", f"/api/reels/{reel.id}/comments/media"),
+        ("post", f"/api/videos/{video.id}/comments"),
+        ("get", f"/api/videos/{video.id}/comments"),
+        ("delete", f"/api/videos/{video.id}/comments/1"),
+    ]
+    for method, url in gone:
+        kw = {"json": {"content": "x"}} if method == "post" else {}
+        assert getattr(client, method)(url, **kw).status_code in (404, 405), (method, url)
+    # the global API no longer takes posts
+    assert client.post(f"/api/comments/post/uid/{post.post_uid}", json={"content": "x"}).status_code in (400, 422)
+    assert client.get(f"/api/comments/post/uid/{post.post_uid}").status_code in (400, 422)
+    assert db.query(models.Comment).count() == 0
+    # the surviving routes still work
+    assert client.post(f"/api/posts/{post.id}/comments", json={"content": "p"}).status_code == 201
+    assert client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "r"}).status_code == 201
+    assert client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "v"}).status_code == 201
 
 
 def test_long_video_comments_follow_the_video_visibility(client, db, make_user):
@@ -198,3 +238,52 @@ def test_long_video_comments_follow_the_video_visibility(client, db, make_user):
     assert client.post("/api/videos/uid/vis-pub/comments", json={"content": "hi"}).status_code == 201
     assert client.post("/api/videos/uid/vis-priv/comments", json={"content": "hi"}).status_code == 404
     assert client.get("/api/videos/uid/vis-priv/comments").status_code == 404
+
+
+# ---------------------------------------------------------------- photo / GIF comment files on reels and posts (23 Dec)
+
+def _gif() -> bytes:
+    from PIL import Image
+    frames = [Image.new("RGB", (16, 16), c) for c in ((255, 0, 0), (0, 255, 0), (0, 0, 255))]
+    out = io.BytesIO()
+    frames[0].save(out, format="GIF", save_all=True, append_images=frames[1:], duration=100, loop=0)
+    return out.getvalue()
+
+
+def test_deleting_gif_comments_on_reels_and_posts_removes_their_files(client, db, make_user, make_reel, make_post, tmp_path, monkeypatch):
+    from PIL import Image
+    monkeypatch.setattr(media_service, "STATIC_ROOT", tmp_path)
+    owner, fan, other = make_user("gf_owner"), make_user("gf_fan"), make_user("gf_other")
+    reel, post = make_reel(owner), make_post(owner)
+
+    def path_of(body):
+        return tmp_path / "comments" / body["media_url"].rsplit("/comments/", 1)[1]
+
+    client.login(fan)
+    g = client.post(f"/api/reels/uid/{reel.video_uid}/comments/media", files={"media": ("a.gif", io.BytesIO(_gif()), "image/gif")},
+                    data={"caption": "lol"}).json()
+    assert g["media_type"] == "gif" and path_of(g).is_file()
+    assert Image.open(path_of(g)).n_frames == 3                       # stored animated
+    listed = client.get(f"/api/reels/uid/{reel.video_uid}/comments").json()["items"]
+    assert [(i["id"], i["media_type"]) for i in listed] == [(g["id"], "gif")]
+    # a GIF reply under it: deleting the parent removes both files
+    client.login(other)
+    reply = client.post(f"/api/comments/{g['id']}/reply", json={"content": "ha"}).json()
+    reply_row = db.get(models.Comment, reply["id"])
+    reply_file = tmp_path / "comments" / "reply.gif"
+    reply_file.parent.mkdir(parents=True, exist_ok=True)
+    reply_file.write_bytes(_gif())
+    reply_row.media_url, reply_row.media_type = "/static/comments/reply.gif", "gif"
+    db.commit()
+    assert client.delete(f"/api/comments/{g['id']}").status_code == 403     # not the author
+    client.login(fan)
+    assert client.delete(f"/api/comments/{g['id']}").status_code == 200
+    assert not path_of(g).exists() and not reply_file.exists()
+    assert db.query(models.Comment).filter_by(reel_id=reel.id).count() == 0
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["comments_count"] == 0
+
+    p = client.post(f"/api/posts/{post.id}/comments/media", files={"media": ("a.gif", io.BytesIO(_gif()), "image/gif")}).json()
+    assert path_of(p).is_file()
+    assert client.delete(f"/api/comments/post/{post.id}/{p['id']}").status_code == 200    # global API, numeric ids
+    assert not path_of(p).exists()
+

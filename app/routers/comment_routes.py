@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, joinedload
 from app import models, schemas
 from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
-from app.services.media_service import save_upload_file
+from app.services.media_service import delete_media_file, save_upload_file
 from app.services import engagement
 from app.services.mention_service import sync_mentions
 from app.services.notification_service import notify_user
@@ -430,6 +430,12 @@ def delete_comment(
         .all()
     ]
     all_ids = [comment_id] + reply_ids
+    # Photo / GIF comments: their files are removed after the rows (they used
+    # to stay in storage; long-video comments already removed theirs).
+    media_urls = [
+        row[0] for row in db.query(models.Comment.media_url)
+        .filter(models.Comment.id.in_(all_ids), models.Comment.media_url.isnot(None)).all()
+    ]
 
     db.query(models.Like).filter(
         models.Like.target_type == models.LikeTargetType.comment,
@@ -451,6 +457,8 @@ def delete_comment(
         synchronize_session=False
     )
     db.commit()
+    for url in media_urls:
+        delete_media_file(url)
     return schemas.MessageResponse(message="Comment deleted")
 
 

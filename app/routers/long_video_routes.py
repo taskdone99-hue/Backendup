@@ -23,7 +23,12 @@ from app.services.media_service import (
 from types import SimpleNamespace
 
 from app.services import (
-    clip_service, content_audio_service, editor_filters, editor_state_service, media_jobs, remix_rules, tag_service,
+    clip_service,
+    content_audio_service,
+    editor_state_service,
+    media_jobs,
+    remix_rules,
+    tag_service,
     video_render_service,
 )
 from app.services.engagement import shares_count
