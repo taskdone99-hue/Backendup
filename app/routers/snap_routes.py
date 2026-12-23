@@ -12,6 +12,7 @@ from app.database import get_db
 from app import models, schemas
 from app.auth import get_current_user
 from app.services.media_service import save_upload_file
+from app.services import editor_filters
 
 router = APIRouter(tags=["snaps"])
 
@@ -31,6 +32,10 @@ FILTER_IDS = {f.id for f in FILTER_CATALOG}
 
 @router.get("/api/filters", response_model=schemas.FiltersResponse)
 def list_filters():
+    return schemas.FiltersResponse(
+    items=FILTER_CATALOG,
+    editor_filters=editor_filters.list_filters(),
+)
     return schemas.FiltersResponse(items=FILTER_CATALOG)
 
 
