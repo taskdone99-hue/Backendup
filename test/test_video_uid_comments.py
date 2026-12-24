@@ -365,3 +365,64 @@ def test_schema_sync_adds_the_video_comment_parent_column():
     assert ("video_comments", "ix_video_comments_parent_id", "parent_id") in schema_sync._REQUIRED_INDEXES
     column = models.VideoComment.__table__.c.parent_id
     assert column.nullable and [fk.column.table.name for fk in column.foreign_keys] == ["video_comments"]
+
+
+# ---------------------------------------------------------------- 24 Dec: edit a comment
+def test_edit_long_video_comment(client, db, make_user, make_video):
+    owner, fan, other = make_user("ed_owner"), make_user("ed_fan"), make_user("ed_other")
+    video = make_video(owner, uid="vid-edit-1")
+    second = make_video(owner, uid="vid-edit-2")
+    base = f"/api/videos/uid/{video.video_uid}/comments"
+
+    client.login(fan)
+    c = client.post(base, json={"content": "first take"}).json()
+    assert c["edited_at"] is None                                         # new field, null until edited
+    same = client.patch(f"{base}/{c['id']}", json={"content": "first take"})
+    assert same.status_code == 200 and same.json()["edited_at"] is None   # no change -> not marked edited
+    r = client.patch(f"{base}/{c['id']}", json={"content": "  second take  "})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["content"] == "second take" and body["edited_at"] and body["id"] == c["id"]
+    assert body["video_uid"] == video.video_uid and body["user"]["id"] == fan.id and body["replies_count"] == 0
+    row = db.get(models.VideoComment, c["id"])
+    db.refresh(row)
+    assert row.content == "second take" and row.edited_at is not None
+    listed = client.get(base).json()["items"][0]
+    assert listed["content"] == "second take" and listed["edited_at"]
+
+    for payload in ({"content": "   "}, {"content": "x" * 2201}, {}):
+        assert client.patch(f"{base}/{c['id']}", json=payload).status_code == 400
+    assert client.patch(f"{base}/999999", json={"content": "x"}).status_code == 404
+    assert client.patch(f"/api/videos/uid/{second.video_uid}/comments/{c['id']}", json={"content": "x"}).status_code == 404
+    assert client.patch(f"/api/videos/uid/no-such-video/comments/{c['id']}", json={"content": "x"}).status_code == 404
+
+    client.login(owner)                                                   # the video owner can delete, not edit
+    reply = client.post(f"{base}/{c['id']}/reply", json={"content": "thanks"}).json()
+    r = client.patch(f"{base}/{c['id']}", json={"content": "owner edit"})
+    assert r.status_code == 403 and r.json()["message"] == "You can only edit your own comments"
+    edited_reply = client.patch(f"{base}/{reply['id']}", json={"content": "thanks a lot"})
+    assert edited_reply.status_code == 200 and edited_reply.json()["parent_id"] == c["id"]
+    client.login(other)
+    assert client.patch(f"{base}/{c['id']}", json={"content": "x"}).status_code == 403
+    client.login(None)
+    assert client.patch(f"{base}/{c['id']}", json={"content": "x"}).status_code == 401
+    client.login(fan)
+    assert client.patch(f"{base}/{c['id']}", json={"content": "x"}).json()["replies_count"] == 1
+
+    video.allow_comments = False
+    db.commit()
+    r = client.patch(f"{base}/{c['id']}", json={"content": "y"})
+    assert r.status_code == 403 and r.json()["message"] == "Comments are disabled for this video"
+    video.allow_comments = True
+    db.add(models.UserBlock(blocker_id=owner.id, blocked_id=fan.id))
+    db.commit()
+    assert client.patch(f"{base}/{c['id']}", json={"content": "z"}).status_code == 404
+    db.refresh(row)
+    assert row.content == "x"                                             # nothing changed by the refused edits
+
+
+def test_schema_sync_adds_video_comment_edited_at():
+    from app import schema_sync
+
+    assert ("edited_at", "DATETIME NULL") in schema_sync._REQUIRED_COLUMNS["video_comments"]
+    assert models.VideoComment.__table__.c.edited_at.nullable

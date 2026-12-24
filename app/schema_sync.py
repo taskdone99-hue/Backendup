@@ -100,6 +100,8 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         ("media_type", "VARCHAR(20) NULL"),
         # Replies (POST /api/videos/uid/{video_uid}/comments/{comment_id}/reply).
         ("parent_id", "INTEGER NULL"),
+        # Edits (PATCH /api/videos/uid/{video_uid}/comments/{comment_id}).
+        ("edited_at", "DATETIME NULL"),
     ],
     "messages": [
         ("shared_video_id", "INTEGER NULL"),

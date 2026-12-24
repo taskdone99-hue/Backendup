@@ -135,6 +135,7 @@ def _register(kind: str, model, uid_name: str, base: str):
             raise HTTPException(status_code=422, detail="editor_state must contain valid JSON data")
         if len(encoded.encode("utf-8")) > 2 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="editor_state cannot exceed 2 MB")
+        video_render_service.require_supported_filters(payload["editor_state"])  # 400, nothing saved
 
         row.editor_state = payload["editor_state"]
         db.commit()

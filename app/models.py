@@ -3058,6 +3058,8 @@ class VideoComment(Base):
     # top-level comment, else the id of the top-level comment replied to.
     parent_id = Column(Integer, ForeignKey("video_comments.id", ondelete="CASCADE"), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    # Set when the author edits the text (PATCH .../comments/{comment_id}); NULL = never edited.
+    edited_at = Column(DateTime(timezone=True), nullable=True)
 
 
 class VideoLike(Base):

@@ -43,6 +43,7 @@ def _comment_dict(row: models.VideoComment, user: models.User | None = None, vid
         "media_url": row.media_url,
         "media_type": row.media_type,
         "created_at": row.created_at,
+        "edited_at": row.edited_at,   # null until the author edits it
         "replies_count": replies_count,
     }
     if video_uid is not None:
@@ -114,6 +115,36 @@ async def create_video_comment_by_uid(
     await comment_automation_service.on_video_comment_created(db, row)
     db.refresh(row)
     return _comment_dict(row, user, video_uid)
+
+
+@router.patch("/api/videos/uid/{video_uid}/comments/{comment_id}")
+def edit_video_comment_by_uid(
+    video_uid: str,
+    comment_id: int,
+    payload: schemas.CommentCreate,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(get_current_user),
+):
+    """Edit the text of your own comment or reply (same content rules as
+    creating one). Only the author can edit; the video must still be visible
+    to them and have comments on. A photo/GIF comment keeps its media and gets
+    a new caption. Sets `edited_at`."""
+    video = _video_for_comments(db, video_uid, user.id)
+    row = db.query(models.VideoComment).filter_by(id=comment_id, video_id=video.id).first()
+    if row is None:
+        raise HTTPException(404, "Comment not found")
+    if row.user_id != user.id:
+        raise HTTPException(403, "You can only edit your own comments")
+    _require_video_comments_open(video)
+    if payload.content != row.content:
+        row.content = payload.content
+        row.edited_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(row)
+    replies = 0
+    if row.parent_id is None:   # same count (and visibility rules) as GET .../comments
+        replies = _visible_reply_counts(db, video, user.id, [row.id]).get(row.id, 0)
+    return _comment_dict(row, user, video_uid, replies)
 
 
 @router.delete("/api/videos/uid/{video_uid}/comments/{comment_id}")
