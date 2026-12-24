@@ -474,11 +474,19 @@ def get_user_reels(
     for r in reels:
         detail = _to_reel_detail(db, r, viewer_id)
         # This list returns the reel's UID as `reel_uid` (same value), not
-        # `video_uid`. Built from the detail's own (already validated) values:
-        # a dump-and-revalidate round trip fails on nested objects that hide
-        # fields when serialized (e.g. audio.created_at).
-        fields = {k: getattr(detail, k) for k in type(detail).model_fields if k != "video_uid"}
-        items.append(schemas.UserReelOut.model_construct(**fields, reel_uid=detail.video_uid))
+        # `video_uid`, and no numeric reel ids (`id`, `remixed_from_id`,
+        # `remix_of.id`). Built from the detail's own (already validated)
+        # values: a dump-and-revalidate round trip fails on nested objects
+        # that hide fields when serialized (e.g. audio.created_at).
+        skip = {"id", "video_uid", "remixed_from_id", "remix_of"}
+        fields = {k: getattr(detail, k) for k in type(detail).model_fields if k not in skip}
+        remix_of = None
+        if detail.remix_of is not None:
+            src = detail.remix_of
+            remix_of = schemas.UserReelRemixOriginalOut.model_construct(
+                **{k: getattr(src, k) for k in type(src).model_fields if k != "id"}
+            )
+        items.append(schemas.UserReelOut.model_construct(**fields, remix_of=remix_of, reel_uid=detail.video_uid))
     return schemas.PaginatedUserReelResponse(total=total, limit=limit, offset=offset, items=items)
 
 

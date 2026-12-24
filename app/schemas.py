@@ -1491,12 +1491,22 @@ class PaginatedReelDetailResponse(BaseModel):
     items: list[ReelDetailOut]
 
 
+class UserReelRemixOriginalOut(RemixOriginalOut):
+    """`remix_of` inside GET /api/users/{user_id}/reels: the original reel is
+    identified by its `video_uid` only (no numeric reel id)."""
+    id: int | None = Field(default=None, exclude=True)
+
+
 class UserReelOut(ReelDetailOut):
     """Item of GET /api/users/{user_id}/reels: the reel detail with its UID
-    returned as `reel_uid` (same value) instead of `video_uid`. Every other
-    field — numeric `id` included — is unchanged, and other reel / remix /
-    long-video endpoints keep `video_uid`."""
+    returned as `reel_uid` (same value) instead of `video_uid`, and without
+    the numeric reel ids (`id`, `remixed_from_id`, `remix_of.id`). Every other
+    field is unchanged (user / audio ids included), and other reel / remix /
+    long-video endpoints keep `video_uid` and their ids."""
+    id: int | None = Field(default=None, exclude=True)
     video_uid: str | None = Field(default=None, exclude=True)
+    remixed_from_id: int | None = Field(default=None, exclude=True)
+    remix_of: UserReelRemixOriginalOut | None = None
     reel_uid: str | None = None
 
 

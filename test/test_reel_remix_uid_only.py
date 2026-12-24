@@ -325,21 +325,35 @@ def test_user_reels_list_returns_reel_uid_instead_of_video_uid(client, db, make_
     db.commit()
     with_sound = make_reel(owner, caption="with sound", audio_id=sound.id)   # nested audio object (used to 500)
     plain = make_reel(owner, caption="plain")
+    remix = make_reel(owner, caption="remix", remixed_from_id=plain.id)    # nested remix_of object
     client.login(viewer)
     r = client.get(f"/api/users/{owner.id}/reels")
     assert r.status_code == 200, r.text
-    items = {i["id"]: i for i in r.json()["items"]}
-    assert set(items) == {with_sound.id, plain.id}
-    for reel in (with_sound, plain):
-        item = items[reel.id]
-        assert item["reel_uid"] == reel.video_uid                 # same UID value
+    items = {i["reel_uid"]: i for i in r.json()["items"]}
+    assert set(items) == {with_sound.video_uid, plain.video_uid, remix.video_uid}   # same UID values
+    numeric_reel_ids = {"id", "video_uid", "remixed_from_id"}
+    for reel in (with_sound, plain, remix):
+        item = items[reel.video_uid]
         assert "video_uid" not in item
+        assert "id" not in item and "remixed_from_id" not in item      # no numeric reel ids
         detail = client.get(f"/api/reels/uid/{reel.video_uid}").json()
-        assert set(item) == (set(detail) - {"video_uid"}) | {"reel_uid"}   # every other field kept
-        assert {k: v for k, v in item.items() if k != "reel_uid"} == {k: v for k, v in detail.items() if k != "video_uid"}
-    assert items[with_sound.id]["audio"]["id"] == sound.id
+        assert detail["id"] == reel.id                                  # the detail API keeps its id
+        assert set(item) == (set(detail) - numeric_reel_ids) | {"reel_uid"}   # every other field kept
+        for key, value in detail.items():
+            if key in numeric_reel_ids:
+                continue
+            if key == "remix_of" and value is not None:
+                assert item[key] == {k: v for k, v in value.items() if k != "id"}
+            else:
+                assert item[key] == value, key
+    assert items[with_sound.video_uid]["audio"]["id"] == sound.id       # audio / user ids are not reel ids
+    assert items[with_sound.video_uid]["user"]["id"] == owner.id
+    assert items[remix.video_uid]["remix_of"]["video_uid"] == plain.video_uid
+    assert "id" not in items[remix.video_uid]["remix_of"]
+    assert db.get(models.Reel, remix.id).remixed_from_id == plain.id   # the DB row is unchanged
     client.login(None)
-    assert all("reel_uid" in i and "video_uid" not in i for i in client.get(f"/api/users/{owner.id}/reels").json()["items"])
+    anonymous = client.get(f"/api/users/{owner.id}/reels").json()["items"]
+    assert anonymous and all("reel_uid" in i and "video_uid" not in i and "id" not in i for i in anonymous)
 
 
 def test_other_reel_endpoints_keep_video_uid(client, make_user, make_reel):
@@ -353,6 +367,7 @@ def test_other_reel_endpoints_keep_video_uid(client, make_user, make_reel):
     for path in ("/api/reels/feed", f"/api/users/{viewer.id}/saved/reels", "/api/reels/trending"):
         for item in client.get(path).json()["items"]:
             assert "video_uid" in item and "reel_uid" not in item, path
+            assert isinstance(item["id"], int), path   # only the user-reels list drops the numeric id
 
 
 # ---------------------------------------------------------------- subtitle tracks are listed for viewers (23 Dec)

@@ -1,7 +1,12 @@
 
 from __future__ import annotations
 
+import hashlib
+import shutil
+import subprocess
+import uuid
 from dataclasses import dataclass
+from pathlib import Path
 
 from fastapi import HTTPException, status
 
@@ -45,7 +50,12 @@ CATALOG: tuple[EditorFilter, ...] = (
         name="Warm",
         description="Warmer tones with enhanced colour.",
         css_filter="sepia(0.18) saturate(1.15)",
-        ffmpeg_filter="eq=saturation=1.15:gamma_r=1.04:gamma_b=0.96",
+        # Shadows + midtones + highlights: gamma_r/gamma_b alone moved mid-grey
+        # footage by only ~8 levels (red vs blue), so Warm was barely visible.
+        ffmpeg_filter=(
+            "colorbalance=rs=0.080:gs=0.020:bs=-0.080:rm=0.120:gm=0.030:bm=-0.120:rh=0.060:bh=-0.060,"
+            "eq=saturation=1.15"
+        ),
         aliases=("sunset",),
     ),
     EditorFilter(
@@ -54,7 +64,8 @@ CATALOG: tuple[EditorFilter, ...] = (
         name="Neon",
         description="Vibrant colours with increased contrast and saturation.",
         css_filter="saturate(1.8) contrast(1.15)",
-        ffmpeg_filter="eq=saturation=1.8:contrast=1.15",
+        # vibrance lifts dull colours most; already saturated ones barely move
+        ffmpeg_filter="eq=saturation=1.8:contrast=1.15,vibrance=intensity=0.15",
         aliases=("vivid", "vibrant"),
     ),
     EditorFilter(
@@ -66,6 +77,17 @@ CATALOG: tuple[EditorFilter, ...] = (
         ffmpeg_filter="",
         supports_intensity=False,
         aliases=("none", "off"),
+    ),
+    EditorFilter(
+        id=5,
+        key="cool",
+        name="Cool",
+        description="Cooler, bluer tones.",
+        css_filter="hue-rotate(-10deg) saturate(1.05)",
+        # Shadows + midtones + highlights: shadows alone (rs/bs) barely
+        # change normally exposed footage.
+        ffmpeg_filter="colorbalance=rs=-0.070:bs=0.080:rm=-0.100:bm=0.120:rh=-0.050:bh=0.060",
+        aliases=("cold",),
     ),
     EditorFilter(
         id=11,
@@ -111,7 +133,7 @@ def lookup(value: object) -> EditorFilter | None:
     )
 
 
-def require_valid(value: object) -> int | None:
+def require_valid(value: object, field: str = "filter_id") -> int | None:
     """Validate optional editor filter and return its numeric catalog ID."""
     if value is None or (isinstance(value, str) and not value.strip()):
         return None
@@ -120,7 +142,7 @@ def require_valid(value: object) -> int | None:
     if entry is None:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Unknown editor filter '{value}'. See GET /api/filters.",
+            detail=f"Unknown editor filter '{value}' in {field}. See GET /api/filters.",
         )
 
     return entry.id
@@ -148,11 +170,18 @@ def chain(name: object, intensity: float = 1.0) -> str | None:
 
     if entry.key == "warm":
         saturation = 1.0 + (0.15 * amount)
-        red = 1.0 + (0.04 * amount)
-        blue = 1.0 - (0.04 * amount)
         return (
-            f"eq=saturation={saturation:.4f}:"
-            f"gamma_r={red:.4f}:gamma_b={blue:.4f}"
+            f"colorbalance=rs={0.08 * amount:.4f}:gs={0.02 * amount:.4f}:bs={-0.08 * amount:.4f}:"
+            f"rm={0.12 * amount:.4f}:gm={0.03 * amount:.4f}:bm={-0.12 * amount:.4f}:"
+            f"rh={0.06 * amount:.4f}:bh={-0.06 * amount:.4f},"
+            f"eq=saturation={saturation:.4f}"
+        )
+
+    if entry.key == "cool":
+        return (
+            f"colorbalance=rs={-0.07 * amount:.4f}:bs={0.08 * amount:.4f}:"
+            f"rm={-0.10 * amount:.4f}:bm={0.12 * amount:.4f}:"
+            f"rh={-0.05 * amount:.4f}:bh={0.06 * amount:.4f}"
         )
 
     if entry.key == "bw":
@@ -162,9 +191,48 @@ def chain(name: object, intensity: float = 1.0) -> str | None:
     if entry.key == "neon":
         saturation = 1.0 + (0.8 * amount)
         contrast = 1.0 + (0.15 * amount)
-        return f"eq=saturation={saturation:.4f}:contrast={contrast:.4f}"
+        return f"eq=saturation={saturation:.4f}:contrast={contrast:.4f},vibrance=intensity={0.15 * amount:.4f}"
 
     return entry.ffmpeg_filter
+
+
+# ---------------------------------------------------------------- previews
+# GET /api/filters lists image_url=/api/filters/{id}/preview for every filter:
+# a softened colour test card rendered by FFmpeg with the filter's real chain,
+# cached under /static/filter_previews/.
+PREVIEW_SIZE = "360x360"
+PREVIEW_BASE = "eq=saturation=0.45:contrast=0.85"   # mid tones, so every filter's effect shows
+
+
+class PreviewUnavailable(Exception):
+    pass
+
+
+def render_preview(entry: EditorFilter) -> Path:
+    from app.services import media_service
+
+    vf = ",".join(x for x in (PREVIEW_BASE, entry.chain(1.0)) if x)
+    digest = hashlib.sha256(f"{PREVIEW_SIZE}|{vf}".encode()).hexdigest()[:12]
+    folder = media_service.STATIC_ROOT / "filter_previews"
+    path = folder / f"{entry.id}_{digest}.jpg"
+    if path.is_file():
+        return path
+    if shutil.which("ffmpeg") is None:
+        raise PreviewUnavailable("Filter previews need FFmpeg on the server")
+    folder.mkdir(parents=True, exist_ok=True)
+    tmp = folder / f".{uuid.uuid4().hex}.jpg"
+    command = ["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={PREVIEW_SIZE}:rate=1",
+               "-frames:v", "1", "-vf", vf, "-q:v", "4", str(tmp)]
+    try:
+        result = subprocess.run(command, capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        tmp.unlink(missing_ok=True)
+        raise PreviewUnavailable("Filter preview could not be rendered")
+    if result.returncode != 0 or not tmp.is_file():
+        tmp.unlink(missing_ok=True)
+        raise PreviewUnavailable("Filter preview could not be rendered")
+    tmp.replace(path)
+    return path
 
 
 def list_filters() -> list[EditorFilterOut]:

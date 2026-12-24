@@ -48,7 +48,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.services.media_service import delete_media_file, generate_video_thumbnail, save_upload_file, STATIC_ROOT, _public_url
 from app.services.location_service import find_or_create_location
-from app.services import editor_filters, editor_state_service, media_jobs, video_settings_service as vss
+from app.services import editor_filters, editor_state_service, media_jobs, video_render_service, video_settings_service as vss
 from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/reel-tools", tags=["legacy reel upload settings"])
@@ -183,6 +183,7 @@ def upload_video(
     from app.routers.content_routes import require_title
     title = require_title(title)   # mandatory, checked before the file is written
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)  # before the file is written
+    video_render_service.require_supported_filters(parsed_editor_state)
     process_async = request is not None and media_jobs.wants_async(request)
     url, kind = save_upload_file(file, "reels", allow_video=True)
     if kind != "video":
@@ -235,6 +236,7 @@ def update_video_metadata(
 
     if "editor_state" in updates:
         video.editor_state = editor_state_service.check_object(updates["editor_state"])
+        video_render_service.require_supported_filters(video.editor_state)  # 400 before the commit
 
     if "location" in updates:
         location = updates["location"]
@@ -258,8 +260,6 @@ def update_video_metadata(
     db.commit()
     if "editor_state" in updates:
         # Published reel: its file is re-rendered with the new edits.
-        from app.services import video_render_service
-
         video_render_service.refresh_after_edit(db, video)
     db.refresh(video)
     return _to_reel_detail(db, video, current_user.id)
@@ -990,7 +990,7 @@ def create_reel_draft(
     current_user: models.User = Depends(get_current_user),
 ):
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
-    filter_id = editor_filters.require_valid(filter_id)   # 400 on unknown ids
+    editor_filters.require_valid(filter_id)   # 400 on unknown ids; the submitted value is kept (as POST /api/reels)
     # Same camera fields as POST /api/reels, stored the same way, so the
     # draft publishes (and renders) exactly like a direct upload.
     if playback_speed is not None and playback_speed not in (1, 2, 3):
@@ -1000,6 +1000,7 @@ def create_reel_draft(
                    if v is not None}
     if extra_state:
         parsed_editor_state = editor_state_service.check_object({**(parsed_editor_state or {}), **extra_state})
+    video_render_service.require_supported_filters(parsed_editor_state)
     audio_start_seconds = _check_draft_audio(db, current_user, audio_id, audio_start_seconds)
     share_values = _draft_share_form_values(hashtags, tagged_people, location_name, location_id, scheduled_at)
     if audience not in {"everyone", "followers", "close_friends"}:
@@ -1074,6 +1075,7 @@ def update_reel_draft(
             value = getattr(value, "value", value)  # enum -> stored string (was converted twice for visibility)
         if target == "editor_state":
             value = editor_state_service.check_object(value)
+            video_render_service.require_supported_filters(value)
         setattr(draft, target, value)
     db.commit()
     db.refresh(draft)
@@ -1116,8 +1118,6 @@ def publish_reel_draft(draft_id: int, db: Session = Depends(get_db), current_use
     db.flush()
     # Render the draft's edits + sound into the published file. If FFmpeg
     # can't, nothing is published and the draft is kept.
-    from app.services import video_render_service
-
     draft_video_url = draft.video_url
     try:
         render = video_render_service.apply_to_row(db, reel, source_url=draft_video_url)

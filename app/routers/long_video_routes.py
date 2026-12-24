@@ -1,4 +1,4 @@
-"""Independent long-form Videos API. Videos are stored in the `videos` table,
+﻿"""Independent long-form Videos API. Videos are stored in the `videos` table,
 not in `reels`; Reel endpoints and engagement remain separate.
 """
 from pathlib import Path
@@ -21,18 +21,18 @@ from app.services.media_service import (
     generate_video_thumbnail, get_video_metadata, save_upload_file,
 )
 from types import SimpleNamespace
-
+from app.services.engagement import shares_count
+from app.routers.media_job_routes import accepted_upload_response
 from app.services import (
     clip_service,
     content_audio_service,
+    editor_filters,
     editor_state_service,
     media_jobs,
     remix_rules,
     tag_service,
     video_render_service,
 )
-from app.services.engagement import shares_count
-from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/videos", tags=["long-form videos"])
 VIDEO_MAX_SECONDS = 420
@@ -343,7 +343,8 @@ def create_video(
         raise HTTPException(status_code=422, detail="A maximum of 30 tags is allowed")
 
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
-    filter_id = editor_filters.require_valid(filter_id)   # 400 on unknown ids, before the file is saved
+    video_render_service.require_supported_filters(parsed_editor_state)  # 400 before the file is saved
+    editor_filters.require_valid(filter_id)   # 400 on unknown ids, before the file is saved; the submitted value is kept
     _check_audio(db, audio_id, current_user)  # before the file is saved
     if audio_start_seconds is not None:
         if audio_id is None:
@@ -365,7 +366,7 @@ def create_video(
     if any(value <= 0 for value in parsed_tag_user_ids):
         raise HTTPException(status_code=422, detail="tag_user_ids must contain positive IDs")
     if parsed_tag_user_ids:
-        # 404 unknown users / 403 not allowed to tag them — before the file is saved
+        # 404 unknown users / 403 not allowed to tag them â€” before the file is saved
         tag_service.assert_can_tag(db, current_user, "video",
                                    SimpleNamespace(user=current_user, visibility=visibility), parsed_tag_user_ids)
     parsed_coordinates = None
@@ -569,6 +570,7 @@ def update_video_by_uid(
 
     if "editor_state" in updates and updates["editor_state"] is not None:
         updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
+        video_render_service.require_supported_filters(updates["editor_state"])
 
     for key, value in updates.items():
         setattr(row, key, value)
@@ -607,6 +609,7 @@ def update_video(
     new_tags = _apply_tag_update(db, row, current_user, updates)
     if "editor_state" in updates and updates["editor_state"] is not None:
         updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
+        video_render_service.require_supported_filters(updates["editor_state"])
     for key, value in updates.items():
         setattr(row, key, value)
     if coordinates is not None:
@@ -724,3 +727,4 @@ def delete_video(
     if thumbnail_url:
         delete_media_file(thumbnail_url)
     return {"message": "Video deleted successfully", "video_id": video_id}
+

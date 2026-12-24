@@ -30,6 +30,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.form_fields import OptionalFloatForm, OptionalIntForm
 from app.services import media_jobs
 from app.services.long_video_visibility import can_view_video
+from app.services import clip_service, content_audio_service, editor_filters, video_render_service
 from app.routers.media_job_routes import accepted_upload_response
 from app.services.media_service import (
     delete_media_file,
@@ -1133,7 +1134,7 @@ async def create_reel(
     # renders them into the published file (video_render_service): trim,
     # crop, zoom, rotation, filters, effects, text, speed and the sound.
     parsed_editor_state = editor_state_service.parse_form_value(editor_state)
-    filter_id = editor_filters.require_valid(filter_id)   # 400 on unknown ids
+    editor_filters.require_valid(filter_id)  # Validate, but preserve the submitted value.  # 400 on unknown ids
     if playback_speed is not None and playback_speed not in (1, 2, 3):
         raise HTTPException(status_code=400, detail="playback_speed must be one of 1, 2, or 3")
     if playback_speed is not None:

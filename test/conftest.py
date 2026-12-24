@@ -1,3 +1,4 @@
+import uuid
 """
 Shared pytest fixtures.
 
@@ -170,6 +171,7 @@ def make_user(db):
 @pytest.fixture()
 def make_reel(db):
     def _make(owner, video_url="/static/reels/test.mp4", **kwargs):
+        kwargs.setdefault("video_uid", str(uuid.uuid4()))  # every real reel has one; reel comments are UID-only
         reel = models.Reel(user_id=owner.id, video_url=video_url, **kwargs)
         db.add(reel)
         db.commit()

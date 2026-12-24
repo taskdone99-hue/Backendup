@@ -61,7 +61,7 @@ def test_full_flow_comment_reply_dm_button_hook(client, db, setup):
 
     # Fan comments with a keyword (case-insensitive, whole word).
     client.login(fan)
-    c = client.post(f"/api/reels/{reel.id}/comments", json={"content": "Can you send me the link please? 🔥"})
+    c = client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "Can you send me the link please? 🔥"})
     assert c.status_code == 201, c.text
 
     # 1) public reply under the comment
@@ -103,16 +103,16 @@ def test_non_matching_owner_paused_and_repeat_comments(client, db, setup, make_u
     aid = client.post(BASE, json=full_payload(activate=True)).json()["id"]  # all content
 
     client.login(fan)
-    client.post(f"/api/reels/{reel.id}/comments", json={"content": "follow me on linkedin"})
+    client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "follow me on linkedin"})
     assert db.query(models.CommentDMAutomationExecution).count() == 0
 
     client.login(owner)
-    client.post(f"/api/reels/{reel.id}/comments", json={"content": "LINK"})  # owner's own comment
+    client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "LINK"})  # owner's own comment
     assert db.query(models.CommentDMAutomationExecution).count() == 0
 
     client.login(fan)
-    client.post(f"/api/reels/{reel.id}/comments", json={"content": "guide pls"})
-    client.post(f"/api/reels/{reel.id}/comments", json={"content": "link again"})
+    client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "guide pls"})
+    client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "link again"})
     logs = db.query(models.CommentDMAutomationExecution).order_by(models.CommentDMAutomationExecution.id).all()
     assert [(l.status, l.skip_reason) for l in logs] == [("completed", None), ("skipped", "already_sent_to_user")]
 
@@ -120,7 +120,7 @@ def test_non_matching_owner_paused_and_repeat_comments(client, db, setup, make_u
     assert client.post(f"{BASE}/{aid}/pause").json()["status"] == "paused"
     other = make_user("other")
     client.login(other)
-    client.post(f"/api/reels/{reel.id}/comments", json={"content": "link"})
+    client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "link"})
     assert db.query(models.CommentDMAutomationExecution).count() == 2
 
 
@@ -164,7 +164,7 @@ def test_blocked_commenter_logs_failure_but_comment_succeeds(client, db, setup):
         import app.routers.chat_routes as cr
         cr.is_blocked = lambda db_, a, b: (a, b) == (owner.id, fan.id)
         client.login(fan)
-        assert client.post(f"/api/reels/{reel.id}/comments", json={"content": "link"}).status_code == 201
+        assert client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "link"}).status_code == 201
     finally:
         cr.is_blocked = original
     log = db.query(models.CommentDMAutomationExecution).one()

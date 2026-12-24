@@ -51,9 +51,9 @@ def test_add_and_list_comments_by_uid(client, make_user, make_video):
     assert page["items"][0]["content"] == "second"  # newest first, like the id-based list
     assert page["items"][0]["user"]["username"] == "fan"
 
-    # The id-based list sees the very same rows.
-    by_id = client.get(f"/api/videos/{video.id}/comments").json()
-    assert by_id["total"] == 2
+    # The id-based comment routes were removed: video comments are UID-only.
+    assert client.get(f"/api/videos/{video.id}/comments").status_code == 404
+    assert client.post(f"/api/videos/{video.id}/comments", json={"content": "x"}).status_code == 404
 
 
 def test_empty_comment_rejected(client, make_user, make_video):
@@ -153,22 +153,22 @@ def test_restricted_commenter_hidden_from_others(client, db, make_user, make_vid
     assert client.get(url).json()["total"] == 1
 
 
-# ---------------------------------------------------------------- numeric routes: same access rules
+# ---------------------------------------------------------------- UID routes: access rules
 
-def test_numeric_video_comment_routes_respect_visibility_and_settings(client, db, make_user, make_video):
+def test_video_comment_routes_respect_visibility_and_settings(client, db, make_user, make_video):
     owner, other, pest = make_user("nv_owner"), make_user("nv_other"), make_user("nv_pest")
     private = make_video(owner, uid="nv-private", visibility="private")
     public = make_video(owner, uid="nv-public")
     client.login(other)
-    assert client.post(f"/api/videos/{private.id}/comments", json={"content": "sneaky"}).status_code == 404
-    assert client.get(f"/api/videos/{private.id}/comments").status_code == 404
-    r = client.post(f"/api/videos/{public.id}/comments", json={"content": "nice"})
+    assert client.post(f"/api/videos/uid/{private.video_uid}/comments", json={"content": "sneaky"}).status_code == 404
+    assert client.get(f"/api/videos/uid/{private.video_uid}/comments").status_code == 404
+    r = client.post(f"/api/videos/uid/{public.video_uid}/comments", json={"content": "nice"})
     assert r.status_code == 201
-    assert client.get(f"/api/videos/{public.id}/comments").json()["total"] == 1
+    assert client.get(f"/api/videos/uid/{public.video_uid}/comments").json()["total"] == 1
 
     db.add(models.UserCommentBlock(owner_id=owner.id, blocked_user_id=pest.id)); db.commit()
     client.login(pest)
-    assert client.post(f"/api/videos/{public.id}/comments", json={"content": "x"}).status_code == 403
+    assert client.post(f"/api/videos/uid/{public.video_uid}/comments", json={"content": "x"}).status_code == 403
 
     # Hidden Words apply to video comments too
     db.add(models.UserHiddenWord(user_id=owner.id, word="scam"))
@@ -177,7 +177,7 @@ def test_numeric_video_comment_routes_respect_visibility_and_settings(client, db
     client.post(f"/api/videos/uid/{public.video_uid}/comments", json={"content": "total SCAM"})
     assert client.get(f"/api/videos/uid/{public.video_uid}/comments").json()["total"] == 2   # author sees it
     client.login(owner)
-    assert client.get(f"/api/videos/{public.id}/comments").json()["total"] == 1
+    assert client.get(f"/api/videos/uid/{public.video_uid}/comments").json()["total"] == 1
 
 
 # ---------------------------------------------------------------------------
@@ -201,14 +201,10 @@ def _comment_everywhere(client, db, owner, uid):
     img = {"media": ("a.png", b"x", "image/png")}
     return {
         "video_uid": client.post(f"/api/videos/uid/{uid}/comments", json={"content": "a"}).status_code,
-        "video_id": client.post(f"/api/videos/{db.query(models.Video).filter_by(video_uid=uid).one().id}/comments",
-                                json={"content": "a"}).status_code,
         "video_media": client.post(f"/api/videos/uid/{uid}/comments/media", files=img).status_code,
         "global_video": client.post(f"/api/comments/video/uid/{uid}", json={"content": "a"}).status_code,
         "reel_uid": client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "a"}).status_code,
-        "reel_id": client.post(f"/api/reels/{reel.id}/comments", json={"content": "a"}).status_code,
         "post_id": client.post(f"/api/posts/{post.id}/comments", json={"content": "a"}).status_code,
-        "post_uid": client.post(f"/api/posts/uid/{post.post_uid}/comments", json={"content": "a"}).status_code,
     }
 
 
@@ -317,3 +313,55 @@ def test_comment_and_video_timestamps_are_timezone_aware(client, make_user, make
     for value in (created, listed, detail):
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         assert parsed.utcoffset() is not None and parsed.utcoffset().total_seconds() == 0, value
+
+
+# ---------------------------------------------------------------- video_comments.parent_id (23 Dec)
+# The reply routes read VideoComment.parent_id; without the model column and
+# its schema_sync entry every long-video comment create / list / delete was a
+# 500 (AttributeError: 'VideoComment' object has no attribute 'parent_id').
+
+def test_long_video_comment_counts_with_replies_and_deletes(client, db, make_user, make_video):
+    owner, fan, other = make_user("pc_owner"), make_user("pc_fan"), make_user("pc_other")
+    video = make_video(owner, uid="vid-parent-1")
+    base = f"/api/videos/uid/{video.video_uid}/comments"
+
+    def count():
+        return client.get(f"/api/videos/uid/{video.video_uid}").json()["comments_count"]
+
+    client.login(fan)
+    first = client.post(base, json={"content": "first"})
+    assert first.status_code == 201, first.text
+    assert first.json()["parent_id"] is None
+    second = client.post(base, json={"content": "second"}).json()
+    client.login(other)
+    reply = client.post(f"{base}/{first.json()['id']}/reply", json={"content": "a reply"})
+    assert reply.status_code == 201, reply.text
+    assert reply.json()["parent_id"] == first.json()["id"]
+    assert db.get(models.VideoComment, reply.json()["id"]).parent_id == first.json()["id"]
+
+    client.login(owner)
+    top = client.get(base).json()
+    assert top["total"] == 2                                     # replies are not top-level comments
+    assert {i["id"]: i["replies_count"] for i in top["items"]} == {first.json()["id"]: 1, second["id"]: 0}
+    assert client.get(f"{base}/{first.json()['id']}/replies").json()["total"] == 1
+    assert count() == 3
+
+    assert client.delete(f"{base}/{reply.json()['id']}").status_code == 200
+    assert count() == 2
+    client.login(other)
+    client.post(f"{base}/{first.json()['id']}/reply", json={"content": "again"})
+    client.login(fan)
+    assert client.delete(f"{base}/{first.json()['id']}").status_code == 200   # takes its reply with it
+    assert count() == 1
+    assert db.query(models.VideoComment).filter_by(video_id=video.id).count() == 1
+    assert client.delete(f"{base}/{second['id']}").status_code == 200
+    assert count() == 0 and client.get(base).json()["total"] == 0
+
+
+def test_schema_sync_adds_the_video_comment_parent_column():
+    from app import schema_sync
+
+    assert ("parent_id", "INTEGER NULL") in schema_sync._REQUIRED_COLUMNS["video_comments"]
+    assert ("video_comments", "ix_video_comments_parent_id", "parent_id") in schema_sync._REQUIRED_INDEXES
+    column = models.VideoComment.__table__.c.parent_id
+    assert column.nullable and [fk.column.table.name for fk in column.foreign_keys] == ["video_comments"]

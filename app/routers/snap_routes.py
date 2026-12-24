@@ -6,6 +6,7 @@ table if filters ever need to be managed dynamically.
 """
 
 from fastapi import APIRouter, Depends, Form, HTTPException, UploadFile, status
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
 from app.database import get_db
@@ -37,6 +38,21 @@ def list_filters():
     editor_filters=editor_filters.list_filters(),
 )
     return schemas.FiltersResponse(items=FILTER_CATALOG)
+
+
+@router.get("/api/filters/{filter_id}/preview", response_class=FileResponse,
+            responses={200: {"content": {"image/jpeg": {}}}, 404: {"description": "Unknown filter id"}})
+def filter_preview(filter_id: int):
+    """JPEG of a colour test card rendered by FFmpeg with this editor filter
+    (the `preview.image_url` GET /api/filters returns; cached on disk)."""
+    entry = editor_filters.BY_ID.get(filter_id)
+    if entry is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Filter not found")
+    try:
+        path = editor_filters.render_preview(entry)
+    except editor_filters.PreviewUnavailable as exc:
+        raise HTTPException(status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc))
+    return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=86400"})
 
 
 @router.post("/api/snaps", response_model=schemas.SnapOut, status_code=status.HTTP_201_CREATED)

@@ -98,6 +98,8 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     "video_comments": [
         ("media_url", "VARCHAR(1000) NULL"),
         ("media_type", "VARCHAR(20) NULL"),
+        # Replies (POST /api/videos/uid/{video_uid}/comments/{comment_id}/reply).
+        ("parent_id", "INTEGER NULL"),
     ],
     "messages": [
         ("shared_video_id", "INTEGER NULL"),
@@ -149,6 +151,7 @@ _REQUIRED_INDEXES: list[tuple[str, str, str]] = [
     ("messages", "ix_messages_shared_video_id", "shared_video_id"),
     ("videos", "ix_videos_scheduled_at", "scheduled_at"),
     ("audio_tracks", "ix_audio_tracks_source_video_id", "source_video_id"),
+    ("video_comments", "ix_video_comments_parent_id", "parent_id"),
 ]
 
 # Same name SQLAlchemy gives `Column(unique=True, index=True)` on create_all,

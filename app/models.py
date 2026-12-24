@@ -3054,6 +3054,9 @@ class VideoComment(Base):
     # Both stay NULL for ordinary text comments.
     media_url = Column(String(1000), nullable=True)
     media_type = Column(String(20), nullable=True)  # photo or gif
+    # Reply thread (one level, like post / reel comments): NULL for a
+    # top-level comment, else the id of the top-level comment replied to.
+    parent_id = Column(Integer, ForeignKey("video_comments.id", ondelete="CASCADE"), nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
 

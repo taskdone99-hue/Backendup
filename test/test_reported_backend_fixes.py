@@ -249,5 +249,5 @@ def test_profile_reels_skip_unpublished_uploads_without_video(client, db, make_u
     db.commit()
     r = client.get(f"/api/users/{owner.id}/reels")
     assert r.status_code == 200, r.text
-    ids = [i["id"] for i in r.json()["items"]]
-    assert good.id in ids and pending.id not in ids
+    uids = [i["reel_uid"] for i in r.json()["items"]]   # this list has no numeric reel id
+    assert good.video_uid in uids and pending.video_uid not in uids

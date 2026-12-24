@@ -53,8 +53,12 @@ def _public_clause(user_id: int):
     return visible_videos_clause(user_id)
 
 
-def _visible_or_404(video, user):
-    if not can_view_video(video, user.id):
+def _visible_or_404(video, user, db):
+    """Same rule as opening the video everywhere else: draft / private /
+    scheduled -> 404, and blocked either way or a private account not
+    followed -> 404 too (blocks were not checked here)."""
+    from app.routers.chat_routes import _video_visible_to
+    if video is None or not _video_visible_to(db, video, user.id):
         raise HTTPException(404, "Video not found")
     return video
 
@@ -92,7 +96,7 @@ def trending_videos(limit: int = Query(20, ge=1, le=100), offset: int = Query(0,
 
 @router.post("/api/videos/{video_id}/save", status_code=201)
 def save_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    video = _visible_or_404(_video(db, video_id), user)
+    video = _visible_or_404(_video(db, video_id), user, db)
     saved = db.query(models.VideoSavedItem).filter_by(video_id=video_id, user_id=user.id).first()
     if saved is None:
         saved = models.VideoSavedItem(video_id=video_id, user_id=user.id)
@@ -123,7 +127,7 @@ def get_video_by_uid(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    video = _visible_or_404(_video_by_uid(db, video_uid), user)
+    video = _visible_or_404(_video_by_uid(db, video_uid), user, db)
 
     return _out(video, db, user.id)
 
@@ -433,7 +437,7 @@ def record_video_insight(video_id: int, payload: VideoInsightIn, db: Session = D
     # Do not allow analytics events to be recorded for content the viewer
     # cannot access (private videos and unpublished uploads remain hidden).
     remix_rules.require_author_visible(db, video.user, user.id)
-    _visible_or_404(video, user)
+    _visible_or_404(video, user, db)
     if video.user_id == user.id:
         raise HTTPException(400, "Creator playback is not counted in insights")
     row = models.VideoInsightEvent(video_id=video_id, viewer_id=user.id, event_type=payload.event_type, source=payload.source,

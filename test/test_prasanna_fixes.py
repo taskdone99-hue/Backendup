@@ -95,7 +95,8 @@ def test_reel_share_link(client, make_user, make_reel):
     assert response.status_code == 200, response.text
     body = response.json()
     assert body["reel_id"] == reel.id
-    assert str(reel.id) in body["url"]
+    # the link opens the public page by UID (reels are UID-only since 23 Dec)
+    assert body["url"].endswith(f"/r/{reel.video_uid}")
 
 
 def test_user_reels_endpoint_includes_accepted_collab_reels(client, db, make_user, make_reel):
@@ -117,10 +118,11 @@ def test_user_reels_endpoint_includes_accepted_collab_reels(client, db, make_use
     # Shows on the collaborator's own reels list...
     collaborator_reels = client.get(f"/api/users/{collaborator.id}/reels")
     assert collaborator_reels.status_code == 200, collaborator_reels.text
-    ids = [r["id"] for r in collaborator_reels.json()["items"]]
-    assert reel.id in ids, collaborator_reels.json()
+    # This list identifies reels by `reel_uid` (no numeric reel id).
+    uids = [r["reel_uid"] for r in collaborator_reels.json()["items"]]
+    assert reel.video_uid in uids, collaborator_reels.json()
 
     # ...and still shows on the owner's, without duplicating it.
     owner_reels = client.get(f"/api/users/{owner.id}/reels")
-    owner_ids = [r["id"] for r in owner_reels.json()["items"]]
-    assert owner_ids.count(reel.id) == 1
+    owner_uids = [r["reel_uid"] for r in owner_reels.json()["items"]]
+    assert owner_uids.count(reel.video_uid) == 1

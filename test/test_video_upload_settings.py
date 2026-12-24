@@ -561,8 +561,9 @@ def test_restricted_reel_is_hidden_everywhere_from_other_users(
 
         feed_ids = [i["id"] for i in client.get("/api/reels/feed").json()["items"]]
         assert rid not in feed_ids and plain.id in feed_ids
-        profile_ids = [i["id"] for i in client.get(f"/api/users/{owner.id}/reels").json()["items"]]
-        assert rid not in profile_ids and plain.id in profile_ids
+        # The profile reels list identifies reels by `reel_uid` (no numeric reel id).
+        profile_uids = [i["reel_uid"] for i in client.get(f"/api/users/{owner.id}/reels").json()["items"]]
+        assert reel.video_uid not in profile_uids and plain.video_uid in profile_uids
         assert client.get(f"/api/users/{owner.id}").json()["reels_count"] == 1
 
     client.login(fan)
@@ -578,8 +579,8 @@ def test_restricted_reel_is_hidden_everywhere_from_other_users(
     assert client.get(f"/api/reels/uid/{reel.video_uid}").status_code == 200
     assert client.get(f"/api/reels/uid/{reel.video_uid}/comments").status_code == 200
     assert client.get(f"/api/users/{owner.id}").json()["reels_count"] == 2
-    own = [i["id"] for i in client.get(f"/api/users/{owner.id}/reels").json()["items"]]
-    assert reel.id in own
+    own = [i["reel_uid"] for i in client.get(f"/api/users/{owner.id}/reels").json()["items"]]
+    assert reel.video_uid in own
     assert client.get("/api/reels/home").json()["total"] == 2
 
 
@@ -946,7 +947,9 @@ def test_new_fields_appear_on_every_reel_listing(client, make_user, make_reel):
     client.login(owner)
     for url in ("/api/reels/feed", "/api/reels/home", f"/api/users/{owner.id}/reels"):
         item = client.get(url).json()["items"][0]
-        assert item["id"] == reel.id and NEW_FIELDS <= item.keys(), url
+        # GET /api/users/{user_id}/reels returns `reel_uid` and no numeric reel id.
+        uid = item["reel_uid"] if url.startswith("/api/users/") else item["video_uid"]
+        assert uid == reel.video_uid and NEW_FIELDS <= item.keys(), url
 
 
 def test_all_settings_can_be_combined_without_clobbering_each_other(client, make_user, make_reel):

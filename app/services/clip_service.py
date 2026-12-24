@@ -250,7 +250,7 @@ def store_and_join(
                 "".join(f"file '{p.as_posix()}'\n" for p in segment_paths),
                 encoding="utf-8",
             )
-            final_path = folder / f"{uuid.uuid4().hex}.mp4"
+            final_path = folder / f"c_{uuid.uuid4().hex}.mp4"   # c_ = joined clips (the reel's original)
             _run([
                 "ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0",
                 "-i", str(concat_file), "-c", "copy", "-movflags", "+faststart",
