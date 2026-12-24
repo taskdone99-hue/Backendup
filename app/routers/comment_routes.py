@@ -484,8 +484,11 @@ def like_target(
     liked_reel = None
     if payload.target_type == models.LikeTargetType.post:
         liked_reel = _get_post_or_404(db, payload.target_id)  # (a post: only its like-hiding is used below)
+        # same rule as commenting: blocked -> 404, private account not followed -> 403
+        _require_author_visible_for(db, liked_reel.user, current_user.id)
     elif payload.target_type == models.LikeTargetType.reel:
         liked_reel = _get_reel_or_404(db, payload.target_id)
+        _require_author_visible_for(db, liked_reel.user, current_user.id)
         require_reel_viewable(db, liked_reel, current_user.id)
     elif payload.target_type == models.LikeTargetType.comment:
         _guard_reel_comment(
@@ -702,6 +705,9 @@ def like_reel_by_uid(
     current_user: models.User = Depends(get_current_user),
 ):
     reel = _get_reel_by_uid_or_404(db, reel_uid)
+    # same rule as commenting: blocked -> 404 (a blocked user could like the
+    # reel), private account not followed -> 403
+    _require_author_visible_for(db, reel.user, current_user.id)
     require_reel_viewable(db, reel, current_user.id)
 
     filters = (

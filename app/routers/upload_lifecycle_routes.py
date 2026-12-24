@@ -14,7 +14,7 @@ from app.services.video_settings_service import normalize_age_restriction
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
-from app.services import media_jobs, video_render_service
+from app.services import clip_service, editor_state_service, media_jobs, video_render_service
 from app.routers.media_job_routes import accepted_upload_response
 from app.services.media_service import (
     delete_media_file,
@@ -211,10 +211,32 @@ def initiate_video(
     )
 
 
-def _upload(db, model, uid, file, user, folder, request=None):
+def _store_upload(file, clip_files, clip_specs, folder):
+    """Save the single file, or join the multi-clip upload (clip_service:
+    order kept, per-clip trim / filter / keep_audio) into one file.
+    Returns (url, kind, joined); joined is None for a single file."""
+    if clip_files:
+        joined = clip_service.store_and_join(clip_files, clip_specs, folder,
+                                             max_total_seconds=clip_service.REEL_MAX_SECONDS)
+        return joined["video_url"], "video", joined
+    url, kind = save_upload_file(file, folder, allow_video=True)
+    return url, kind, None
+
+
+def _apply_clip_state(row, joined):
+    """Record the joined clips in editor_state (the renderer treats them as
+    already applied); a later single-file upload drops the old clip list."""
+    state = row.editor_state if isinstance(row.editor_state, dict) else None
+    if joined is not None:
+        row.editor_state = editor_state_service.check_object(clip_service.state_with_clips(state, joined))
+    elif state and "clips" in state:
+        row.editor_state = {key: value for key, value in state.items() if key != "clips"}
+
+
+def _upload(db, model, uid, file, user, folder, request=None, clip_files=None, clip_specs=None):
     row = _get(db, model, uid, user)
     if request is not None and media_jobs.wants_async(request):
-        return _upload_async(db, model, uid, row, file, user, folder)
+        return _upload_async(db, model, uid, row, file, user, folder, clip_files, clip_specs)
 
     # Remember the current state: if this file is rejected, the draft goes
     # back to it (e.g. a draft that already has a good video stays READY /
@@ -224,8 +246,9 @@ def _upload(db, model, uid, file, user, folder, request=None):
     row.upload_progress = 0
     db.commit()
 
+    url = None
     try:
-        url, kind = save_upload_file(file, folder, allow_video=True)
+        url, kind, joined = _store_upload(file, clip_files, clip_specs, folder)
 
         if kind != "video":
             raise HTTPException(400, "File must be a video")
@@ -239,11 +262,14 @@ def _upload(db, model, uid, file, user, folder, request=None):
             )
     except HTTPException:
         db.rollback()
+        if url:
+            delete_media_file(url)  # rejected file / joined video: nothing left behind
         row.upload_status, row.upload_progress = previous_status, previous_progress
         db.commit()
         raise
 
     path = _local_path_from_url(url)
+    _apply_clip_state(row, joined)
 
     row.video_url = url
     row.thumbnail_url = generate_video_thumbnail(
@@ -285,15 +311,23 @@ def _upload(db, model, uid, file, user, folder, request=None):
     }
 
 
-def _upload_async(db, model, uid, row, file, user, folder):
-    """Store the file and queue metadata/thumbnail work: answers 202."""
+def _upload_async(db, model, uid, row, file, user, folder, clip_files=None, clip_specs=None):
+    """Store the file and queue metadata/thumbnail work: answers 202.
+    Clips are joined first (in this request), then handled like one file."""
+    previous_status, previous_progress = row.upload_status, row.upload_progress
     row.upload_status = "UPLOADING"
     row.upload_progress = 0
     db.commit()
-    url, kind = save_upload_file(file, folder, allow_video=True)
+    try:
+        url, kind, joined = _store_upload(file, clip_files, clip_specs, folder)
+    except HTTPException:
+        row.upload_status, row.upload_progress = previous_status, previous_progress
+        db.commit()
+        raise
     if kind != "video":
         delete_media_file(url)
         raise HTTPException(400, "File must be a video")
+    _apply_clip_state(row, joined)
     old_url = row.video_url
     row.video_url = url
     row.upload_status = "PROCESSING"
@@ -324,15 +358,25 @@ _ASYNC_DOC = (
 )
 
 
-@router.put("/api/reels/{reel_uid}/upload", description=_ASYNC_DOC)
+@router.put(
+    "/api/reels/{reel_uid}/upload",
+    description=_ASYNC_DOC + " Multi-clip editor: send `clips` (2-10 videos, joined in this order) "
+    "and optional `clip_settings` instead of `file`.",
+)
 def upload_reel(
     reel_uid: str,
     request: Request,
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(default=None, description="The video. Required unless `clips` is sent."),
+    clips: list[UploadFile] | None = File(
+        default=None, description="Multi-clip editor: 2-10 video files joined in this order (instead of `file`).",
+    ),
+    clip_settings: str | None = Form(default=None, description=clip_service.CLIP_SETTINGS_DESCRIPTION),
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    return _upload(db, models.Reel, reel_uid, file, user, "reels", request)
+    # Same validation and joining as POST /api/reels (before anything is saved).
+    file, clip_files, clip_specs = clip_service.pick_upload(file, clips, clip_settings)
+    return _upload(db, models.Reel, reel_uid, file, user, "reels", request, clip_files, clip_specs)
 
 
 @router.put("/api/videos/{video_uid}/upload", description=_ASYNC_DOC)

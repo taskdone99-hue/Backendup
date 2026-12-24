@@ -78,15 +78,20 @@ def _apply(
     )
 
     if "content_type" in data:
+        content_uid = data.pop("content_uid", None)
+        if content_uid is not None:
+            # Reels / long videos are addressed by their video_uid.
+            data["content_id"] = svc.content_id_for_uid(db, data["content_type"], content_uid)
         svc.require_owned_content(
             db,
             user,
             data["content_type"],
-            data["content_id"],
+            data.get("content_id"),
         )
 
         a.content_type = data.pop("content_type")
-        a.content_id = data.pop("content_id")
+        a.content_id = data.pop("content_id", None)
+    data.pop("content_uid", None)
 
     if "keywords" in data:
         keywords = _normalize_keywords(data.pop("keywords"))

@@ -1159,6 +1159,9 @@ async def create_reel(
         parsed_editor_state = {**(parsed_editor_state or {}), **editing_fields}
         # Reuse the editor-state size/JSON validation for the merged object.
         parsed_editor_state = editor_state_service.check_object(parsed_editor_state)
+    # A filter the renderer can't apply answers 400 here (it used to be
+    # skipped and the reel was published without it).
+    video_render_service.require_supported_filters(parsed_editor_state)
 
     process_async = request is not None and media_jobs.wants_async(request)
 
@@ -1569,6 +1572,7 @@ def _apply_reel_updates(
 
     if "editor_state" in updates:
         reel.editor_state = editor_state_service.check_object(updates["editor_state"])
+        video_render_service.require_supported_filters(reel.editor_state)  # 400 before the commit
 
     if updates.get("location_id") is not None:
         loc_row = db.get(models.Location, updates["location_id"])
@@ -1947,6 +1951,7 @@ def _validate_remix_details(
         raise HTTPException(status_code=400, detail=f"{field}: {err.get('msg', 'invalid value')}")
     if "editor_state" in updates:
         updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
+        video_render_service.require_supported_filters(updates["editor_state"])
 
     if tag_ids:
         # The remix doesn't exist yet, so only its owner matters for visibility.

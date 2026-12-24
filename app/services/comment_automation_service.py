@@ -83,6 +83,23 @@ def missing_fields(a: models.CommentDMAutomation) -> list[str]:
     return missing
 
 
+def content_id_for_uid(db: Session, content_type: str, content_uid: str) -> int:
+    """Numeric id of the reel / long video with this video_uid (404 if none)."""
+    model = CONTENT_MODELS[content_type]
+    row = db.query(model.id).filter(model.video_uid == content_uid).first()
+    if row is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{content_type.capitalize()} not found")
+    return row[0]
+
+
+def content_uid_for(db: Session, content_type: str | None, content_id: int | None) -> str | None:
+    if content_type not in ("reel", "video") or content_id is None:
+        return None
+    model = CONTENT_MODELS[content_type]
+    row = db.query(model.video_uid).filter(model.id == content_id).first()
+    return row[0] if row else None
+
+
 def require_owned_content(db: Session, owner: models.User, content_type: str | None, content_id: int | None):
     if content_type is None:
         return None
@@ -155,6 +172,7 @@ def to_out(db: Session, a: models.CommentDMAutomation) -> schemas.CommentDMFlowA
     return schemas.CommentDMFlowAutomationOut(
         id=a.id, user_id=a.user_id, name=a.name, status=a.status, is_live=a.status == "active",
         content_type=a.content_type, content_id=a.content_id,
+        content_uid=content_uid_for(db, a.content_type, a.content_id),
         reply_enabled=a.reply_enabled, reply_message=a.reply_message,
         keywords=[k.keyword for k in a.keywords], dm_message=a.dm_message,
         reaction_label=a.reaction_label, hook_message=a.hook_message,

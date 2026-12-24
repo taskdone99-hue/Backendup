@@ -648,23 +648,25 @@ def reel_insights_retention(
     user: models.User = Depends(get_current_user),
 ):
     _owned_reel(db, reel_id, user)
-
     rows = _events(db, reel_id).filter(
         models.ReelInsightEvent.event_type.in_(("progress", "view")),
         models.ReelInsightEvent.progress_percent.isnot(None),
     ).all()
-
     if not rows:
         return {"reel_id": reel_id, "available": False, "data": []}
 
-    viewers_by_bucket: dict[int, set[int]] = {}
-    for row in rows:
-        bucket = min(
-            100,
-            int(float(row.progress_percent) // 5) * 5,
-        )
-        viewers_by_bucket.setdefault(bucket, set()).add(row.viewer_id)
+    def bucket(value) -> int:
+        return min(100, int(float(value) // 5) * 5)
 
+    # Points of the curve: the 5 % steps viewers reported (unchanged).
+    # Retained at a point = viewers whose FURTHEST progress reached it, so
+    # the curve never rises. It used to count a viewer only in the bucket of
+    # each event they sent: a viewer who reported just "100 %" was missing
+    # at 40 %, and the curve could go up again.
+    points = sorted({bucket(row.progress_percent) for row in rows})
+    furthest: dict[int, int] = {}
+    for row in rows:
+        furthest[row.viewer_id] = max(furthest.get(row.viewer_id, 0), bucket(row.progress_percent))
     denominator = int(
         _events(db, reel_id).filter(
             models.ReelInsightEvent.event_type.in_(("view", "progress"))
@@ -673,22 +675,29 @@ def reel_insights_retention(
         ).scalar() or 0
     )
 
-    data = [
-        {
+    def pct(count: int):
+        return round(count * 100 / denominator, 2) if denominator else None
+
+    data = []
+    for point in points:
+        retained = sum(1 for top in furthest.values() if top >= point)
+        data.append({
             "progress_percent": point,
-            "retained_viewers": len(viewers),
-            "retention_percent": (
-                round(len(viewers) * 100 / denominator, 2)
-                if denominator else None
-            ),
-        }
-        for point, viewers in sorted(viewers_by_bucket.items())
-    ]
+            "retained_viewers": retained,
+            "retention_percent": pct(retained),
+        })
+    completed = sum(1 for top in furthest.values() if top >= 100)
 
     return {
         "reel_id": reel_id,
         "available": bool(data),
         "data": data,
+        # Completion = viewers who reached 100 % of the reel (new, additive).
+        "completion": {
+            "completed_viewers": completed,
+            "viewers": denominator,
+            "completion_rate_percent": pct(completed),
+        },
     }
 
 

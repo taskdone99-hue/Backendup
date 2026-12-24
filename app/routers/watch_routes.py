@@ -46,6 +46,7 @@ from sqlalchemy.orm import Session
 from app import models, schemas
 from app.auth import get_current_user
 from app.database import get_db
+from app.services.remix_rules import require_author_visible
 from app.services.video_settings_service import require_reel_viewable
 
 
@@ -204,19 +205,23 @@ def start_watch(
     first using the current server time.
     """
 
-    reel = (
-        db.query(models.Reel)
-        .filter(models.Reel.id == body.reel_id)
-        .first()
+    reel_filter = (
+        models.Reel.video_uid == body.reel_uid if body.reel_uid is not None
+        else models.Reel.id == body.reel_id
     )
+    reel = db.query(models.Reel).filter(reel_filter).first()
 
     if reel is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Reel not found",
         )
-    # Nobody can start watching a private / members-only / not-yet-published
-    # reel they couldn't open (the owner and credited collaborators can).
+    # Same access rules as opening the reel: blocked either way -> 404,
+    # private account not followed -> 403 (it used to be possible to log
+    # watch time on such a reel), and nobody can start watching a private /
+    # members-only / not-yet-published reel they couldn't open (the owner
+    # and credited collaborators can).
+    require_author_visible(db, reel.user, current_user.id)
     require_reel_viewable(db, reel, current_user.id)
 
     now = _now()
@@ -243,7 +248,7 @@ def start_watch(
 
     session = models.WatchSession(
         user_id=current_user.id,
-        reel_id=body.reel_id,
+        reel_id=reel.id,
         started_at=now,
         active_owner_id=current_user.id,
         is_valid=True,
@@ -269,6 +274,7 @@ def start_watch(
     return schemas.WatchStartResponse(
         session_id=session.id,
         reel_id=session.reel_id,
+        reel_uid=reel.video_uid,
         started_at=session.started_at,
     )
 
@@ -322,6 +328,7 @@ def end_watch(
     return schemas.WatchEndResponse(
         session_id=session.id,
         reel_id=session.reel_id,
+        reel_uid=db.query(models.Reel.video_uid).filter(models.Reel.id == session.reel_id).scalar(),
         watch_seconds=session.watch_seconds,
         counted=session.is_valid,
     )

@@ -240,7 +240,9 @@ def _filter_items(value, skipped: list[str]) -> list[tuple[str, float]]:
             candidates = [item.get(k) for k in ("filter_id", "id", "name", "type")]
             candidates = [str(c) if isinstance(c, int) and not isinstance(c, bool) else c for c in candidates]
             name = next((c for c in candidates if editor_filters.lookup(c) is not None), None) \
-                or item.get("name") or item.get("id") or item.get("type")
+                or next((c for c in (candidates[2], candidates[1], candidates[3], candidates[0])
+                         if isinstance(c, str) and c.strip()), None)
+            # (name, id, type as before; an unknown numeric id is reported, not dropped)
             intensity = _num(item.get("intensity", 1.0), f"filter {name} intensity", skipped, low=0, high=1)
             intensity = 1.0 if intensity is None else intensity
         else:
@@ -252,6 +254,37 @@ def _filter_items(value, skipped: list[str]) -> list[tuple[str, float]]:
         entry = editor_filters.lookup(name)
         out.append((entry.key if entry else name.strip().lower(), intensity))
     return out
+
+
+def unsupported_filters(state) -> list[str]:
+    """Colour filters in an editor_state (filters / filter / filter_id) that
+    the catalog (GET /api/filters) doesn't know."""
+    if not isinstance(state, dict):
+        return []
+    names = [name for name, _ in _filter_items(state.get("filters"), []) + _filter_items(state.get("filter"), [])]
+    filter_id = state.get("filter_id")
+    if isinstance(filter_id, int) and not isinstance(filter_id, bool):
+        filter_id = str(filter_id)
+    if isinstance(filter_id, str) and filter_id.strip():
+        names.append(filter_id.strip())
+    for clip in state.get("clips") or []:
+        if isinstance(clip, dict) and clip.get("filter") not in (None, ""):
+            names.append(str(clip["filter"]))
+    return [name for name in names
+            if editor_filters.lookup(name) is None and name.strip().lower() not in EFFECT_NAMES]
+
+
+def require_supported_filters(state) -> None:
+    """400 before anything is saved when editor_state names a filter the
+    server renderer can't apply (reels / long videos)."""
+    unknown = unsupported_filters(state)
+    if unknown:
+        from fastapi import HTTPException
+
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown editor filter '{unknown[0]}' in editor_state. See GET /api/filters.",
+        )
 
 
 def _effect_items(value, skipped: list[str]) -> list[tuple[str, float]]:
@@ -457,6 +490,10 @@ def _filter_chain(name: str, i: float) -> str | None:
     """Colour filter by catalog name / alias / numeric id (see editor_filters,
     which GET /api/filters also serves). "" = no change, None = unknown."""
     return editor_filters.chain(name, i)
+
+
+# Effects the renderer draws itself; the app may also list them under `filters`.
+EFFECT_NAMES = frozenset({"blur", "gaussian_blur", "vignette", "grain", "noise", "sharpen", "sharp"})
 
 
 def _effect_chain(name: str, value: float) -> str | None:
@@ -741,8 +778,12 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
         applied.append(f"rotate {settings.rotation:g}°")
     for name, intensity in settings.filters:
         chain = _filter_chain(name, intensity)
+        if chain is None and name in EFFECT_NAMES:
+            chain = _effect_chain(name, intensity)   # e.g. "grain" sent under filters
         if chain is None:
-            skipped.append(f"filter '{name}' is not supported by the server renderer")
+            # Never publish without a filter the user picked (it used to be
+            # skipped and the reel went out unfiltered with a warning).
+            raise RenderError(f"filter '{name}' is not supported by the server renderer (see GET /api/filters)")
         elif chain:
             v.append(chain)
             applied.append(f"filter {name}")
