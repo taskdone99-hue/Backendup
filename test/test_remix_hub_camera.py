@@ -628,3 +628,85 @@ def test_remix_keeps_zoom_position_and_cool_from_editor_state(client, make_user,
     assert remix.editor_state == state and remix.remix_layout == "pip" and remix.remixed_from_id == original.id
     job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=remix.id, kind="render").one()
     assert {"filter cool", "zoom x1.5 at (0.3, 0.6)"} <= set(job.result["applied"]) and job.result["skipped"] == []
+
+
+# ------------------------------------------------------------------ deleting a published remix
+
+def _static_file(static_dir, url):
+    return static_dir / url.split("/static/", 1)[1]
+
+
+def test_owner_deletes_a_published_remix_and_everything_attached(client, db, make_user, original, static_dir):
+    fan, tagged, other = make_user("remix_owner"), make_user("tagged_friend"), make_user("other_fan")
+    client.login(fan)
+    r = _remix(client, original, layout="top_bottom", tag_user_ids=tagged.id, collaborator_user_ids=tagged.id)
+    assert r.status_code == 201, r.text
+    remix = r.json()
+    rid, ruid = remix["id"], remix["video_uid"]
+    files = [_static_file(static_dir, remix["video_url"])]
+    assert all(p.exists() for p in files)
+    assert db.query(models.ReelTag).filter_by(reel_id=rid).count() == 1
+
+    client.login(other)
+    assert client.post(f"/api/reels/uid/{ruid}/like").status_code == 201
+    assert client.post(f"/api/reels/uid/{ruid}/comments", json={"content": "nice"}).status_code == 201
+    assert client.post(f"/api/reels/uid/{ruid}/save").status_code == 200
+    from datetime import datetime, timezone
+    db.add(models.WatchSession(reel_id=rid, user_id=other.id, started_at=datetime.now(timezone.utc)))
+    db.commit()
+    _view(db, db.get(models.Reel, rid), other)
+    child = _remix(client, db.get(models.Reel, rid), layout="pip").json()       # a remix of the remix
+
+    # auth and ownership: nobody else can delete it, and nothing is touched
+    client.login(None)
+    assert client.delete(f"/api/reels/uid/{ruid}").status_code == 401
+    for who in (original.user, other, tagged):
+        client.login(who)
+        r = client.delete(f"/api/reels/uid/{ruid}")
+        assert r.status_code == 403 and r.json()["message"] == "You can only delete your own reels"
+    assert db.get(models.Reel, rid) is not None
+
+    client.login(fan)
+    r = client.delete(f"/api/reels/uid/{ruid}")
+    assert r.status_code == 200, r.text                      # was 409: reel_tags still referenced it
+    assert r.json() == {"message": "Reel deleted"}
+    db.expire_all()
+    assert db.get(models.Reel, rid) is None
+    for model in (models.ReelTag, models.ReelCollaborator, models.Comment, models.WatchSession, models.ReelInsightEvent):
+        assert db.query(model).filter_by(reel_id=rid).count() == 0, model.__name__
+    assert db.query(models.Like).filter_by(target_type=models.LikeTargetType.reel, target_id=rid).count() == 0
+    assert db.query(models.SavedItem).filter_by(target_type=models.SavedItemType.reel, target_id=rid).count() == 0
+    assert not any(p.exists() for p in files)
+    # only the requested remix: the original and the remix of the remix stay
+    assert db.get(models.Reel, original.id) is not None
+    assert _static_file(static_dir, original.video_url).exists()
+    assert db.get(models.Reel, child["id"]) is not None
+
+    client.login(other)
+    assert client.get(f"/api/reels/uid/{ruid}").status_code == 404
+    assert ruid not in client.get(f"/api/users/{fan.id}/reels").text
+    assert ruid not in client.get(f"/api/reels/uid/{original.video_uid}/remixes").text
+    assert ruid not in client.get("/api/reels/feed?limit=50").text
+    assert ruid not in client.get("/api/saved").text
+    assert client.get(f"/api/reels/uid/{child['video_uid']}").json()["remix_of"] is None
+    client.login(fan)
+    assert client.delete(f"/api/reels/uid/{ruid}").status_code == 404
+    assert client.delete("/api/reels/uid/no-such-reel").status_code == 404
+
+
+def test_normal_reel_delete_still_works_with_and_without_tags(client, db, make_user, make_reel):
+    owner, friend = make_user("normal_owner"), make_user("normal_friend")
+    plain = make_reel(owner, video_uid=str(uuid.uuid4()))
+    tagged = make_reel(owner, video_uid=str(uuid.uuid4()))
+    db.add(models.ReelTag(reel_id=tagged.id, user_id=friend.id))
+    db.commit()
+    client.login(friend)
+    assert client.delete(f"/api/reels/uid/{plain.video_uid}").status_code == 403
+    client.login(owner)
+    for reel in (plain, tagged):
+        rid = reel.id
+        r = client.delete(f"/api/reels/uid/{reel.video_uid}")
+        assert r.status_code == 200 and r.json() == {"message": "Reel deleted"}, r.text
+        db.expire_all()
+        assert db.get(models.Reel, rid) is None
+        assert db.query(models.ReelTag).filter_by(reel_id=rid).count() == 0

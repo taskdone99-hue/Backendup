@@ -99,8 +99,12 @@ def save_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_cu
     video = _visible_or_404(_video(db, video_id), user, db)
     saved = db.query(models.VideoSavedItem).filter_by(video_id=video_id, user_id=user.id).first()
     if saved is None:
-        saved = models.VideoSavedItem(video_id=video_id, user_id=user.id)
-        db.add(saved); db.commit(); db.refresh(saved)
+        db.add(models.VideoSavedItem(video_id=video_id, user_id=user.id))
+        try:
+            db.commit()
+        except IntegrityError:
+            # A second save sent at the same moment hit uq_video_saved_user: one save stays.
+            db.rollback()
     count = db.query(models.VideoSavedItem).filter_by(video_id=video_id).count()
     hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
     return {"message": "Video saved", "video_id": video_id, "saved": True,

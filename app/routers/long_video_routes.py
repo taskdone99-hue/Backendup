@@ -202,6 +202,12 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
                                                  models.VideoLike.user_id == viewer_id).first() is not None
             if db is not None and viewer_id is not None else False
         ),
+        # Additive: whether the viewer saved it (POST / DELETE /api/videos/{video_id}/save).
+        "is_saved": (
+            db.query(models.VideoSavedItem.id).filter(models.VideoSavedItem.video_id == row.id,
+                                                      models.VideoSavedItem.user_id == viewer_id).first() is not None
+            if db is not None and viewer_id is not None else False
+        ),
         "comments_count": (
             _visible_comments_count(db, row, viewer_id)
             if db is not None and not (owner and owner.hide_comments and viewer_id != row.user_id) else None

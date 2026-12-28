@@ -1745,6 +1745,11 @@ def delete_reel(
     db.query(models.SeriesReel).filter(models.SeriesReel.reel_id == reel_id).delete(
         synchronize_session=False
     )
+    # People tagged in the reel (reel_tags.reel_id is a RESTRICT foreign key):
+    # any reel or remix with a tagged user used to answer 409 here.
+    db.query(models.ReelTag).filter(models.ReelTag.reel_id == reel_id).delete(
+        synchronize_session=False
+    )
     # Audio.source_reel_id is nullable and only an optional "traced back
     # to" reference — null it out rather than deleting the Audio row
     # itself, since a bookmarked sound should survive its source reel

@@ -4,6 +4,7 @@ from typing import Literal
 from fastapi.concurrency import run_in_threadpool
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app import models, schemas
 from app.services.long_video_visibility import can_view_video
@@ -346,7 +347,12 @@ def like_video(video_id: int, db: Session = Depends(get_db), user: models.User =
         raise HTTPException(404, "Video not found")
     row = db.query(models.VideoLike).filter_by(video_id=video_id, user_id=user.id).first()
     if row is None:
-        row = models.VideoLike(video_id=video_id, user_id=user.id); db.add(row); db.commit()
+        db.add(models.VideoLike(video_id=video_id, user_id=user.id))
+        try:
+            db.commit()
+        except IntegrityError:
+            # A second like sent at the same moment hit uq_video_like_user: one like stays.
+            db.rollback()
     count = db.query(models.VideoLike).filter_by(video_id=video_id).count()
     return {"message": "Video liked", "video_id": video_id, "liked": True, "likes_count": count}
 
