@@ -287,3 +287,77 @@ def test_deleting_gif_comments_on_reels_and_posts_removes_their_files(client, db
     assert client.delete(f"/api/comments/post/{post.id}/{p['id']}").status_code == 200    # global API, numeric ids
     assert not path_of(p).exists()
 
+
+
+# ---------------------------------------------------------------- 28 Dec: edit post / reel comments
+# There was no way to edit a post or reel comment (only add / delete).
+# PATCH /api/comments/{comment_id} (numeric id, next to DELETE /api/comments/{comment_id}).
+
+def test_edit_post_and_reel_comments(client, db, make_user, make_post, make_reel, monkeypatch):
+    from app.services import comment_automation_service
+
+    calls = []
+
+    async def fake_on_comment_created(db_, comment):
+        calls.append(comment.id)
+
+    monkeypatch.setattr(comment_automation_service, "on_comment_created", fake_on_comment_created)
+    owner, fan, other = make_user("ce_owner"), make_user("ce_fan"), make_user("ce_other")
+    post, reel = make_post(owner), make_reel(owner)
+    targets = {"post": (f"/api/posts/{post.id}/comments", f"/api/posts/{post.id}"),
+               "reel": (f"/api/reels/uid/{reel.video_uid}/comments", f"/api/reels/uid/{reel.video_uid}")}
+    for kind, (add, detail) in targets.items():
+        client.login(fan)
+        c = client.post(add, json={"content": "first take"}).json()
+        assert c["edited_at"] is None
+        r = client.patch(f"/api/comments/{c['id']}", json={"content": "  second take  "})
+        assert r.status_code == 200, r.text
+        assert r.json()["content"] == "second take" and r.json()["edited_at"] and r.json()["id"] == c["id"]
+        row = db.get(models.Comment, c["id"])
+        db.refresh(row)
+        assert row.content == "second take" and row.edited_at is not None
+        assert client.get(detail).json()["comments_count"] == 1                # edits never change counts
+        assert any(i["content"] == "second take" and i["edited_at"] for i in client.get(add).json()["items"])
+        same = client.patch(f"/api/comments/{c['id']}", json={"content": "second take"})
+        assert same.status_code == 200 and same.json()["edited_at"] == r.json()["edited_at"]   # no change, no new stamp
+        for payload in ({"content": "  "}, {"content": "x" * 2201}, {}):
+            assert client.patch(f"/api/comments/{c['id']}", json=payload).status_code == 400
+        client.login(owner)                                                   # the content owner can't edit it
+        reply = client.post(f"/api/comments/{c['id']}/reply", json={"content": "thanks"}).json()
+        r = client.patch(f"/api/comments/{c['id']}", json={"content": "owner edit"})
+        assert r.status_code == 403 and r.json()["message"] == "You can only edit your own comments"
+        assert client.patch(f"/api/comments/{reply['id']}", json={"content": "thanks a lot"}).json()["parent_id"] == c["id"]
+        client.login(other)
+        assert client.patch(f"/api/comments/{c['id']}", json={"content": "x"}).status_code == 403
+        client.login(None)
+        assert client.patch(f"/api/comments/{c['id']}", json={"content": "x"}).status_code == 401
+        client.login(fan)
+        assert client.patch("/api/comments/99999999", json={"content": "x"}).status_code == 404
+        assert client.get(detail).json()["comments_count"] == 2
+        db.refresh(row)
+        assert row.content == "second take"
+    assert len(calls) == 4          # 2 comments + 2 replies; the edits did not re-run Comment-to-DM
+
+    client.login(fan)                                                         # @mention added by an edit notifies once
+    c = client.post(targets["post"][0], json={"content": "nice"}).json()
+    client.patch(f"/api/comments/{c['id']}", json={"content": f"nice @{other.username}"})
+    client.patch(f"/api/comments/{c['id']}", json={"content": f"really nice @{other.username}"})
+    assert db.query(models.Notification).filter_by(user_id=other.id, type=models.NotificationType.mention).count() == 1
+
+    reel_comment = client.post(targets["reel"][0], json={"content": "hello"}).json()
+    reel.comments_enabled = False
+    db.commit()
+    r = client.patch(f"/api/comments/{reel_comment['id']}", json={"content": "edited"})
+    assert r.status_code == 403 and r.json()["message"] == "Comments are turned off for this reel"
+    reel.comments_enabled = True
+    db.add(models.UserBlock(blocker_id=owner.id, blocked_id=fan.id))
+    db.commit()
+    assert client.patch(f"/api/comments/{reel_comment['id']}", json={"content": "edited"}).status_code == 404
+    assert db.get(models.Comment, reel_comment["id"]).content == "hello"
+
+
+def test_schema_sync_adds_comment_edited_at():
+    from app import schema_sync
+
+    assert ("edited_at", "DATETIME NULL") in schema_sync._REQUIRED_COLUMNS["comments"]
+    assert models.Comment.__table__.c.edited_at.nullable

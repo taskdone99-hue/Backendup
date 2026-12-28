@@ -7,6 +7,8 @@ from typing import Literal
 
 from fastapi.concurrency import run_in_threadpool
 from fastapi.encoders import jsonable_encoder
+from datetime import datetime, timezone
+
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Path, Query, UploadFile, status
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, joinedload
@@ -154,7 +156,8 @@ def _target_exists(db: Session, target_type: models.LikeTargetType, target_id: i
     return db.query(model).filter(model.id == target_id).first() is not None
 
 
-async def _notify_comment_mentions(db: Session, comment: models.Comment, author: models.User) -> None:
+async def _notify_comment_mentions(db: Session, comment: models.Comment, author: models.User,
+                                   *, edited: bool = False) -> None:
     newly_mentioned = sync_mentions(
         db, models.MentionTargetType.comment, comment.id, comment.content, author.id
     )
@@ -170,6 +173,8 @@ async def _notify_comment_mentions(db: Session, comment: models.Comment, author:
         )
     if newly_mentioned:
         db.commit()
+    if edited:
+        return  # an edit is not a new comment: no Comment-to-DM automation
     # Every new post/reel comment flows through here (add, media, reply,
     # uid variants), so this is the single trigger point for Comment-to-DM
     # automation. It never raises.
@@ -407,6 +412,37 @@ def like_comment(
     like_out = schemas.LikeOut.model_validate(existing)
     like_out.user = schemas.UserSummaryOut.model_validate(existing.user)
     return schemas.LikeActionResponse(message="Comment liked", like=like_out, likes_count=count)
+
+
+@router.patch("/api/comments/{comment_id}", response_model=schemas.CommentOut)
+async def edit_comment(
+    comment_id: int,
+    payload: schemas.CommentCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Edit the text of your own post / reel comment or reply (same rules as
+    adding one: trimmed, 1-2200 characters). Only the author can edit. The
+    post / reel must still be visible to you, and a reel's comments must be
+    on. A photo / GIF comment keeps its media and gets a new caption. Sets
+    `edited_at`; counts don't change. Long-video comments:
+    PATCH /api/videos/uid/{video_uid}/comments/{comment_id}."""
+    comment = _get_comment_or_404(db, comment_id)
+    if comment.user_id != current_user.id:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can only edit your own comments")
+    _guard_reel_comment(db, comment, current_user.id, writing=True)
+    if payload.content != comment.content:
+        comment.content = payload.content
+        comment.edited_at = datetime.now(timezone.utc)
+        db.commit()
+        db.refresh(comment)
+        await _notify_comment_mentions(db, comment, current_user, edited=True)   # newly @mentioned users only
+    owner_id = None
+    if comment.post_id is not None:
+        owner_id = _get_post_or_404(db, comment.post_id).user_id
+    elif comment.reel_id is not None:
+        owner_id = _get_reel_or_404(db, comment.reel_id).user_id
+    return _to_comment_out(db, comment, current_user.id, owner_id)
 
 
 @router.delete("/api/comments/{comment_id}", response_model=schemas.MessageResponse)

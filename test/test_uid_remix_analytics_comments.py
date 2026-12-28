@@ -410,7 +410,7 @@ def test_global_comments_reject_unknown_content_type(client, make_user):
 # ============================== Global comments for posts: numeric post id only
 
 GP_KEYS = {"id", "post_id", "reel_id", "user_id", "user", "parent_id", "content", "media_url", "media_type",
-           "created_at", "likes_count", "replies_count", "is_liked", "like_id"}
+           "created_at", "edited_at", "likes_count", "replies_count", "is_liked", "like_id"}
 
 
 def test_global_post_comments_round_trip_by_id(client, db, make_user, make_post):

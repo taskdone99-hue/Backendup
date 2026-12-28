@@ -601,3 +601,30 @@ def test_long_video_remix_attribution_block_and_remove(client, make_user, db):
     client.login(b)
     assert client.delete(url).json()["message"] == "Remix removed"
     assert client.delete(url).status_code == 404
+
+
+# ---------------------------------------------------------------- 28 Dec: remix editor_state is validated
+@pytest.mark.parametrize("state,needle", [
+    ({"zoom": "max"}, "zoom"), ({"position": {"x": 0.1, "y": 0.5}}, "needs zoom"), ({"filters": [{"name": "sparkle"}]}, "sparkle"),
+])
+def test_remix_editor_state_that_cant_be_applied_is_rejected(client, make_user, original, db, state, needle):
+    import json
+
+    client.login(make_user("rx_bad_state"))
+    before = db.query(models.Reel).count()
+    r = _remix(client, original, title="Remix", layout="top_bottom", editor_state=json.dumps(state))
+    assert r.status_code == 400 and needle in r.json()["message"], r.text
+    assert db.query(models.Reel).count() == before                           # no remix row
+
+
+def test_remix_keeps_zoom_position_and_cool_from_editor_state(client, make_user, original, db):
+    import json
+
+    client.login(make_user("rx_state"))
+    state = {"zoom": 1.5, "position": {"x": 0.3, "y": 0.6}, "filters": [{"name": "cool"}]}
+    r = _remix(client, original, title="Remix", layout="pip", editor_state=json.dumps(state))
+    assert r.status_code == 201, r.text
+    remix = db.get(models.Reel, r.json()["id"])
+    assert remix.editor_state == state and remix.remix_layout == "pip" and remix.remixed_from_id == original.id
+    job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=remix.id, kind="render").one()
+    assert {"filter cool", "zoom x1.5 at (0.3, 0.6)"} <= set(job.result["applied"]) and job.result["skipped"] == []

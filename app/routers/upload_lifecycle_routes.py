@@ -216,8 +216,13 @@ def _store_upload(file, clip_files, clip_specs, folder):
     order kept, per-clip trim / filter / keep_audio) into one file.
     Returns (url, kind, joined); joined is None for a single file."""
     if clip_files:
-        joined = clip_service.store_and_join(clip_files, clip_specs, folder,
-                                             max_total_seconds=clip_service.REEL_MAX_SECONDS)
+        if folder == "videos":   # same limits as POST /api/videos with clips
+            from app.routers.long_video_routes import VIDEO_MAX_BYTES, VIDEO_MAX_SECONDS
+            joined = clip_service.store_and_join(clip_files, clip_specs, folder,
+                                                 max_total_seconds=VIDEO_MAX_SECONDS, max_video_bytes=VIDEO_MAX_BYTES)
+        else:
+            joined = clip_service.store_and_join(clip_files, clip_specs, folder,
+                                                 max_total_seconds=clip_service.REEL_MAX_SECONDS)
         return joined["video_url"], "video", joined
     url, kind = save_upload_file(file, folder, allow_video=True)
     return url, kind, None
@@ -282,7 +287,7 @@ def _upload(db, model, uid, file, user, folder, request=None, clip_files=None, c
     if model is models.Reel:
         row.duration_seconds = meta["duration_seconds"]
     else:
-        row.mime_type = file.content_type or "video/mp4"
+        row.mime_type = (file.content_type if file is not None else None) or "video/mp4"  # clips: the joined MP4
         row.file_size = path.stat().st_size if path else 0
         row.duration_seconds = meta["duration_seconds"]
         row.width = meta["width"]
@@ -295,7 +300,7 @@ def _upload(db, model, uid, file, user, folder, request=None, clip_files=None, c
         )
 
         if not row.title:
-            row.title = (file.filename or "Untitled video")[:150]
+            row.title = ((file.filename if file is not None else None) or "Untitled video")[:150]
 
     db.commit()
     db.refresh(row)
@@ -334,10 +339,10 @@ def _upload_async(db, model, uid, row, file, user, folder, clip_files=None, clip
     row.upload_progress = 100
     if model is models.Video:
         path = _local_path_from_url(url)
-        row.mime_type = file.content_type or "video/mp4"
+        row.mime_type = (file.content_type if file is not None else None) or "video/mp4"  # clips: the joined MP4
         row.file_size = path.stat().st_size if path else 0
         if not row.title:
-            row.title = (file.filename or "Untitled video")[:150]
+            row.title = ((file.filename if file is not None else None) or "Untitled video")[:150]
     db.commit()
     if old_url and old_url != url:
         delete_media_file(old_url)
@@ -379,15 +384,25 @@ def upload_reel(
     return _upload(db, models.Reel, reel_uid, file, user, "reels", request, clip_files, clip_specs)
 
 
-@router.put("/api/videos/{video_uid}/upload", description=_ASYNC_DOC)
+@router.put(
+    "/api/videos/{video_uid}/upload",
+    description=_ASYNC_DOC + " Multi-clip editor: send `clips` (2-10 horizontal videos, joined in this order) "
+    "and optional `clip_settings` instead of `file`.",
+)
 def upload_video(
     video_uid: str,
     request: Request,
-    file: UploadFile = File(...),
+    file: UploadFile | None = File(default=None, description="The video. Required unless `clips` is sent."),
+    clips: list[UploadFile] | None = File(
+        default=None, description="Multi-clip editor: 2-10 video files joined in this order (instead of `file`).",
+    ),
+    clip_settings: str | None = Form(default=None, description=clip_service.CLIP_SETTINGS_DESCRIPTION),
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    return _upload(db, models.Video, video_uid, file, user, "videos", request)
+    # Same validation and joining as POST /api/videos with clips (before anything is saved).
+    file, clip_files, clip_specs = clip_service.pick_upload(file, clips, clip_settings)
+    return _upload(db, models.Video, video_uid, file, user, "videos", request, clip_files, clip_specs)
 
 
 def _status(db, model, uid, user):

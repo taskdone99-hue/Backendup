@@ -1325,6 +1325,8 @@ class Comment(Base):
     media_url = Column(String(1000), nullable=True)
     media_type = Column(String(20), nullable=True)  # photo or gif
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # Set when the author edits the text (PATCH /api/comments/{comment_id}); NULL = never edited.
+    edited_at = Column(DateTime(timezone=True), nullable=True)
 
     post = relationship("Post", foreign_keys=[post_id])
     user = relationship("User", foreign_keys=[user_id])

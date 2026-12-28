@@ -1841,6 +1841,7 @@ class CommentOut(BaseModel):
     media_url: str | None = None
     media_type: str | None = None
     created_at: datetime
+    edited_at: datetime | None = None   # null until the author edits the text
     likes_count: int = 0
     replies_count: int = 0
     is_liked: bool = False

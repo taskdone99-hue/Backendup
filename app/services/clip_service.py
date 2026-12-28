@@ -16,9 +16,10 @@ from app.services import editor_filters, media_service, video_render_service
 
 
 CLIP_SETTINGS_DESCRIPTION = (
-    'Optional JSON array with one object per clip. Allowed keys: start, end, '
-    'filter_id, keep_audio. Example: '
-    '[{"start":0,"end":5},{"filter_id":11,"keep_audio":false}]'
+    'Optional JSON array with one object per clip, in clip order. Allowed keys: start, end, '
+    'filter_id, keep_audio, crop {x, y, width, height} (0..1), zoom (1..5), '
+    'position {x, y} (0..1, centre of the zoomed view; needs zoom > 1), rotation (degrees). Example: '
+    '[{"start":0,"end":5,"zoom":1.5,"position":{"x":0.3,"y":0.5}},{"filter_id":11,"keep_audio":false,"rotation":90}]'
 )
 # Reels can contain up to ten minutes of source footage in the multi-clip editor.
 REEL_MAX_SECONDS = 600.0
@@ -74,7 +75,7 @@ def pick_upload(
             _bad(f"clip_settings must contain exactly one object per clip ({len(clip_list)} clips required)")
 
     specs: list[dict[str, Any]] = []
-    allowed = {"start", "end", "filter_id", "keep_audio"}
+    allowed = {"start", "end", "filter_id", "keep_audio", "crop", "zoom", "position", "rotation"}
     for index, item in enumerate(raw_settings):
         if not isinstance(item, dict):
             _bad(f"clip_settings[{index}] must be an object")
@@ -92,12 +93,23 @@ def pick_upload(
         if not isinstance(keep_audio, bool):
             _bad(f"clips[{index}].keep_audio must be a boolean")
         filter_entry = editor_filters.lookup(filter_id) if filter_id is not None else None
+        # zoom / position / rotation / crop per clip (they used to be refused as
+        # unknown fields, so the app couldn't send them for multi-clip reels)
+        problems: list[str] = []
+        crop, zoom, position, rotation = video_render_service.parse_frame_edits(
+            item, f"clip_settings[{index}].", problems)
+        if problems:
+            _bad(problems[0])
         specs.append({
             "start": start,
             "end": end,
             "filter_id": filter_id,
             "filter": filter_entry.key if filter_entry else None,
             "keep_audio": keep_audio,
+            "crop": crop,
+            "zoom": zoom,
+            "position": position,
+            "rotation": rotation,
         })
     return None, clip_list, specs
 
@@ -200,6 +212,10 @@ def store_and_join(
                 "filter_id": spec.get("filter_id"),
                 "keep_audio": bool(spec.get("keep_audio", True)) and bool(info.get("has_audio")),
                 "has_audio": bool(info.get("has_audio")),
+                "crop": spec.get("crop"),
+                "zoom": spec.get("zoom"),
+                "position": spec.get("position"),
+                "rotation": spec.get("rotation"),
             })
         if total_duration > float(max_total_seconds) + 0.001:
             _bad(f"Combined trimmed clips exceed {max_total_seconds:g} seconds")
@@ -214,7 +230,9 @@ def store_and_join(
                 chain = editor_filters.chain(segment["filter_id"]) if segment["filter_id"] is not None else ""
                 if chain is None:
                     _bad(f"clips[{index}]: unknown editor filter")
-                video_filters = []
+                transforms, _labels = video_render_service.frame_edit_filters(
+                    segment["crop"], segment["zoom"], segment["position"], segment["rotation"])
+                video_filters = list(transforms)   # crop -> zoom / position -> rotation, then the filter
                 if chain:
                     video_filters.append(chain)
                 video_filters.extend([
@@ -281,6 +299,10 @@ def store_and_join(
                     "filter": item["filter"],
                     "keep_audio": item["keep_audio"],
                     "audio_kept": item["keep_audio"],
+                    "crop": list(item["crop"]) if item["crop"] else None,
+                    "zoom": item["zoom"],
+                    "position": list(item["position"]) if item["position"] else None,
+                    "rotation": item["rotation"],
                 }
                 for i, item in enumerate(segments)
             ],

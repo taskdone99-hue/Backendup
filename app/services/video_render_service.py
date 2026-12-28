@@ -18,7 +18,8 @@ docs, the existing form fields and columns):
 
   editor_state.trim {start, end}            -> trim (seconds)
   editor_state.crop {x, y, width, height}   -> crop (0..1 fractions)
-  editor_state.zoom                         -> centre zoom (>= 1)
+  editor_state.zoom                         -> zoom (1..5)
+  editor_state.position {x, y}              -> centre of the zoomed view (0..1 fractions, default 0.5, 0.5)
   editor_state.rotation                     -> rotation (degrees)
   editor_state.filters [{name, intensity}]  -> colour filters
   editor_state.filter {name, intensity}     -> colour filter (story-style shape)
@@ -38,9 +39,12 @@ docs, the existing form fields and columns):
   Reel.audio_id / audio_start_seconds / remix_layout / remix_speed / remix_filter / remix_seconds
   editor_state.client_rendered = true      -> the app already baked the edits in: no render
 
-Anything present but not renderable (an unknown filter name, emoji/image
-stickers, malformed values) is never dropped silently: it is logged and
-listed under `skipped` in the render result (GET /api/media/jobs/{upload_id}).
+Malformed or unsupported edits (an unknown filter, a zoom that isn't a
+number, a crop outside the frame, position without zoom, ...) answer 400
+before anything is saved (require_supported_filters / editor_state_errors).
+Anything that still can't be drawn at render time (a sticker whose image is
+gone) is listed under `skipped` in the render result
+(GET /api/media/jobs/{upload_id}).
 
 Output: H.264 (yuv420p, +faststart) + AAC, validated with ffprobe (video
 stream present, audio stream present when a sound was expected, duration as
@@ -87,7 +91,7 @@ FONT_CANDIDATES = (
 # editor_state keys the renderer reads (anything else is reported under
 # "ignored" so a contract mismatch with the app is visible, not silent).
 KNOWN_STATE_KEYS = {
-    "trim", "crop", "zoom", "rotation", "filters", "filter", "filter_id", "effects", "texts", "stickers",
+    "trim", "crop", "zoom", "position", "rotation", "filters", "filter", "filter_id", "effects", "texts", "stickers",
     "playback_speed", "audio", "client_rendered",
     "clips",   # multi-clip metadata: already applied when the clips were joined (clip_service)
 }
@@ -152,6 +156,7 @@ class RenderSettings:
     trim_end: float | None = None
     crop: tuple[float, float, float, float] | None = None
     zoom: float | None = None
+    position: tuple[float, float] | None = None   # centre of the zoomed view (0..1)
     rotation: float | None = None
     filters: list[tuple[str, float]] = field(default_factory=list)
     effects: list[tuple[str, float]] = field(default_factory=list)
@@ -190,7 +195,7 @@ class RenderSettings:
         return {
             "trim": [self.trim_start, self.trim_end] if (self.trim_start or self.trim_end is not None) else None,
             "crop": list(self.crop) if self.crop else None,
-            "zoom": self.zoom, "rotation": self.rotation,
+            "zoom": self.zoom, "position": list(self.position) if self.position else None, "rotation": self.rotation,
             "filters": [{"name": n, "intensity": i} for n, i in self.filters],
             "effects": [{"name": n, "value": v} for n, v in self.effects],
             "texts": len(self.texts),
@@ -221,6 +226,121 @@ def _num(value, name: str, skipped: list[str], *, low=None, high=None):
         skipped.append(f"{name}: {number:g} is outside {low}..{high}")
         return None
     return number
+
+
+def parse_frame_edits(src: dict, prefix: str, errors: list[str]):
+    """crop {x, y, width, height}, zoom, position {x, y} and rotation from an
+    editor_state (prefix "") or one clip's settings (prefix "clip_settings[i]."),
+    validated. Returns (crop, zoom, position, rotation); problems go to
+    `errors`. Shared by the single-video renderer and the multi-clip joiner."""
+    crop = None
+    raw = src.get("crop")
+    if isinstance(raw, dict):
+        vals = [_num(raw.get(k), f"{prefix}crop.{k}", errors, low=0, high=1) for k in ("x", "y", "width", "height")]
+        if None in vals and not any(f"{prefix}crop." in e for e in errors):
+            errors.append(f"{prefix}crop: needs numbers x, y, width and height (0..1)")
+        elif None not in vals and vals[2] > 0 and vals[3] > 0 and vals[0] + vals[2] <= 1.0001 and vals[1] + vals[3] <= 1.0001:
+            if not (vals[0] == 0 and vals[1] == 0 and vals[2] >= 0.999 and vals[3] >= 0.999):
+                crop = tuple(vals)
+        elif None not in vals:
+            errors.append(f"{prefix}crop: the box must lie inside the frame")
+    elif raw is not None:
+        errors.append(f"{prefix}crop: must be an object {{x, y, width, height}}")
+
+    if isinstance(src.get("zoom"), bool):
+        errors.append(f"{prefix}zoom: must be a number from 1 to 5")
+    zoom = _num(src.get("zoom"), f"{prefix}zoom", errors, low=1, high=5)
+    zoom = zoom if zoom and zoom > 1 else None
+
+    position = None
+    raw = src.get("position")
+    if isinstance(raw, dict):
+        px = _num(raw.get("x", 0.5), f"{prefix}position.x", errors, low=0, high=1)
+        py = _num(raw.get("y", 0.5), f"{prefix}position.y", errors, low=0, high=1)
+        if px is not None and py is not None and (abs(px - 0.5) > 1e-6 or abs(py - 0.5) > 1e-6):
+            if zoom is None:
+                errors.append(f"{prefix}position: moving the frame needs zoom > 1 (there is nothing to move otherwise)")
+            else:
+                position = (px, py)
+    elif raw is not None:
+        errors.append(f"{prefix}position: must be an object {{x, y}} (0..1, centre of the view)")
+
+    if isinstance(src.get("rotation"), bool):
+        errors.append(f"{prefix}rotation: must be a number of degrees")
+    rotation = _num(src.get("rotation"), f"{prefix}rotation", errors, low=-360, high=360)
+    rotation = rotation if rotation and rotation % 360 else None
+    return crop, zoom, position, rotation
+
+
+def frame_edit_filters(crop, zoom, position, rotation) -> tuple[list[str], list[str]]:
+    """FFmpeg filters for crop -> zoom (+ position) -> rotation, and their labels."""
+    chains: list[str] = []
+    labels: list[str] = []
+    if crop:
+        x, y, w, h = crop
+        chains.append(f"crop=iw*{w:.5f}:ih*{h:.5f}:iw*{x:.5f}:ih*{y:.5f}")
+        labels.append("crop")
+    if zoom:
+        z = zoom
+        px, py = position or (0.5, 0.5)
+        # left / top edge of the visible window, as a fraction of the scaled frame
+        left = min(max(px - 0.5 / z, 0.0), 1 - 1 / z)
+        top = min(max(py - 0.5 / z, 0.0), 1 - 1 / z)
+        zoom_chain = f"scale=iw*{z:.4f}:ih*{z:.4f},crop=iw/{z:.4f}:ih/{z:.4f}"
+        if position:   # (no position: the crop stays centred, as before)
+            zoom_chain += f":iw*{left:.5f}:ih*{top:.5f}"
+        chains.append(zoom_chain)
+        labels.append(f"zoom x{z:g}" + (f" at ({px:g}, {py:g})" if position else ""))
+    if rotation:
+        r = rotation % 360
+        if abs(r - 90) < 0.01:
+            chains.append("transpose=1")
+        elif abs(r - 180) < 0.01:
+            chains.append("hflip,vflip")
+        elif abs(r - 270) < 0.01:
+            chains.append("transpose=2")
+        else:
+            chains.append(f"rotate={math.radians(rotation):.5f}:fillcolor=black")
+        labels.append(f"rotate {rotation:g}°")
+    return chains, labels
+
+
+def editor_state_errors(state) -> list[str]:
+    """Edits in an editor_state that can't be applied as sent: malformed or
+    out-of-range trim / crop / zoom / position / rotation / speed / audio
+    values, texts without text, effects the renderer doesn't draw. Checked
+    before anything is saved, so a selected edit is never dropped silently."""
+    if not isinstance(state, dict):
+        return []
+    errors: list[str] = []
+    trim = state.get("trim")
+    if isinstance(trim, dict):
+        start = _num(trim.get("start"), "trim.start", errors, low=0)
+        end = _num(trim.get("end"), "trim.end", errors, low=0)
+        if start is not None and end is not None and end <= start:
+            errors.append(f"trim: end ({end:g}) must be after start ({start:g})")
+    elif trim is not None:
+        errors.append("trim: must be an object {start, end}")
+    parse_frame_edits(state, "", errors)
+    speed = state.get("playback_speed")
+    if speed not in (None, 1, "1"):
+        _num(speed, "playback_speed", errors, low=MIN_SPEED, high=MAX_SPEED)
+    audio = state.get("audio")
+    if isinstance(audio, dict):
+        _num(audio.get("volume"), "audio.volume", errors, low=0, high=2)
+        _num(audio.get("original_volume"), "audio.original_volume", errors, low=0, high=2)
+    elif audio is not None:
+        errors.append("audio: must be an object {volume, original_volume, mute_original}")
+    for i, item in enumerate(state.get("texts") or []):
+        if not isinstance(item, dict) or not str(item.get("text") or "").strip():
+            errors.append(f"texts[{i}]: no text")
+    effects = state.get("effects")
+    if isinstance(effects, dict):
+        effects = {k: v for k, v in effects.items() if k not in EFFECT_CONTROL_KEYS}
+    for name, value in _effect_items(effects, errors):
+        if _effect_chain(name, value) is None:
+            errors.append(f"effects: '{name}' is not supported by the server renderer")
+    return errors
 
 
 def _filter_items(value, skipped: list[str]) -> list[tuple[str, float]]:
@@ -285,6 +405,13 @@ def require_supported_filters(state) -> None:
             status_code=400,
             detail=f"Unknown editor filter '{unknown[0]}' in editor_state. See GET /api/filters.",
         )
+    problems = editor_state_errors(state)
+    if problems:
+        from fastapi import HTTPException
+
+        # every editor_state entry point calls this: an edit that can't be
+        # applied is refused here instead of being skipped at render time
+        raise HTTPException(status_code=400, detail="editor_state: " + "; ".join(problems[:5]))
 
 
 def _effect_items(value, skipped: list[str]) -> list[tuple[str, float]]:
@@ -391,21 +518,7 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
     elif trim is not None:
         sk.append("trim: must be an object {start, end}")
 
-    crop = state.get("crop")
-    if isinstance(crop, dict):
-        vals = [_num(crop.get(k), f"crop.{k}", sk, low=0, high=1) for k in ("x", "y", "width", "height")]
-        if None not in vals and vals[2] > 0 and vals[3] > 0 and vals[0] + vals[2] <= 1.0001 and vals[1] + vals[3] <= 1.0001:
-            if not (vals[0] == 0 and vals[1] == 0 and vals[2] >= 0.999 and vals[3] >= 0.999):
-                s.crop = tuple(vals)
-        elif None not in vals:
-            sk.append("crop: the box must lie inside the frame")
-    elif crop is not None:
-        sk.append("crop: must be an object {x, y, width, height}")
-
-    zoom = _num(state.get("zoom"), "zoom", sk, low=1, high=5)
-    s.zoom = zoom if zoom and zoom > 1 else None
-    rotation = _num(state.get("rotation"), "rotation", sk, low=-360, high=360)
-    s.rotation = rotation if rotation else None
+    s.crop, s.zoom, s.position, s.rotation = parse_frame_edits(state, "", sk)
 
     s.filters = _filter_items(state.get("filters"), sk) + _filter_items(state.get("filter"), sk)
     filter_id = getattr(row, "filter_id", None) or state.get("filter_id")
@@ -757,25 +870,9 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
     if start or settings.trim_end is not None:
         v.insert(0, f"trim=start={start:.3f}" + (f":end={end:.3f}" if end is not None else ""))
         applied.append(f"trim {start:g}-{end:g}s" if end is not None else f"trim from {start:g}s")
-    if settings.crop:
-        x, y, w, h = settings.crop
-        v.append(f"crop=iw*{w:.5f}:ih*{h:.5f}:iw*{x:.5f}:ih*{y:.5f}")
-        applied.append("crop")
-    if settings.zoom:
-        z = settings.zoom
-        v.append(f"scale=iw*{z:.4f}:ih*{z:.4f},crop=iw/{z:.4f}:ih/{z:.4f}")
-        applied.append(f"zoom x{z:g}")
-    if settings.rotation:
-        r = settings.rotation % 360
-        if abs(r - 90) < 0.01:
-            v.append("transpose=1")
-        elif abs(r - 180) < 0.01:
-            v.append("hflip,vflip")
-        elif abs(r - 270) < 0.01:
-            v.append("transpose=2")
-        else:
-            v.append(f"rotate={math.radians(settings.rotation):.5f}:fillcolor=black")
-        applied.append(f"rotate {settings.rotation:g}°")
+    chains, labels = frame_edit_filters(settings.crop, settings.zoom, settings.position, settings.rotation)
+    v.extend(chains)
+    applied.extend(labels)
     for name, intensity in settings.filters:
         chain = _filter_chain(name, intensity)
         if chain is None and name in EFFECT_NAMES:

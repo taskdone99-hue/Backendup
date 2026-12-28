@@ -29,6 +29,10 @@ logger = logging.getLogger("schema_sync")
 
 # table -> [(column, DDL type)]
 _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    # Post / reel comment edits (PATCH /api/comments/{comment_id}).
+    "comments": [
+        ("edited_at", "DATETIME NULL"),
+    ],
     # Notification settings: Stories toggle.
     "notification_preferences": [
         ("stories_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
