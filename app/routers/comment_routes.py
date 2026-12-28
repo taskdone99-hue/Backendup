@@ -100,6 +100,23 @@ def _require_author_visible_for(db: Session, author: models.User | None, viewer_
             raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="This account is private")
 
 
+def _liker_summaries(db: Session, users, viewer_id: int | None):
+    """UserSummaryOut for a page of likers, with is_following worked out in
+    one query for the whole page (was one query per liker)."""
+    ids = [u.id for u in users if u.id != viewer_id]
+    followed = {
+        fid for (fid,) in db.query(models.Follow.following_id).filter(
+            models.Follow.follower_id == viewer_id, models.Follow.following_id.in_(ids)
+        )
+    } if viewer_id is not None and ids else set()
+    items = []
+    for user in users:
+        summary = schemas.UserSummaryOut.model_validate(user)
+        summary.is_following = user.id in followed
+        items.append(summary)
+    return items
+
+
 def _guard_reel_comment(
     db: Session,
     comment: models.Comment,
@@ -635,6 +652,10 @@ def get_post_likes(
     current_user: models.User | None = Depends(get_current_user_optional),
 ):
     post = _get_post_or_404(db, post_id)
+    # Same rule as opening the post: blocked either way -> 404, a private
+    # account the viewer doesn't follow -> 403 (the likers list was readable
+    # by anyone, even without a token).
+    _require_author_visible_for(db, post.user, current_user.id if current_user else None)
     if likes_hidden_from(post, current_user.id if current_user else None):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="Likes are hidden on this post"
@@ -652,20 +673,7 @@ def get_post_likes(
     users = query.offset(offset).limit(limit).all()
     viewer_id = current_user.id if current_user else None
 
-    items = []
-    for user in users:
-        summary = schemas.UserSummaryOut.model_validate(user)
-        if viewer_id is not None and viewer_id != user.id:
-            summary.is_following = (
-                db.query(models.Follow)
-                .filter(
-                    models.Follow.follower_id == viewer_id,
-                    models.Follow.following_id == user.id,
-                )
-                .first()
-                is not None
-            )
-        items.append(summary)
+    items = _liker_summaries(db, users, viewer_id)
 
     return schemas.PaginatedLikesResponse(total=total, limit=limit, offset=offset, items=items)
 
@@ -831,15 +839,7 @@ def get_reel_likes_by_uid(
     total = query.count()
     users = query.offset(offset).limit(limit).all()
 
-    items = []
-    for user in users:
-        summary = schemas.UserSummaryOut.model_validate(user)
-        if viewer_id is not None and viewer_id != user.id:
-            summary.is_following = db.query(models.Follow).filter(
-                models.Follow.follower_id == viewer_id,
-                models.Follow.following_id == user.id,
-            ).first() is not None
-        items.append(summary)
+    items = _liker_summaries(db, users, viewer_id)
 
     return schemas.PaginatedLikesResponse(
         total=total, limit=limit, offset=offset, items=items

@@ -807,9 +807,11 @@ class Reel(Base):
     # remix that outlives its original just keeps a dangling id.
     remixed_from_id = Column(Integer, nullable=True, index=True)
     # Remix camera metadata (NULL on reels that aren't remixes). Allowed
-    # values live in app/services/remix_service.py (REMIX_LAYOUTS / _SPEEDS /
-    # _FILTERS) and are returned to the camera in the audio's remix_options.
-    remix_layout = Column(String(20), nullable=True)   # pip | top_bottom | sequence
+    # values live in app/services/remix_service.py (REMIX_SPEEDS / _FILTERS)
+    # and are returned to the camera in the audio's remix_options.
+    # remix_layout: legacy column kept so existing rows are not touched; remix
+    # layouts were removed, nothing writes, returns or renders it any more.
+    remix_layout = Column(String(20), nullable=True)
     remix_speed = Column(Float, nullable=True)         # 0.5 | 1 | 2
     remix_filter = Column(String(20), nullable=True)   # natural | warm | neon | raw
     audio_start_seconds = Column(Float, nullable=True) # where in the audio the clip starts

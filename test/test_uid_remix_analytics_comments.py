@@ -115,7 +115,8 @@ def test_remix_info_for_owner_and_viewer(client, db, make_user, make_reel):
     assert body["reel_uid"] == original.video_uid
     assert body["can_remix"] is True and body["reason"] is None
     assert body["remix_count"] == 1 and body["is_remix"] is False
-    assert {"layouts", "speeds", "filters", "max_duration_seconds", "default_layout"} <= set(body["remix_options"])
+    assert {"speeds", "filters", "max_duration_seconds", "default_speed"} <= set(body["remix_options"])
+    assert not {"layouts", "default_layout"} & set(body["remix_options"])   # remix layouts were removed
     assert body["remix_settings"] is None  # not a remix
 
     r = client.get(f"/api/reels/uid/{remix.video_uid}/remix-info")

@@ -465,12 +465,12 @@ def test_remix_filter_by_name_or_id_is_applied_to_the_remixers_clip(client, make
     tint = {}
     for value, stored in (("natural", "natural"), ("warm", "warm"), ("2", "warm"), ("4", "raw")):
         r = client.post(f"/api/reels/uid/{original['video_uid']}/audio-remix", files={"file": _f(clipsrc, "gray.mp4")},
-                        data={"title": f"Remix {value}", "filter": value, "layout": "sequence"})
+                        data={"title": f"Remix {value}", "filter": value})
         assert r.status_code == 201, r.text
         row = db.get(models.Reel, r.json()["id"])
         assert row.remix_filter == stored
         dur = _probe(row.video_url)["duration"]
-        rgb = _rgb(row.video_url, at=round(dur - 0.5, 2))             # the remixer's clip plays last
+        rgb = _rgb(row.video_url, at=round(dur - 0.5, 2))             # the remix is the remixer's clip
         tint[value] = rgb[0] - rgb[2]
     assert abs(tint["natural"]) < 4 and abs(tint["4"]) < 4
     assert tint["warm"] > 15 and tint["2"] > 15

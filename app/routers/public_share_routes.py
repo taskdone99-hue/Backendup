@@ -1,7 +1,8 @@
 """
 What a shared link opens. GET /api/share/{post_id}/link and
 /api/share/reels/uid/{reel_uid}/link hand out `{PUBLIC_BASE_URL}/p/{id}` and
-`/r/{reel_uid}`; these are the routes that answer those URLs.
+`/r/{reel_uid}`, and /api/share/videos/{video_id}/link hands out `/v/{video_id}`;
+these are the routes that answer those URLs.
 
 Each returns a small, self-contained HTML page for people who don't have the
 app open (browser, or a chat app's link-preview crawler): Open Graph / Twitter
@@ -29,6 +30,7 @@ from sqlalchemy.orm import Session
 
 from app import models
 from app.database import get_db
+from app.services.long_video_visibility import can_view_video
 from app.services.video_settings_service import viewer_can_view
 
 router = APIRouter(tags=["public-share"], include_in_schema=False)
@@ -222,6 +224,36 @@ def reel_landing(reel_uid: str, db: Session = Depends(get_db)):
         canonical=canonical,
         image=_absolute(reel.thumbnail_url),
         video=_absolute(reel.video_url),
+        og_type="video.other",
+        open_url=open_url,
+        body_heading=title,
+        body_text=description,
+    ))
+
+
+@router.get("/v/{video_id}", response_class=HTMLResponse)
+def video_landing(video_id: int, db: Session = Depends(get_db)):
+    """Public long-video page, by the numeric video id."""
+    open_url = _deep_link("v", video_id)
+    video = db.query(models.Video).filter(models.Video.id == video_id).first()
+    if video is None:
+        return _unavailable(404, None, open_url)
+    if not _author_publicly_visible(video.user):
+        return _unavailable(200, None, open_url)
+    # Anonymous page: drafts, private and scheduled videos are never rendered.
+    if not can_view_video(video, None):
+        return _unavailable(200, None, open_url)
+
+    name = _app_name()
+    title = video.title or f"{_who(video.user)} on {name}"
+    description = _snippet(video.description, f"Watch this video by {_who(video.user)} on {name}")
+    canonical = f"{_base_url()}/v/{video.id}" if _base_url() else None
+    return HTMLResponse(_page(
+        title=title,
+        description=description,
+        canonical=canonical,
+        image=_absolute(video.thumbnail_url),
+        video=_absolute(video.video_url),
         og_type="video.other",
         open_url=open_url,
         body_heading=title,

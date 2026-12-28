@@ -384,7 +384,7 @@ def get_audio_details(
     state), remixes and plays, duration, waveform peaks for the player,
     whether you saved it, the original reel (ORIGINAL tile), whether you
     can remix it and where Remix publishes (remix_target), and the camera
-    options (max length = track length, layouts, speeds, filters).
+    options (max length = track length, speeds, filters).
     Public; send a token for is_saved / is_following / can_remix."""
     audio = _get_audio_or_404(db, audio_id)
     viewer_id = current_user.id if current_user else None
@@ -406,8 +406,7 @@ def get_reels_using_audio(
 ):
     """Reels that use this sound (the Audio & Remixes grid) — respects the
     same blocked/private-account visibility rules as the main reels feed.
-    Each item carries plays_count, is_original_audio and the remix layout
-    (pip / top_bottom / sequence) for the tile label.
+    Each item carries plays_count, is_original_audio and the remix speed / filter.
     For the hub grid call ?sort=popular&include_original=true."""
     audio = _get_audio_or_404(db, audio_id)
     viewer_id = current_user.id if current_user else None

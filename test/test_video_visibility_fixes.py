@@ -555,7 +555,7 @@ class _MissFirstLookup:
 
     def query(self, *entities):
         q = self._s.query(*entities)
-        if entities == (self._model,) and not self._missed:
+        if len(entities) == 1 and entities[0] is self._model and not self._missed:
             outer = self
 
             class _Q:
@@ -596,3 +596,92 @@ def test_simultaneous_like_or_save_keeps_one_row_and_does_not_500(client, db, ma
     assert r.status_code == (200 if kind == "like" else 201), r.text       # was 500 (IntegrityError)
     assert r.json()[("likes_count" if kind == "like" else "saves_count")] == 1
     assert db.query(model).filter_by(video_id=video.id).count() == 1
+
+
+# ------------------------------------------------------------------ likes list by uid + insights (round 18)
+
+def test_video_likes_list_by_uid_returns_profile_fields_and_follow_state(client, db, make_user, follow):
+    import contextlib
+    from sqlalchemy import event
+
+    owner, viewer = make_user("vl_owner"), make_user("vl_viewer")
+    video = _video(db, owner)
+    likers = [make_user(f"vl_liker{i}") for i in range(2)]
+    likers[0].full_name, likers[0].avatar_url = "Asha Rao", "/static/avatars/a.jpg"
+    likers[1].full_name, likers[1].avatar_url = "", None          # missing profile data
+    for u in likers:
+        db.add(models.VideoLike(video_id=video.id, user_id=u.id))
+    db.commit()
+    follow(viewer, likers[0])
+
+    @contextlib.contextmanager
+    def count_queries():
+        seen = []
+        listener = lambda *a, **k: seen.append(a[2])  # noqa: E731
+        event.listen(db.get_bind(), "before_cursor_execute", listener)
+        try:
+            yield seen
+        finally:
+            event.remove(db.get_bind(), "before_cursor_execute", listener)
+
+    client.login(viewer)
+    path = f"/api/videos/uid/{video.video_uid}/likes"
+    with count_queries() as few:
+        body = client.get(path).json()
+    assert (body["video_uid"], body["video_id"], body["total"]) == (video.video_uid, video.id, 2)
+    by_id = {i["user_id"]: i for i in body["items"]}
+    assert by_id[likers[0].id] | {"created_at": None} == {
+        "user_id": likers[0].id, "username": "vl_liker0", "full_name": "Asha Rao",
+        "avatar_url": "/static/avatars/a.jpg", "is_following": True, "created_at": None}
+    assert by_id[likers[1].id]["full_name"] is None and by_id[likers[1].id]["avatar_url"] is None
+    assert by_id[likers[1].id]["is_following"] is False and by_id[likers[1].id]["created_at"]
+    for i in range(5):
+        db.add(models.VideoLike(video_id=video.id, user_id=make_user(f"vl_more{i}").id))
+    db.commit()
+    with count_queries() as many:
+        assert client.get(path).json()["total"] == 7
+    assert len(many) == len(few)                                  # no query per liker
+    client.login(likers[0])                                      # follow state is the caller's own
+    assert all(i["is_following"] is False for i in client.get(path).json()["items"])
+    assert client.get("/api/videos/uid/no-such-video/likes").status_code == 404
+    draft = _video(db, owner, status="PENDING")
+    assert client.get(f"/api/videos/uid/{draft.video_uid}/likes").status_code == 404
+    client.login(None)
+    assert client.get(path).status_code == 401
+
+
+def test_video_insights_totals_and_period_use_one_window(client, db, make_user):
+    from datetime import datetime, timedelta, timezone
+
+    owner, a, b = make_user("vi_owner"), make_user("vi_a"), make_user("vi_b")
+    video = _video(db, owner)
+    old = datetime.now(timezone.utc) - timedelta(days=20)
+    # old activity (20 days ago)
+    db.add_all([models.VideoInsightEvent(video_id=video.id, viewer_id=a.id, event_type="view", created_at=old),
+                models.VideoLike(video_id=video.id, user_id=a.id, created_at=old),
+                models.VideoSavedItem(video_id=video.id, user_id=a.id, created_at=old),
+                models.Share(sender_id=a.id, recipient_id=b.id, content_type=models.ShareContentType.video,
+                             content_id=video.id, created_at=old)])
+    db.commit()
+    client.login(b)                                              # recent activity through the API
+    ev = f"/api/videos/{video.id}/insights/events"
+    assert client.post(ev, json={"event_type": "view", "client_event_id": "p1", "watched_seconds": 4}).status_code == 201
+    assert client.post(ev, json={"event_type": "view", "client_event_id": "p1"}).json()["duplicate"] is True
+    assert client.post(f"/api/videos/{video.id}/like").status_code == 200
+    assert client.post(f"/api/videos/{video.id}/save").status_code == 201
+    assert client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "nice"}).status_code == 201
+    assert client.post("/api/share/internal", json={"content_type": "video", "content_id": video.id,
+                                                    "recipient_ids": [a.id]}).status_code == 201
+
+    client.login(owner)
+    life = client.get(f"/api/videos/{video.id}/insights").json()
+    assert (life["views"], life["reach"]) == (2, 2)              # the retried play counted once
+    assert life["engagement"] | {"reposts": None} == {"likes": 2, "comments": 1, "shares": 2, "saves": 2, "reposts": None}
+    week = client.get(f"/api/videos/{video.id}/insights", params={"period": "7d"}).json()
+    assert (week["views"], week["reach"]) == (1, 1)
+    # was: likes 2, shares 2, saves 2 (lifetime) next to 7-day views
+    assert week["engagement"] | {"reposts": None} == {"likes": 1, "comments": 1, "shares": 1, "saves": 1, "reposts": None}
+    assert client.get(f"/api/videos/{video.id}/insights/views").json()["total_views"] == 2
+    assert client.get(f"/api/videos/{video.id}").json()["views_count"] == 2   # same number on the video
+    client.login(a)
+    assert client.get(f"/api/videos/{video.id}/insights").status_code == 403

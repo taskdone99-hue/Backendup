@@ -129,7 +129,7 @@ def test_reel_remix_complete_flow_real_media(client, db, make_user, monkeypatch,
     assert info.json()["can_remix"] is True and info.json()["audio_id"] == sound.id
     r = client.post(
         f"/api/reels/uid/{original.video_uid}/audio-remix",
-        data={"title": "My remix", "caption": "take 1", "layout": "top_bottom", "speed": "2",
+        data={"title": "My remix", "caption": "take 1", "speed": "2",
               "filter": "warm", "audio_start_seconds": "0.5", "seconds": "1"},
         files={"file": ("remix.mp4", (media / "clip.mp4").read_bytes(), "video/mp4")},
     )
@@ -137,8 +137,7 @@ def test_reel_remix_complete_flow_real_media(client, db, make_user, monkeypatch,
     body = r.json()
     assert body["remixed_from_id"] == original.id and body["remix_of"]["video_uid"] == original.video_uid
     assert body["audio"]["id"] == sound.id and body["video_uid"] and body["video_uid"] != original.video_uid
-    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == \
-        ("top_bottom", 2.0, "warm", 0.5)
+    assert (body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == (2.0, "warm", 0.5)
 
     row = db.query(models.Reel).filter_by(video_uid=body["video_uid"]).one()
     assert (row.user_id, row.remixed_from_id, row.audio_id, row.remix_seconds) == (fan.id, original.id, sound.id, 1.0)

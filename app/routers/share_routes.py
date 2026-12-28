@@ -224,6 +224,27 @@ def get_share_link(
     return schemas.ShareLinkResponse(post_id=post_id, url=f"{base}/p/{post_id}")
 
 
+@router.get("/videos/{video_id}/link", response_model=schemas.VideoShareLinkResponse)
+def get_video_share_link(
+    video_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Shareable link for a long video, by its numeric id (long-video APIs use
+    numeric ids). The link opens GET /v/{video_id} (public_share_routes.py).
+    Same rules as sharing it in chat: blocked either way 404, private account
+    not followed 403, draft / private / scheduled 404 for everyone but the
+    owner, and the owner's "allow sharing" switch off 403 for everyone else."""
+    video = db.query(models.Video).filter(models.Video.id == video_id).first()
+    if video is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    _require_author_visible(db, video.user, current_user.id)
+    _require_video_shareable(db, video, current_user.id)
+
+    base = PUBLIC_BASE_URL or "https://app.example.com"
+    return schemas.VideoShareLinkResponse(video_id=video.id, video_uid=video.video_uid, url=f"{base}/v/{video.id}")
+
+
 @router.get("/reels/uid/{reel_uid}/link", response_model=schemas.ReelShareLinkResponse)
 def get_reel_share_link(
     reel_uid: str = Path(..., min_length=1, max_length=64),

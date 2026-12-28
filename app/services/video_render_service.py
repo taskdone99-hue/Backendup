@@ -2,7 +2,7 @@
 
 Before this module existed every editor setting was metadata only: trim,
 crop, zoom, rotation, filters, effects, text, playback speed, the selected
-sound and the remix layout were stored on the reel / video (editor_state and
+sound and the remix speed / filter were stored on the reel / video (editor_state and
 columns) but nothing ever applied them, so the published file was the raw
 upload. This is the single renderer used by every path that produces a
 playable file:
@@ -36,7 +36,9 @@ docs, the existing form fields and columns):
   editor_state.playback_speed / filter_id   (merged in by POST /api/reels)
   editor_state.audio {volume, original_volume, mute_original}
   Video.filter_id / playback_speed / audio_start_seconds / audio_id
-  Reel.audio_id / audio_start_seconds / remix_layout / remix_speed / remix_filter / remix_seconds
+  Reel.audio_id / audio_start_seconds / remix_speed / remix_filter / remix_seconds
+  (remix layouts were removed: a remix is the remixer's own clip with the chosen sound; the
+  original reel is not composed into the picture. Reel.remix_layout on older rows is ignored.)
   editor_state.client_rendered = true      -> the app already baked the edits in: no render
 
 Malformed or unsupported edits (an unknown filter, a zoom that isn't a
@@ -75,7 +77,6 @@ logger = logging.getLogger("video_render")
 RENDER_TIMEOUT_SECONDS = int(os.getenv("RENDER_TIMEOUT_SECONDS", "900"))
 RENDER_PRESET = os.getenv("RENDER_X264_PRESET", "veryfast")
 RENDER_CRF = os.getenv("RENDER_X264_CRF", "23")
-REMIX_CANVAS = (720, 1280)
 DURATION_TOLERANCE = 0.6
 MIN_SPEED, MAX_SPEED = 0.25, 4.0
 FONT_CANDIDATES = (
@@ -169,9 +170,6 @@ class RenderSettings:
     audio_start: float = 0.0
     audio_volume: float = 1.0
     original_volume: float = 1.0
-    remix_layout: str | None = None
-    remix_original_url: str | None = None
-    remix_original_start: float = 0.0
     client_rendered: bool = False
     skipped: list[str] = field(default_factory=list)
     ignored: list[str] = field(default_factory=list)   # editor_state keys the renderer doesn't use
@@ -188,7 +186,6 @@ class RenderSettings:
             return False
         return (
             self.visual_edits() or self.audio_url is not None or self.original_volume != 1.0
-            or self.remix_layout is not None
         )
 
     def describe(self) -> dict:
@@ -207,7 +204,6 @@ class RenderSettings:
                        "start_seconds": self.audio_start, "volume": self.audio_volume}
                       if self.audio_url else None),
             "original_volume": self.original_volume,
-            "remix_layout": self.remix_layout,
         }
 
 
@@ -582,18 +578,6 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
             start = _num(row.audio_start_seconds, "audio_start_seconds", sk, low=0)
             s.audio_start = start or 0.0
 
-    if kind == "reel" and getattr(row, "remixed_from_id", None) and getattr(row, "remix_layout", None):
-        original = db.get(models.Reel, row.remixed_from_id)
-        if original is None or not original.video_url:
-            sk.append("remix layout: the original reel is no longer available")
-        elif row.remix_layout not in ("pip", "top_bottom", "sequence"):
-            sk.append(f"remix layout: {row.remix_layout} is not rendered (supported: pip, top_bottom, sequence)")
-        else:
-            s.remix_layout = row.remix_layout
-            s.remix_original_url = original.video_url
-            # The original's picture stays in sync with its own sound.
-            if s.audio_url and original.audio_id == s.audio_id:
-                s.remix_original_start = s.audio_start
     return s
 
 
@@ -844,7 +828,7 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
     duration = (clip_len / speed) if clip_len else None
 
     inputs = ["-i", str(source)]
-    audio_input = original_input = None
+    audio_input = None
     if settings.audio_url and not duration:
         raise RenderError("Could not read the video duration needed to fit the selected audio")
     if settings.audio_url:
@@ -856,15 +840,6 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
             raise RenderError("The selected audio file has no readable audio stream")
         audio_input = len(inputs) // 2
         inputs += ["-i", str(apath)]
-    if settings.remix_layout:
-        opath = media_service._local_path_from_url(settings.remix_original_url)
-        oinfo = probe(opath) if opath is not None and opath.is_file() else None
-        if oinfo is None or not oinfo["has_video"]:
-            skipped.append("remix layout: the original reel's video file is missing")
-        else:
-            original_input = len(inputs) // 2
-            inputs += ["-i", str(opath)]
-
     graph: list[str] = []
     v = ["setpts=PTS-STARTPTS"]
     if start or settings.trim_end is not None:
@@ -937,8 +912,7 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
                 v.append("drawtext=" + ":".join(opts))
             applied.append(f"{len(settings.texts)} text layer(s)")
 
-    # Stickers (emoji / images) are overlays on the edited picture, before a
-    # remix layout puts it next to the original.
+    # Stickers (emoji / images) are overlays on the edited picture.
     out_w, out_h = _edited_size(info, settings)
     overlay_inputs = []
     for n, item in enumerate(settings.overlays):
@@ -968,31 +942,6 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
         graph.append(f"[0:v]{','.join(v)}[main]")
     vout = "[main]"
 
-    if original_input is not None:
-        W, H = REMIX_CANVAS
-        ost = settings.remix_original_start
-        fit = lambda w, h: f"scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1"
-        layout = settings.remix_layout
-        if layout == "top_bottom":
-            graph.append(f"[{original_input}:v]trim=start={ost:.3f},setpts=PTS-STARTPTS,{fit(W, H // 2)},"
-                         f"tpad=stop_mode=clone:stop_duration=3600[orig]")
-            graph.append(f"[main]{fit(W, H // 2)}[me]")
-            graph.append("[orig][me]vstack=inputs=2:shortest=1,format=yuv420p[vout]")
-        elif layout == "pip":
-            graph.append(f"[{original_input}:v]trim=start={ost:.3f},setpts=PTS-STARTPTS,{fit(W, H)},"
-                         f"tpad=stop_mode=clone:stop_duration=3600[orig]")
-            graph.append(f"[main]scale={W // 3}:-2,setsar=1[me]")
-            graph.append("[orig][me]overlay=x=W-w-32:y=H-h-32:shortest=1,format=yuv420p[vout]")
-        else:  # sequence: the original's segment, then the remix
-            seg = min(duration or 3.0, 5.0)
-            graph.append(f"[{original_input}:v]trim=start={ost:.3f}:duration={seg:.3f},setpts=PTS-STARTPTS,"
-                         f"{fit(W, H)},fps=30[orig]")
-            graph.append(f"[main]{fit(W, H)},fps=30[me]")
-            graph.append("[orig][me]concat=n=2:v=1:a=0,format=yuv420p[vout]")
-            duration = (duration or 0) + seg
-        vout = "[vout]"
-        applied.append(f"remix layout {layout}")
-
     # ---- audio
     a_parts = []
     keep_original = info["has_audio"] and settings.original_volume > 0
@@ -1005,9 +954,6 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
         if settings.original_volume != 1.0:
             chain.append(f"volume={settings.original_volume:.3f}")
             applied.append(f"original audio volume {settings.original_volume:g}")
-        if settings.remix_layout == "sequence" and original_input is not None:
-            seg = min((clip_len or 3.0) / speed, 5.0)
-            chain.append(f"adelay={int(seg * 1000)}:all=1")
         graph.append(f"[0:a]{','.join(chain)}[orig_a]")
         a_parts.append("[orig_a]")
     elif info["has_audio"]:
@@ -1080,7 +1026,7 @@ def run_plan(plan: RenderPlan, output: Path) -> dict:
 
 def fingerprint(settings: RenderSettings, source_url: str) -> str:
     payload = json.dumps({"source": source_url, "settings": settings.describe(), "texts": settings.texts,
-                          "audio_url": settings.audio_url, "orig": settings.remix_original_url},
+                          "audio_url": settings.audio_url},
                          sort_keys=True, default=str)
     return hashlib.sha256(payload.encode()).hexdigest()[:32]
 

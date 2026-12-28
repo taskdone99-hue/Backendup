@@ -186,7 +186,7 @@ def _publish(client, uid, path="reels", thumbnail=None, **form):
     return client.post(f"/api/{path}/uid/{uid}/audio-remix", data=data, files=files)
 
 
-SCREEN_FIELDS = dict(layout="top_bottom", speed=2, seconds=3, max_duration_seconds=30,
+SCREEN_FIELDS = dict(speed=2, seconds=3, max_duration_seconds=30,
                      filter="warm", audio_start_seconds=5, caption="side by side")
 
 
@@ -197,7 +197,7 @@ def test_remix_screen_fields_saved_and_returned(client, make_user, make_reel, fa
     r = _publish(client, original.video_uid, thumbnail=("t.jpg", b"img", "image/jpeg"), **SCREEN_FIELDS)
     assert r.status_code == 201, r.text
     body = r.json()
-    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"]) == ("top_bottom", 2.0, "warm")
+    assert (body["remix_speed"], body["remix_filter"]) == (2.0, "warm") and "remix_layout" not in body
     assert (body["remix_seconds"], body["remix_max_duration_seconds"]) == (3.0, 30)
     assert body["audio_start_seconds"] == 5.0 and body["caption"] == "side by side"
     assert body["thumbnail_url"].startswith("/static/thumbnails/") and body["thumbnail_url"] != "/static/thumbnails/gen.jpg"
@@ -208,7 +208,7 @@ def test_remix_screen_fields_saved_and_returned(client, make_user, make_reel, fa
     listed = client.get(f"/api/reels/uid/{original.video_uid}/remixes").json()["items"]
     assert [(i["remix_seconds"], i["remix_max_duration_seconds"]) for i in listed] == [(3.0, 30)]
     settings = client.get(f"/api/reels/uid/{remix_uid}/remix-info").json()["remix_settings"]
-    assert settings == {"layout": "top_bottom", "speed": 2.0, "seconds": 3.0, "max_duration_seconds": 30,
+    assert settings == {"speed": 2.0, "seconds": 3.0, "max_duration_seconds": 30,
                         "filter": "warm", "audio_start_seconds": 5.0,
                         "thumbnail_url": body["thumbnail_url"], "caption": "side by side"}
 
@@ -217,7 +217,7 @@ def test_remix_screen_defaults(client, make_user, make_reel, fake_media):
     original = _reel(make_reel, make_user("rd_creator"), duration_seconds=20)
     client.login(make_user("rd_fan"))
     body = _publish(client, original.video_uid).json()
-    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"]) == ("pip", 1.0, "natural")
+    assert (body["remix_speed"], body["remix_filter"]) == (1.0, "natural") and "remix_layout" not in body
     assert body["remix_seconds"] == 3.0                 # the clip's own length
     assert body["remix_max_duration_seconds"] == 20     # the track limit
     assert body["audio_start_seconds"] == 0.0
@@ -229,7 +229,8 @@ def test_remix_preview_options(client, make_user, make_reel, fake_media):
     info = client.get(f"/api/reels/uid/{original.video_uid}/remix-info").json()
     opts = info["remix_options"]
     assert opts["max_duration_seconds"] == 20 and opts["track_duration_seconds"] == 20
-    assert (opts["default_layout"], opts["default_speed"], opts["default_filter"]) == ("pip", 1.0, "natural")
+    assert (opts["default_speed"], opts["default_filter"]) == (1.0, "natural")
+    assert "layouts" not in opts and "default_layout" not in opts
     assert info["remix_settings"] is None
 
 
@@ -266,23 +267,25 @@ def test_remix_editing(client, make_user, make_reel, fake_media):
     remix_uid = _publish(client, original.video_uid, **SCREEN_FIELDS).json()["video_uid"]
     url = f"/api/reels/uid/{remix_uid}/metadata"
 
-    r = client.put(url, json={"layout": "sequence", "speed": 0.5, "filter": "neon", "seconds": 3,
+    r = client.put(url, json={"speed": 0.5, "filter": "neon", "seconds": 3,
                               "max_duration_seconds": 15, "caption": "edited"})
     assert r.status_code == 200, r.text
     body = r.json()
-    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"]) == ("sequence", 0.5, "neon")
+    assert (body["remix_speed"], body["remix_filter"]) == (0.5, "neon")
     assert (body["remix_seconds"], body["remix_max_duration_seconds"]) == (3.0, 15)
     assert body["audio_start_seconds"] == 5.0 and body["caption"] == "edited"   # untouched field kept
 
-    assert client.put(url, json={"layout": "side_by_side"}).status_code == 400
+    for value in ("side_by_side", "pip"):                    # remix layouts were removed
+        bad = client.put(url, json={"layout": value})
+        assert bad.status_code == 400 and bad.json()["message"] == "layout is not supported: remix layouts were removed"
     assert client.put(url, json={"max_duration_seconds": 1}).status_code == 400   # clip is 3s
     assert client.put(url, json={"seconds": -1}).status_code == 400
     client.login(other)
-    assert client.put(url, json={"layout": "pip"}).status_code == 403
+    assert client.put(url, json={"speed": 2}).status_code == 403
     client.login(creator)   # an ordinary reel: remix keys ignored, as before
     r = client.put(f"/api/reels/uid/{original.video_uid}/metadata", json={"layout": "pip", "caption": "orig"})
     assert r.status_code == 200, r.text
-    assert r.json()["remix_layout"] is None and r.json()["caption"] == "orig"
+    assert "remix_layout" not in r.json() and r.json()["caption"] == "orig"
 
 
 

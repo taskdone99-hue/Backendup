@@ -415,7 +415,7 @@ def test_reel_remix_audio_source_validation(client, make_user, media, reel_with_
     assert _remix(client, original, media, audio_source="library", voice_file=media["voice.m4a"]).status_code == 400
     # a voice clip sent with a remix that fails validation is not left behind
     voices_before = db.query(models.Audio).filter(models.Audio.source_type == "voice").count()
-    bad = _remix(client, original, media, audio_source="voice", voice_file=media["voice.m4a"], layout="diagonal")
+    bad = _remix(client, original, media, audio_source="voice", voice_file=media["voice.m4a"], speed="3")
     assert bad.status_code == 400
     db.expire_all()
     assert db.query(models.Audio).filter(models.Audio.source_type == "voice").count() == voices_before

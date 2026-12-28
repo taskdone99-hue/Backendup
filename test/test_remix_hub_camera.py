@@ -3,10 +3,10 @@
 Screen 1 (hub): GET /api/audio/{id} header (cover, ORIGINAL AUDIO label,
 owner with verified badge + Follow, remixes, plays, duration, waveform,
 save, share) and GET /api/audio/{id}/reels?sort=popular&include_original=true
-(ORIGINAL tile first, then remixes by plays with layout labels).
+(ORIGINAL tile first, then remixes by plays).
 Screen 2 (camera): the same audio details carry remix_options (max length =
-track length, layouts, speeds 0.5/1/2, filters) and remix_target; Share
-publishes with POST /api/reels/uid/{uid}/audio-remix + layout / speed /
+track length, speeds 0.5/1/2, filters) and remix_target; Share
+publishes with POST /api/reels/uid/{uid}/audio-remix + speed /
 filter / audio_start_seconds.
 
 Real media files are used so FFmpeg duration / waveform / thumbnail run.
@@ -66,12 +66,12 @@ def _view(db, reel, viewer, n=1):
 def test_publish_remix_with_camera_settings(client, make_user, original, db):
     fan = make_user("arjun_tech")
     client.login(fan)
-    r = _remix(client, original, layout="pip", speed="0.5", filter="neon", audio_start_seconds="0.2",
+    r = _remix(client, original, speed="0.5", filter="neon", audio_start_seconds="0.2",
                caption="my take")
     assert r.status_code == 201, r.text
     body = r.json()
-    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == \
-        ("pip", 0.5, "neon", 0.2)
+    assert (body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == (0.5, "neon", 0.2)
+    assert "remix_layout" not in body                          # remix layouts were removed
     assert body["remixed_from_id"] == original.id and body["video_uid"] and body["thumbnail_url"]
     assert body["audio"]["id"] == db.get(models.Reel, original.id).audio_id
 
@@ -79,13 +79,13 @@ def test_publish_remix_with_camera_settings(client, make_user, original, db):
 def test_publish_defaults(client, make_user, original):
     client.login(make_user("dev_karan"))
     body = _remix(client, original).json()
-    assert (body["remix_layout"], body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == \
-        ("pip", 1.0, "natural", 0.0)
+    assert (body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == (1.0, "natural", 0.0)
+    assert "remix_layout" not in body
 
 
 @pytest.mark.parametrize("form,msg", [
-    ({"layout": "grid"}, "layout must be one of"),
-    ({"layout": "side_by_side"}, "layout must be one of: pip, top_bottom, sequence"),  # removed, not approved
+    ({"layout": "grid"}, "layout is not supported: remix layouts were removed"),
+    ({"layout": "pip"}, "layout is not supported: remix layouts were removed"),       # layouts removed
     ({"speed": "3"}, "speed must be one of"),
     ({"filter": "sepia"}, "filter must be one of"),
     ({"audio_start_seconds": "-1"}, "can't be negative"),
@@ -114,9 +114,9 @@ def test_clip_longer_than_the_rest_of_the_track_is_rejected(client, make_user, o
 def test_video_uid_alias_accepts_camera_settings(client, make_user, original):
     client.login(make_user("alias_user"))
     r = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(),
-                    data={"title": "Test title", "layout": "top_bottom", "speed": "2", "filter": "warm"})
+                    data={"title": "Test title", "speed": "2", "filter": "warm"})
     assert r.status_code == 201, r.text
-    assert (r.json()["remix_layout"], r.json()["remix_speed"], r.json()["remix_filter"]) == ("top_bottom", 2.0, "warm")
+    assert (r.json()["remix_speed"], r.json()["remix_filter"]) == (2.0, "warm")
     bad = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(), data={"title": "Test title", "speed": "fast"})
     assert bad.status_code == 400 and "speed must be a number" in bad.json()["message"]
 
@@ -125,7 +125,7 @@ def test_remixing_disabled_still_blocks_publish(client, make_user, original, db)
     db.get(models.Reel, original.id).remixing_enabled = False
     db.commit()
     client.login(make_user("blocked_fan"))
-    assert _remix(client, original, layout="pip").status_code == 403
+    assert _remix(client, original).status_code == 403
 
 
 # ------------------------------------------------------------------ hub header (screen 1)
@@ -161,7 +161,7 @@ def test_audio_details_for_the_hub_header(client, make_user, original, db, follo
                                  "endpoint": f"/api/reels/uid/{original.video_uid}/audio-remix", "audio_id": audio_id}
     opts = d["remix_options"]
     assert opts["max_duration_seconds"] == 2 and opts["speeds"] == [0.5, 1.0, 2.0]
-    assert opts["layouts"] == ["pip", "top_bottom", "sequence"] and opts["default_layout"] == "pip"
+    assert "layouts" not in opts and "default_layout" not in opts      # remix layouts were removed
     assert opts["filters"] == ["natural", "warm", "neon", "raw"]
     # waveform is cached after the first call
     assert db.get(models.AudioWaveform, audio_id) is not None
@@ -225,12 +225,11 @@ def test_unknown_audio_is_404(client):
 
 def test_remix_grid_original_first_then_by_plays(client, make_user, original, db):
     users = [make_user(f"grid{i}") for i in range(4)]
-    layouts = ["sequence", "pip", "top_bottom", "pip"]
     plays = [2, 9, 0, 5]
     remixes = []
-    for u, layout, n in zip(users, layouts, plays):
+    for u, n in zip(users, plays):
         client.login(u)
-        reel = _remix_reel(client, original, db, layout=layout)
+        reel = _remix_reel(client, original, db)
         _view(db, reel, u, n)
         remixes.append(reel)
     _view(db, original, users[0], 1)
@@ -242,8 +241,8 @@ def test_remix_grid_original_first_then_by_plays(client, make_user, original, db
     ids = [i["id"] for i in body["items"]]
     assert ids == [original.id, remixes[1].id, remixes[3].id, remixes[0].id, remixes[2].id]
     first = body["items"][0]
-    assert first["is_original_audio"] is True and first["remix_layout"] is None and first["plays_count"] == 1
-    assert [i["remix_layout"] for i in body["items"][1:]] == ["pip", "pip", "sequence", "top_bottom"]
+    assert first["is_original_audio"] is True and first["plays_count"] == 1
+    assert all("remix_layout" not in i for i in body["items"])
     assert [i["plays_count"] for i in body["items"][1:]] == [9, 5, 2, 0]
 
     # paging keeps the order: page 1 has the original + 1, page 2 continues
@@ -259,11 +258,11 @@ def test_remix_grid_original_first_then_by_plays(client, make_user, original, db
     assert client.get(f"/api/audio/{audio_id}/reels", params={"sort": "views"}).status_code == 400
 
 
-def test_reel_remixes_list_carries_layout(client, make_user, original, db):
+def test_reel_remixes_list_has_no_layout(client, make_user, original, db):
     client.login(make_user("layout_user"))
-    _remix(client, original, layout="sequence")
+    _remix(client, original, speed="2")
     items = client.get(f"/api/reels/uid/{original.video_uid}/remixes").json()["items"]
-    assert items[0]["remix_layout"] == "sequence"
+    assert items[0]["remix_speed"] == 2.0 and "remix_layout" not in items[0]
 
 
 # ------------------------------------------------------------------ defects D1 / D2 from the QA run
@@ -279,7 +278,7 @@ def test_D1_non_follower_cannot_remix_a_private_accounts_reel(client, make_user,
     before = db.query(models.Reel).count()
 
     client.login(stranger)
-    r = _remix(client, original, layout="pip")
+    r = _remix(client, original)
     assert r.status_code == 403 and r.json()["message"] == "This account is private"
     alias = client.post(f"/api/videos/uid/{original.video_uid}/audio-remix", files=_clip(), data={"title": "Test title"})
     assert alias.status_code == 403
@@ -290,7 +289,7 @@ def test_D1_non_follower_cannot_remix_a_private_accounts_reel(client, make_user,
     assert db.query(models.Reel).count() == before           # nothing published
 
     client.login(follower)                                   # followers still can
-    assert _remix(client, original, layout="pip").status_code == 201
+    assert _remix(client, original).status_code == 201
     client.login(original.user)                              # and the owner
     assert _remix(client, original).status_code == 201
 
@@ -323,40 +322,38 @@ def test_D2_missing_token_is_401(client, original):
 
 
 
-# ------------------------------------------------------------------ side_by_side removed (not approved)
+# ------------------------------------------------------------------ remix layouts removed
 
-@pytest.mark.parametrize("route", ["reel_uid", "reel_id", "videos_alias"])
-def test_side_by_side_rejected_on_every_remix_route(client, make_user, original, db, route):
-    client.login(make_user(f"sbs_{route}"))
+@pytest.mark.parametrize("route", ["reel_uid", "videos_alias"])
+def test_any_layout_is_rejected_on_every_remix_route(client, make_user, original, db, route):
+    """Remix layouts (pip / top_bottom / sequence / side_by_side) were removed:
+    a request that still sends one gets a clear 400 and nothing is saved."""
+    client.login(make_user(f"lay_{route}"))
     url = {"reel_uid": f"/api/reels/uid/{original.video_uid}/audio-remix",
-           "reel_id": f"/api/reels/uid/{original.video_uid}/audio-remix",
            "videos_alias": f"/api/videos/uid/{original.video_uid}/audio-remix"}[route]
     before = db.query(models.Reel).count()
-    for value in ("side_by_side", "SIDE_BY_SIDE", " side_by_side "):
-        r = client.post(url, files=_clip(), data={"layout": value})
+    for value in ("pip", "top_bottom", "sequence", "side_by_side", " PIP "):
+        r = client.post(url, files=_clip(), data={"layout": value, "title": "Test title"})
         assert r.status_code == 400, r.text
-        assert r.json()["message"] == "layout must be one of: pip, top_bottom, sequence"
+        assert r.json()["message"] == "layout is not supported: remix layouts were removed"
     assert db.query(models.Reel).count() == before          # nothing published
-    ok = client.post(url, files=_clip(), data={"layout": "top_bottom", "title": "Test title"})
-    assert ok.status_code == 201 and ok.json()["remix_layout"] == "top_bottom"
+    ok = client.post(url, files=_clip(), data={"title": "Test title", "speed": "2", "filter": "raw"})
+    assert ok.status_code == 201 and "remix_layout" not in ok.json()
+    assert (ok.json()["remix_speed"], ok.json()["remix_filter"]) == (2.0, "raw")
+    assert db.get(models.Reel, ok.json()["id"]).remix_layout is None
 
 
-@pytest.mark.parametrize("layout", ["pip", "top_bottom", "sequence"])
-def test_every_supported_layout_publishes(client, make_user, original, layout):
-    client.login(make_user(f"ok_{layout}"))
-    r = _remix(client, original, layout=layout, speed="2", filter="raw")
-    assert r.status_code == 201 and r.json()["remix_layout"] == layout
-
-
-def test_existing_side_by_side_remixes_are_kept(client, make_user, original, db):
-    """Data already saved with side_by_side isn't changed or hidden."""
+def test_existing_rows_with_a_layout_are_kept_but_not_returned(client, make_user, original, db):
+    """Reels saved with a layout before the removal aren't changed or hidden;
+    the stored value is just no longer returned."""
     client.login(make_user("legacy_fan"))
-    legacy = _remix_reel(client, original, db, layout="pip")
+    legacy = _remix_reel(client, original, db)
     legacy.remix_layout = "side_by_side"                     # as stored before the change
     db.commit()
     audio_id = db.get(models.Reel, original.id).audio_id
     items = client.get(f"/api/audio/{audio_id}/reels").json()["items"]
-    assert any(i["id"] == legacy.id and i["remix_layout"] == "side_by_side" for i in items)
+    item = next(i for i in items if i["id"] == legacy.id)
+    assert "remix_layout" not in item
     assert db.get(models.Reel, legacy.id).remix_layout == "side_by_side"
 
 
@@ -366,7 +363,7 @@ def test_remix_publish_with_all_caption_screen_fields(client, make_user, origina
     me, friend, collab = make_user("cap_me"), make_user("cap_friend"), make_user("cap_collab")
     follow(friend, me); follow(collab, me)
     client.login(me)
-    r = _remix(client, original, layout="top_bottom", caption="Pulse remix @cap_friend #oled",
+    r = _remix(client, original, caption="Pulse remix @cap_friend #oled",
                title="My OLED take", hashtags="tech, #display", tag_user_ids=str(friend.id),
                collaborator_user_ids=f"[{collab.id}]", location_name="Bengaluru", location_city="Bengaluru",
                location_country="India", location_latitude="12.97", location_longitude="77.59",
@@ -384,7 +381,7 @@ def test_remix_publish_with_all_caption_screen_fields(client, make_user, origina
     assert body["hide_like_count"] is True and body["downloads_enabled"] is False
     assert body["language"] == "en" and body["ai_generated"] is True
     assert body["editor_state"]["text"][0]["value"] == "hi"
-    assert body["remix_layout"] == "top_bottom"
+    assert "remix_layout" not in body
 
     remix = db.get(models.Reel, body["id"])
     assert remix.remixing_enabled is False
@@ -612,7 +609,7 @@ def test_remix_editor_state_that_cant_be_applied_is_rejected(client, make_user, 
 
     client.login(make_user("rx_bad_state"))
     before = db.query(models.Reel).count()
-    r = _remix(client, original, title="Remix", layout="top_bottom", editor_state=json.dumps(state))
+    r = _remix(client, original, title="Remix", editor_state=json.dumps(state))
     assert r.status_code == 400 and needle in r.json()["message"], r.text
     assert db.query(models.Reel).count() == before                           # no remix row
 
@@ -622,10 +619,10 @@ def test_remix_keeps_zoom_position_and_cool_from_editor_state(client, make_user,
 
     client.login(make_user("rx_state"))
     state = {"zoom": 1.5, "position": {"x": 0.3, "y": 0.6}, "filters": [{"name": "cool"}]}
-    r = _remix(client, original, title="Remix", layout="pip", editor_state=json.dumps(state))
+    r = _remix(client, original, title="Remix", editor_state=json.dumps(state))
     assert r.status_code == 201, r.text
     remix = db.get(models.Reel, r.json()["id"])
-    assert remix.editor_state == state and remix.remix_layout == "pip" and remix.remixed_from_id == original.id
+    assert remix.editor_state == state and remix.remix_layout is None and remix.remixed_from_id == original.id
     job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=remix.id, kind="render").one()
     assert {"filter cool", "zoom x1.5 at (0.3, 0.6)"} <= set(job.result["applied"]) and job.result["skipped"] == []
 
@@ -639,7 +636,7 @@ def _static_file(static_dir, url):
 def test_owner_deletes_a_published_remix_and_everything_attached(client, db, make_user, original, static_dir):
     fan, tagged, other = make_user("remix_owner"), make_user("tagged_friend"), make_user("other_fan")
     client.login(fan)
-    r = _remix(client, original, layout="top_bottom", tag_user_ids=tagged.id, collaborator_user_ids=tagged.id)
+    r = _remix(client, original, tag_user_ids=tagged.id, collaborator_user_ids=tagged.id)
     assert r.status_code == 201, r.text
     remix = r.json()
     rid, ruid = remix["id"], remix["video_uid"]
@@ -655,7 +652,7 @@ def test_owner_deletes_a_published_remix_and_everything_attached(client, db, mak
     db.add(models.WatchSession(reel_id=rid, user_id=other.id, started_at=datetime.now(timezone.utc)))
     db.commit()
     _view(db, db.get(models.Reel, rid), other)
-    child = _remix(client, db.get(models.Reel, rid), layout="pip").json()       # a remix of the remix
+    child = _remix(client, db.get(models.Reel, rid)).json()                     # a remix of the remix
 
     # auth and ownership: nobody else can delete it, and nothing is touched
     client.login(None)

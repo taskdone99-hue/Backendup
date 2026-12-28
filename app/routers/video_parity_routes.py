@@ -274,13 +274,23 @@ def list_video_likes_by_uid(
 
     total = query.count()
 
+    # One query for the likes with their users, one for the viewer's follows:
+    # no per-row lookups.
     rows = (
-        query
-        .order_by(models.VideoLike.created_at.desc())
+        db.query(models.VideoLike, models.User)
+        .join(models.User, models.User.id == models.VideoLike.user_id)
+        .filter(models.VideoLike.video_id == video.id)
+        .order_by(models.VideoLike.created_at.desc(), models.VideoLike.id.desc())
         .offset(offset)
         .limit(limit)
         .all()
     )
+    liker_ids = [liker.id for _, liker in rows]
+    followed = {
+        fid for (fid,) in db.query(models.Follow.following_id).filter(
+            models.Follow.follower_id == user.id, models.Follow.following_id.in_(liker_ids)
+        )
+    } if liker_ids else set()
 
     return {
         "video_uid": video_uid,
@@ -290,10 +300,14 @@ def list_video_likes_by_uid(
         "offset": offset,
         "items": [
             {
-                "user_id": row.user_id,
-                "created_at": row.created_at,
+                "user_id": like.user_id,
+                "username": liker.username,
+                "full_name": liker.full_name or None,
+                "avatar_url": liker.avatar_url or None,
+                "is_following": like.user_id in followed,
+                "created_at": like.created_at,
             }
-            for row in rows
+            for like, liker in rows
         ],
     }
 
@@ -491,32 +505,21 @@ def _insight_data(db, video_id, period):
         for row in views
     })
 
-    # Likes
-    likes = (
-        db.query(models.VideoLike)
-        .filter_by(video_id=video_id)
-        .count()
-    )
+    # Likes, comments, saves and shares use the same period as the views
+    # (they were always lifetime totals, so ?period=7d mixed two windows).
+    def _in_period(model, *criteria):
+        q = db.query(model).filter(*criteria)
+        if start:
+            q = q.filter(model.created_at >= start)
+        return q.count()
 
-    # Comments
-    comments = (
-        db.query(models.VideoComment)
-        .filter_by(video_id=video_id)
-        .count()
-    )
-
-    # Saves
-    saves = (
-        db.query(models.VideoSavedItem)
-        .filter_by(video_id=video_id)
-        .count()
-    )
-
-    # Shares from existing shares table
-    shares = shares_count(
-        db,
-        models.ShareContentType.video,
-        video_id
+    likes = _in_period(models.VideoLike, models.VideoLike.video_id == video_id)
+    comments = _in_period(models.VideoComment, models.VideoComment.video_id == video_id)
+    saves = _in_period(models.VideoSavedItem, models.VideoSavedItem.video_id == video_id)
+    shares = (
+        _in_period(models.Share, models.Share.content_type == models.ShareContentType.video,
+                   models.Share.content_id == video_id)
+        if start else shares_count(db, models.ShareContentType.video, video_id)
     )
 
     total_interactions = likes + comments + shares + saves

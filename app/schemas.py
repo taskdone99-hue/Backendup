@@ -1032,6 +1032,7 @@ class ReelUpdate(BaseModel):
 
     # Remix screen fields (remix reels only; ignored on other reels). Same
     # names and rules as POST .../audio-remix; null resets to the default.
+    # `layout` is kept only to answer 400: remix layouts were removed.
     layout: str | None = None
     speed: float | None = None
     filter: str | None = None
@@ -1337,10 +1338,8 @@ class RemixOptionsOut(BaseModel):
     """What the Remix Camera offers for this audio (validated on publish)."""
     max_duration_seconds: int
     track_duration_seconds: int | None = None
-    layouts: list[str]
     speeds: list[float]
     filters: list[str]
-    default_layout: str
     default_speed: float
     default_filter: str
 
@@ -1451,8 +1450,8 @@ class ReelDetailOut(ReelOut):
     audience: ReelAudience = ReelAudience.everyone
     age_restriction: ReelAgeRestriction | None = None
     remixing_enabled: bool = True
-    # Remix camera metadata (null on reels that aren't remixes)
-    remix_layout: str | None = None
+    # Remix camera metadata (null on reels that aren't remixes). remix_layout
+    # was removed with remix layouts.
     remix_speed: float | None = None
     remix_filter: str | None = None
     audio_start_seconds: float | None = None
@@ -2179,6 +2178,12 @@ class ShareLinkResponse(BaseModel):
 
 class ReelShareLinkResponse(BaseModel):
     reel_id: int
+    url: str
+
+
+class VideoShareLinkResponse(BaseModel):
+    video_id: int
+    video_uid: str
     url: str
 
 

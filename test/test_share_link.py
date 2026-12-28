@@ -209,3 +209,101 @@ def test_bad_deep_link_scheme_and_download_url_are_ignored(
     monkeypatch.setenv("APP_DOWNLOAD_URL", "javascript:alert(1)")
     page = client.get(f"/p/{post.id}").text
     assert "javascript" not in page and "Open in app" not in page
+
+
+# ------------------------------------------------------------ long-video link + page
+
+@pytest.fixture()
+def make_video(db):
+    import uuid
+
+    def _make(owner, *, status="PUBLISHED", visibility="public", **kw):
+        row = models.Video(user_id=owner.id, video_uid=str(uuid.uuid4()), title=kw.pop("title", "Goa vlog"),
+                           description=kw.pop("description", "sunset ride"), video_url="/static/videos/v.mp4",
+                           thumbnail_url="/static/thumbnails/v.jpg", upload_status=status, visibility=visibility,
+                           orientation="horizontal", file_size=1, tags=[], tag_user_ids=[], **kw)
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return row
+    return _make
+
+
+def test_video_link_opens_the_video_page(client, make_named_user, make_user, make_video):
+    owner = make_named_user("vlogger", full_name="Asha Rao")
+    video = make_video(owner)
+    client.login(make_user("viewer"))
+    r = client.get(f"/api/share/videos/{video.id}/link")
+    assert r.status_code == 200, r.text
+    assert r.json() == {"video_id": video.id, "video_uid": video.video_uid, "url": f"{BASE}/v/{video.id}"}
+    page = client.get(r.json()["url"].replace(BASE, ""))
+    assert page.status_code == 200
+    assert 'property="og:type" content="video.other"' in page.text
+    assert f'og:video" content="{BASE}/static/videos/v.mp4"' in page.text
+    assert f'og:image" content="{BASE}/static/thumbnails/v.jpg"' in page.text
+    assert "Goa vlog" in page.text and 'og:description" content="sunset ride"' in page.text
+
+
+def test_video_link_auth_permissions_and_invalid_ids(client, db, make_user, make_video, follow):
+    owner, viewer, blocked = make_user("v_owner"), make_user("v_viewer"), make_user("v_blocked")
+    video = make_video(owner)
+    path = f"/api/share/videos/{video.id}/link"
+    client.login(None)
+    assert client.get(path).status_code == 401                      # long-video APIs need a token
+    client.login(viewer)
+    assert client.get("/api/share/videos/999999/link").status_code == 404
+    assert client.get("/api/share/videos/abc/link").status_code in (400, 422)
+    # drafts and private videos: owner only
+    for kw in ({"status": "PENDING"}, {"visibility": "private"}):
+        hidden = make_video(owner, **kw)
+        client.login(viewer)
+        assert client.get(f"/api/share/videos/{hidden.id}/link").status_code == 404
+        client.login(owner)
+        assert client.get(f"/api/share/videos/{hidden.id}/link").status_code == 200
+    # sharing switched off: everyone but the owner
+    db.get(models.Video, video.id).allow_sharing = False
+    db.commit()
+    client.login(viewer)
+    r = client.get(path)
+    assert r.status_code == 403 and r.json()["message"] == "Sharing is disabled for this video"
+    client.login(owner)
+    assert client.get(path).status_code == 200
+    db.get(models.Video, video.id).allow_sharing = True
+    db.commit()
+    # blocked either way -> 404
+    db.add(models.UserBlock(blocker_id=owner.id, blocked_id=blocked.id))
+    db.commit()
+    client.login(blocked)
+    assert client.get(path).status_code == 404
+    # private account: followers only
+    private = make_user("v_private", is_private=True)
+    pv = make_video(private)
+    client.login(viewer)
+    r = client.get(f"/api/share/videos/{pv.id}/link")
+    assert r.status_code == 403 and r.json()["message"] == "This account is private"
+    follow(viewer, private)
+    assert client.get(f"/api/share/videos/{pv.id}/link").status_code == 200
+
+
+def test_video_page_never_shows_hidden_videos(client, make_named_user, make_video):
+    owner = make_named_user("v_page_owner", full_name="Hidden Name")
+    assert client.get("/v/999999").status_code == 404
+    for video in (make_video(owner, status="PENDING", title="draft cut"),
+                  make_video(owner, visibility="private", title="private cut")):
+        page = client.get(f"/v/{video.id}")
+        assert page.status_code == 200
+        assert video.title not in page.text and "og:video" not in page.text and "v.mp4" not in page.text
+    private = make_named_user("v_page_private", is_private=True, full_name="Secret Person")
+    pv = make_video(private, title="secret cut")
+    page = client.get(f"/v/{pv.id}").text
+    for leaked in ("secret cut", "Secret Person", "v_page_private", "og:video"):
+        assert leaked not in page
+
+
+def test_existing_internal_video_share_still_works(client, db, make_user, make_video):
+    owner, sender, to = make_user("is_owner"), make_user("is_sender"), make_user("is_to")
+    video = make_video(owner)
+    client.login(sender)
+    r = client.post("/api/share/internal", json={"content_type": "video", "content_id": video.id, "recipient_ids": [to.id]})
+    assert r.status_code == 201 and len(r.json()["shares"]) == 1, r.text
+    assert db.query(models.Share).filter_by(content_type=models.ShareContentType.video, content_id=video.id).count() == 1

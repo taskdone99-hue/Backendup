@@ -1,6 +1,6 @@
 """Shared logic for the Audio & Remixes hub and the Remix Camera screens.
 
-* REMIX_* constants: the options the camera offers (layout, speed, filter);
+* REMIX_* constants: the options the camera offers (speed, filter);
   returned to the app in the audio's `remix_options` and validated on publish.
 * Waveform peaks for the audio player (FFmpeg -> numpy), cached on Audio.
 * Counts: plays (reel "view" insight events) and remixes per audio / reel,
@@ -22,12 +22,14 @@ from app.services import editor_filters, media_service
 
 logger = logging.getLogger(__name__)
 
-# Officially supported remix layouts. side_by_side was removed (not approved):
-# new remixes can't use it; reels already stored with it are left unchanged.
-REMIX_LAYOUTS = ("pip", "top_bottom", "sequence")
+# Remix layouts (pip / top_bottom / sequence, and side_by_side before them)
+# were removed: a remix is the remixer's own clip with the chosen sound, speed
+# and filter. Older reels keep their stored remix_layout value; it is no
+# longer returned or rendered.
 REMIX_SPEEDS = (0.5, 1.0, 2.0)
 REMIX_FILTERS = ("natural", "warm", "neon", "raw")
-DEFAULT_LAYOUT, DEFAULT_SPEED, DEFAULT_FILTER = "pip", 1.0, "natural"
+DEFAULT_SPEED, DEFAULT_FILTER = 1.0, "natural"
+LAYOUT_REMOVED = "layout is not supported: remix layouts were removed"
 WAVEFORM_BARS = 48
 # a recorded clip may run this much past the track (encoder padding)
 DURATION_TOLERANCE_SECONDS = 1.0
@@ -40,10 +42,8 @@ def remix_options(audio: models.Audio) -> dict:
     return {
         "max_duration_seconds": duration or MAX_REMIX_SECONDS_WITHOUT_TRACK_LENGTH,
         "track_duration_seconds": duration,
-        "layouts": list(REMIX_LAYOUTS),
         "speeds": list(REMIX_SPEEDS),
         "filters": list(REMIX_FILTERS),
-        "default_layout": DEFAULT_LAYOUT,
         "default_speed": DEFAULT_SPEED,
         "default_filter": DEFAULT_FILTER,
     }
@@ -53,14 +53,18 @@ def _bad(detail: str) -> HTTPException:
     return HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=detail)
 
 
+def reject_layout(layout) -> None:
+    """A remix request that still names a layout gets a clear 400 instead of
+    being published without it."""
+    if layout is not None and str(layout).strip() != "":
+        raise _bad(LAYOUT_REMOVED)
+
+
 def validate_remix_params(
-    layout: str | None, speed: float | None, filter_name: str | None,
+    speed: float | None, filter_name: str | None,
     audio_start_seconds: float | None, audio_duration: int | float | None,
-) -> tuple[str, float, str, float]:
+) -> tuple[float, str, float]:
     """Normalise and check the camera choices sent with a remix."""
-    layout = (layout or DEFAULT_LAYOUT).strip().lower()
-    if layout not in REMIX_LAYOUTS:
-        raise _bad(f"layout must be one of: {', '.join(REMIX_LAYOUTS)}")
     speed = DEFAULT_SPEED if speed is None else float(speed)
     if speed not in REMIX_SPEEDS:
         raise _bad("speed must be one of: " + ", ".join(f"{s:g}" for s in REMIX_SPEEDS))
@@ -79,7 +83,7 @@ def validate_remix_params(
         raise _bad("audio_start_seconds can't be negative")
     if audio_duration and start >= float(audio_duration):
         raise _bad(f"audio_start_seconds must be less than the track length ({audio_duration}s)")
-    return layout, speed, filter_name, start
+    return speed, filter_name, start
 
 
 def _track_seconds(audio_duration) -> float | None:

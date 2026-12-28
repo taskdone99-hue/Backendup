@@ -219,15 +219,45 @@ def test_unsupported_and_malformed_values_are_reported_not_dropped(db, make_user
     me = make_user("skip_me")
     url = _store(media_root, src["portrait.mp4"], "reels", "in.mp4")
     reel = models.Reel(user_id=me.id, video_url=url, editor_state={
-        "trim": {"start": 4, "end": 2}, "zoom": "big", "filters": [{"name": "unicorn"}, {"name": "bw"}],
+        "trim": {"start": 4, "end": 2}, "zoom": "big", "filters": [{"name": "bw"}],
         "effects": {"glow": True}, "stickers": [{"kind": "hologram", "value": "x"}, {"kind": "sticker", "sticker_id": 999999}], "crop": {"x": 0.9, "y": 0, "width": 0.5, "height": 1}})
     db.add(reel)
     db.commit()
     result = vr.apply_to_row(db, reel)
     skipped = " | ".join(result["skipped"])
-    for word in ("trim: end", "zoom", "unicorn", "glow", "hologram", "999999", "crop"):
+    for word in ("trim: end", "zoom", "glow", "hologram", "999999", "crop"):
         assert word in skipped, word
     assert "filter bw" in result["applied"]
+
+
+def test_unknown_filter_fails_the_render_instead_of_being_skipped(db, make_user, media_root, src):
+    """A colour filter the renderer can't apply used to be skipped, so the reel
+    was published without it (app: "edits not applied: filter 'cool' ...")."""
+    me = make_user("skip_filter")
+    url = _store(media_root, src["portrait.mp4"], "reels", "in.mp4")
+    reel = models.Reel(user_id=me.id, video_url=url, editor_state={"filters": [{"name": "unicorn"}, {"name": "bw"}]})
+    db.add(reel)
+    db.commit()
+    with pytest.raises(vr.RenderError, match="filter 'unicorn' is not supported"):
+        vr.apply_to_row(db, reel)
+    assert reel.video_url == url                                          # still the original upload
+    assert not [p for p in (media_root / "reels").iterdir() if p.name.startswith("r_")]   # no rendered file
+    assert vr.unsupported_filters(reel.editor_state) == ["unicorn"]
+
+
+def test_effects_listed_under_filters_are_rendered_not_rejected(db, make_user, media_root, src):
+    """The app can send effects (grain / blur / vignette / sharpen) inside
+    `filters`: they used to be skipped; now they are drawn by the effect chain."""
+    me = make_user("grain_filter")
+    url = _store(media_root, src["portrait.mp4"], "reels", "in.mp4")
+    state = {"filters": [{"name": "warm", "intensity": 0.6}, {"name": "grain", "intensity": 0.2}]}
+    assert vr.unsupported_filters(state) == []
+    reel = models.Reel(user_id=me.id, video_url=url, editor_state=state)
+    db.add(reel)
+    db.commit()
+    result = vr.apply_to_row(db, reel)
+    assert {"filter warm", "filter grain"} <= set(result["applied"]) and not result["skipped"]
+    assert _probe(reel.video_url)["has_video"]
 
 
 # ---------------------------------------------------------------- reels: real renders
@@ -402,29 +432,37 @@ def _remix(client, reel, src, **data):
                        data={"title": "Remix", **data})
 
 
-@pytest.mark.parametrize("layout,duration", [("top_bottom", 4.0), ("pip", 4.0), ("sequence", 8.0)])
-def test_remix_layouts_are_composited_with_the_original(client, make_user, original_reel, src, layout, duration):
-    client.login(make_user(f"remixer_{layout}"))
-    r = _remix(client, original_reel, src, layout=layout)
+def test_remix_is_the_remixers_clip_without_a_layout(client, make_user, original_reel, src, tmp_path):
+    """Remix layouts were removed: the published remix is the remixer's own
+    clip (its size and length) with the original creator's sound; the
+    original reel is not composed into the picture."""
+    client.login(make_user("remixer_plain"))
+    r = _remix(client, original_reel, src)
     assert r.status_code == 201, r.text
+    own = tmp_path / "own.mp4"
+    own.write_bytes(src["silent.mp4"])
+    clip = vr.probe(own)
     info = _probe(r.json()["video_url"])
-    assert (info["width"], info["height"]) == (720, 1280)                # remix canvas
-    assert info["duration"] == pytest.approx(duration, abs=0.4)
+    assert (info["width"], info["height"]) == (clip["width"], clip["height"])   # not the 720x1280 layout canvas
+    assert info["duration"] == pytest.approx(clip["duration"], abs=0.4)          # no original segment added
     assert info["has_audio"] and ORIGINAL_HZ in _audible(r.json()["video_url"])  # the original creator's sound
-    assert r.json()["remix_of"]["id"] == original_reel.id
+    assert r.json()["remix_of"]["id"] == original_reel.id and "remix_layout" not in r.json()
+    bad = _remix(client, original_reel, src, layout="top_bottom")
+    assert bad.status_code == 400 and bad.json()["message"] == "layout is not supported: remix layouts were removed"
 
 
 def test_remix_with_library_audio_speed_and_filter(client, make_user, original_reel, src, library_track, db):
     track = library_track()
     client.login(make_user("remixer_lib"))
-    r = _remix(client, original_reel, src, layout="top_bottom", audio_source="library", audio_id=str(track.id),
+    r = _remix(client, original_reel, src, audio_source="library", audio_id=str(track.id),
                speed="2", filter="neon")
     assert r.status_code == 201, r.text
     info = _probe(r.json()["video_url"])
     assert info["duration"] == pytest.approx(2.0, abs=0.3)              # 4 s clip at 2x
     assert _audible(r.json()["video_url"]) == {TRACK_HZ}
     job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
-    assert {"filter neon", "speed x2", "remix layout top_bottom"} <= set(job.result["applied"])
+    assert {"filter neon", "speed x2"} <= set(job.result["applied"])
+    assert not any("layout" in a for a in job.result["applied"])
 
 
 # ---------------------------------------------------------------- failures
