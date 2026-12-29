@@ -1,15 +1,17 @@
 import os
 import re
 
-from fastapi import FastAPI, Request, status
+from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.requests import HTTPConnection
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.database import Base, engine
 from app.schema_sync import sync_schema
+from app.services.engagement import check_public_id
 from app.routers import (
     explore_routes,
     auth_routes,
@@ -96,16 +98,34 @@ _INSIGHTS_TAGS = [
     {
         "name": "Video Insights",
         "description": (
-            "Owner-only long-video analytics. Every endpoint exists twice with the same response: "
-            "by numeric id `/api/videos/{video_id}/...` and by UID `/api/videos/uid/{video_uid}/...`. "
-            "Both bodies carry `video_id` and `video_uid`. `period`: 12h, 24h, 7d, 30d, 6m, 1y, lifetime. "
-            "A repeated `client_event_id` is counted once, whichever route it is sent to. "
-            "Errors: 401 no token, 403 not the owner, 404 unknown id/UID, 400 validation."
+            "Owner-only long-video analytics, by UID only: `/api/videos/uid/{video_uid}/...`. "
+            "Every body carries `video_uid`. `period`: 12h, 24h, 7d, 30d, 6m, 1y, lifetime. "
+            "A repeated `client_event_id` is counted once. "
+            "Errors: 401 no token, 403 not the owner, 404 unknown UID, 422 numeric or malformed UID, "
+            "400 other validation."
         ),
     },
 ]
 
-app = FastAPI(title="Phone OTP Auth API", openapi_tags=_INSIGHTS_TAGS)
+
+async def _require_uid_paths(connection: HTTPConnection) -> None:
+    """Reels and videos are addressed by UID only: a numeric or malformed
+    `reel_uid` / `video_uid` in any /api path is a 422 (an unknown but
+    well-formed one is the route's own 404)."""
+    if not connection.url.path.startswith("/api/"):
+        return
+    params = connection.path_params
+    kinds = {"reel_uid": "reel", "video_uid": "video", "content_uid": params.get("content_type")}
+    for name, kind in kinds.items():
+        if name in params and kind in ("reel", "video"):
+            try:
+                check_public_id(kind, params[name])
+            except ValueError as exc:
+                raise HTTPException(status_code=422, detail=str(exc))
+
+
+app = FastAPI(title="Phone OTP Auth API", openapi_tags=_INSIGHTS_TAGS,
+              dependencies=[Depends(_require_uid_paths)])
 
 
 @app.on_event("startup")
@@ -164,6 +184,21 @@ _UID_422_PATHS = (
 _UID_422_DELETE_PATH = re.compile(r"^/api/reels/uid/[^/]+$")
 
 
+# Fields that say WHICH post / reel / video / collection a request is about:
+# a missing, wrong-type or badly formatted one is a 422 on every route.
+_ID_FIELDS = {
+    "target_type", "target_id", "target_uid", "content_id", "content_uid",
+    "reel_uid", "video_uid", "reel_id", "post_id", "collection_id", "shared_post_id", "shared_reel_id",
+}
+
+
+def _id_error(errors: list[dict]) -> dict | None:
+    for err in errors:
+        if err["type"] == "content_ref" or (err["loc"] and err["loc"][-1] in _ID_FIELDS):
+            return err
+    return None
+
+
 def _uses_422_validation(method: str, path: str) -> bool:
     """New UID APIs (Reels Remix / Post analytics / Post UID / Global
     comments) report request-validation errors as HTTP 422. Every other
@@ -184,7 +219,10 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         prefix = "Value error, "
         return msg[len(prefix):] if msg.startswith(prefix) else msg
 
-    first = exc.errors()[0]
+    id_error = _id_error(exc.errors())
+    first = id_error or exc.errors()[0]
+    if id_error is not None and id_error["type"] == "missing":
+        first = {**id_error, "msg": f"{id_error['loc'][-1]} is required"}
 
     is_chat_mode = (
         request.method == "PUT"
@@ -194,7 +232,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
     validation_status = (
         status.HTTP_422_UNPROCESSABLE_ENTITY
-        if is_chat_mode or _uses_422_validation(request.method, request.url.path)
+        if is_chat_mode or id_error is not None or _uses_422_validation(request.method, request.url.path)
         else status.HTTP_400_BAD_REQUEST
     )
 

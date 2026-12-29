@@ -35,6 +35,7 @@ docs, the existing form fields and columns):
     start / end = seconds on the final video's timeline (optional)
   editor_state.playback_speed / filter_id   (merged in by POST /api/reels)
   editor_state.audio {volume, original_volume, mute_original}
+  editor_state.videos / overlays            -> the mobile editor's payload (see "mobile editor payload" below)
   Video.filter_id / playback_speed / audio_start_seconds / audio_id
   Reel.audio_id / audio_start_seconds / remix_speed / remix_filter / remix_seconds
   (remix layouts were removed: a remix is the remixer's own clip with the chosen sound; the
@@ -89,11 +90,21 @@ FONT_CANDIDATES = (
 )
 
 
+# the mobile editor's payload, see "mobile editor payload" below
+REEL_CANVAS = (1080, 1920)
+LONG_VIDEO_CANVAS = (1920, 1080)
+PREVIEW_FRAME_W = 360.0          # dp: the app's paddings / corner radii are for a frame about this wide
+MAX_LAYERS = 100
+_CLIP_KEYS = ("trimStart", "trimEnd", "angle", "panX", "panY")      # only the mobile editor uses these names
+_CLIP_FALLBACK_KEYS = _CLIP_KEYS + ("rotation", "zoom", "photo", "crop", "flipX", "flipY", "speed", "playbackSpeed",
+                                    "filter", "filterId")
+
 # editor_state keys the renderer reads (anything else is reported under
 # "ignored" so a contract mismatch with the app is visible, not silent).
 KNOWN_STATE_KEYS = {
     "trim", "crop", "zoom", "position", "rotation", "filters", "filter", "filter_id", "effects", "texts", "stickers",
     "playback_speed", "audio", "client_rendered",
+    "videos", "overlays", "layers", "items", "meta", "voice", *_CLIP_FALLBACK_KEYS,   # the mobile editor's names
     "clips",   # multi-clip metadata: already applied when the clips were joined (clip_service)
 }
 # keys inside editor_state.effects that are player settings, not effects
@@ -121,7 +132,8 @@ def probe(path: Path | str) -> dict | None:
     try:
         result = subprocess.run(
             ["ffprobe", "-v", "error", "-show_entries",
-             "stream=codec_type,width,height:format=duration", "-of", "json", str(path)],
+             "stream=codec_type,width,height:stream_side_data=rotation:stream_tags=rotate:format=duration",
+             "-of", "json", str(path)],
             capture_output=True, timeout=60,
         )
     except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
@@ -140,6 +152,17 @@ def probe(path: Path | str) -> dict | None:
         duration = None
     if video is None and not any(s.get("codec_type") == "audio" for s in streams):
         return None
+    if video:
+        # Phones store a portrait video as a landscape one plus a rotation
+        # flag. FFmpeg applies the flag when it decodes, so the size every
+        # filter works on is the turned one.
+        turn = next((d.get("rotation") for d in video.get("side_data_list") or [] if d.get("rotation") is not None),
+                    (video.get("tags") or {}).get("rotate"))
+        try:
+            if round(float(turn or 0)) % 180:
+                video["width"], video["height"] = video.get("height"), video.get("width")
+        except (TypeError, ValueError):
+            pass
     return {
         "duration": duration if duration and math.isfinite(duration) else None,
         "has_video": video is not None,
@@ -170,13 +193,19 @@ class RenderSettings:
     audio_start: float = 0.0
     audio_volume: float = 1.0
     original_volume: float = 1.0
+    audio_delay: float = 0.0                       # voice-over that starts later than the video
     client_rendered: bool = False
+    # mobile editor payload (editor_state.videos / overlays), see parse_mobile_clips
+    mobile: list[dict] | None = None
+    layers: list[dict] = field(default_factory=list)
+    joined_clips: list[dict] = field(default_factory=list)
+    canvas: tuple[int, int] = REEL_CANVAS
     skipped: list[str] = field(default_factory=list)
     ignored: list[str] = field(default_factory=list)   # editor_state keys the renderer doesn't use
 
     def visual_edits(self) -> bool:
         return bool(
-            self.trim_start or self.trim_end is not None or self.crop or (self.zoom and self.zoom > 1)
+            self.mobile or self.trim_start or self.trim_end is not None or self.crop or (self.zoom and self.zoom > 1)
             or self.rotation or self.filters or self.effects or self.texts or self.overlays
             or (self.speed and self.speed != 1)
         )
@@ -199,6 +228,8 @@ class RenderSettings:
             "stickers": [{k: o.get(k) for k in ("kind", "value", "sticker_id", "url", "x", "y", "size")}
                          for o in self.overlays],
             "speed": self.speed,
+            **({"canvas": list(self.canvas), "videos": self.mobile, "layers": [l["item"] for l in self.layers],
+                "audio_delay": self.audio_delay, "clips": self.joined_clips} if self.mobile else {}),
             "original_muted": self.original_volume == 0,
             "audio": ({"audio_id": self.audio_id, "audio_source": self.audio_source,
                        "start_seconds": self.audio_start, "volume": self.audio_volume}
@@ -309,6 +340,9 @@ def editor_state_errors(state) -> list[str]:
     if not isinstance(state, dict):
         return []
     errors: list[str] = []
+    if is_mobile_state(state):
+        parse_mobile_clips(state, errors)
+        return errors
     trim = state.get("trim")
     if isinstance(trim, dict):
         start = _num(trim.get("start"), "trim.start", errors, low=0)
@@ -383,6 +417,9 @@ def unsupported_filters(state) -> list[str]:
         filter_id = str(filter_id)
     if isinstance(filter_id, str) and filter_id.strip():
         names.append(filter_id.strip())
+    for clip in [*(state.get("videos") if isinstance(state.get("videos"), list) else []), state]:
+        if isinstance(clip, dict):
+            names += [name for name, _ in _filter_items(_first(clip, "filter", "filterId", "filter_id"), [])]
     for clip in state.get("clips") or []:
         if isinstance(clip, dict) and clip.get("filter") not in (None, ""):
             names.append(str(clip["filter"]))
@@ -495,14 +532,684 @@ def _audio_is_own_original(audio: models.Audio, kind: str, row) -> bool:
     return bool(audio.source_video_id) and audio.source_video_id == row.id
 
 
+# ---------------------------------------------------------------- mobile editor payload
+#
+# The app's editor (VideoEditor.js / EditorOverlays.jsx) saves
+#   editor_state.videos[]        one entry per clip, in play order:
+#       trimStart, trimEnd (s), rotation (0/90/180/270), angle (free degrees), zoom, panX, panY,
+#       filter (id from GET /api/filters, "original" = none); photo {x, y, z, r} on photo clips
+#   editor_state.overlays.items[]  {kind: "text" | "caption" | "sticker", text, x, y, scale, rotation,
+#       color, font, effect, bg, align, start, end}   (also read from meta.overlays / overlays / items / layers)
+#   editor_state.overlays.voice    {start, muteOriginal}
+# and is drawn in this fixed order: 1 trim, 2 fit + rotate, 3 zoom, 4 position, 5 filter, 6 text + stickers.
+# The numbers below are the app's own (getStageGeometry, itemTextStyle, itemBoxStyle, effectShadow), so the
+# published file shows what the preview showed.
+
+
+
+def _first(item: dict, *names):
+    return next((item[n] for n in names if item.get(n) is not None), None)
+
+
+def _overlay_items(state: dict) -> list[dict] | None:
+    """The editor's text / sticker layers, from the first place that has them
+    (never two, so nothing is drawn twice). None: not in the mobile format."""
+    meta = state.get("meta") if isinstance(state.get("meta"), dict) else {}
+    for holder in (state, meta):
+        for key in ("overlays", "layers", "items"):
+            value = holder.get(key)
+            if isinstance(value, dict):
+                value = value.get("items")
+            if isinstance(value, list) and value:
+                return [i for i in value if isinstance(i, dict)]
+    return None
+
+
+def is_mobile_state(state) -> bool:
+    if not isinstance(state, dict):
+        return False
+    videos = state.get("videos")
+    return bool(isinstance(videos, list) and any(isinstance(v, dict) for v in videos)) \
+        or any(state.get(k) is not None for k in _CLIP_KEYS) or _overlay_items(state) is not None
+
+
+def _overlay_voice(state: dict) -> dict:
+    meta = state.get("meta") if isinstance(state.get("meta"), dict) else {}
+    for holder in (state, meta):
+        overlays = holder.get("overlays")
+        if isinstance(overlays, dict) and isinstance(overlays.get("voice"), dict):
+            return overlays["voice"]
+        if isinstance(holder.get("voice"), dict):
+            return holder["voice"]
+    return {}
+
+
+def parse_mobile_clips(state: dict, errors: list[str]) -> list[dict]:
+    """editor_state.videos -> [{start, end, rotation, angle, zoom, pan, filter, speed, crop, flip, photo, volume}]."""
+    raw = [v for v in state.get("videos") or [] if isinstance(v, dict)]
+    if len(raw) <= 1:
+        # one clip: values the app left at the top level belong to it too
+        top = {k: state[k] for k in _CLIP_FALLBACK_KEYS if state.get(k) is not None}
+        raw = [{**top, **{k: v for k, v in (raw[0] if raw else {}).items() if v is not None}}]
+        trim = state.get("trim")
+        if isinstance(trim, dict) and raw[0].get("trimStart") is None and raw[0].get("trimEnd") is None:
+            raw[0].update(trimStart=trim.get("start"), trimEnd=trim.get("end"))
+    clips = []
+    for i, item in enumerate(raw):
+        at = f"videos[{i}]."
+        start = _num(item.get("trimStart"), at + "trimStart", errors, low=0) or 0.0
+        end = _num(item.get("trimEnd"), at + "trimEnd", errors, low=0)
+        if end == 0 and not start:
+            end = None                         # the app hadn't read the duration yet: not trimmed
+        if end is not None and end <= start:
+            errors.append(f"{at}trimEnd ({end:g}) must be after trimStart ({start:g})")
+            end = None
+        rotation = _num(item.get("rotation"), at + "rotation", errors, low=-3600, high=3600) or 0.0
+        angle = _num(item.get("angle"), at + "angle", errors, low=-3600, high=3600) or 0.0
+        zoom = _num(item.get("zoom"), at + "zoom", errors, low=0.05, high=10)
+        pan = tuple(_num(item.get(k), at + k, errors, low=-5, high=5) or 0.0 for k in ("panX", "panY"))
+        speed = _num(_first(item, "speed", "playbackSpeed", "playback_speed"), at + "speed", errors,
+                     low=MIN_SPEED, high=MAX_SPEED)
+        crop = parse_frame_edits({"crop": item["crop"]}, at, errors)[0] if isinstance(item.get("crop"), dict) else None
+        flip = str(item.get("flip") or "").lower()
+        photo = None
+        if isinstance(item.get("photo"), dict) and (item.get("isImage") or item["photo"]):
+            p = item["photo"]
+            photo = {"x": _num(p.get("x"), at + "photo.x", errors) or 0.0, "y": _num(p.get("y"), at + "photo.y", errors) or 0.0,
+                     "z": _num(p.get("z"), at + "photo.z", errors, low=0.05, high=20) or 1.0,
+                     "r": _num(p.get("r"), at + "photo.r", errors) or 0.0}
+        filters = _filter_items(_first(item, "filter", "filterId", "filter_id"), errors)
+        entry = editor_filters.lookup(filters[0][0]) if filters else None
+        if entry is not None and not entry.ffmpeg_filter:
+            filters = []                       # "original" / Natural / Raw: nothing to draw
+        volume = _num(item.get("volume"), at + "volume", errors, low=0, high=2)
+        clips.append({
+            "start": start, "end": end, "duration": _num(item.get("originalDuration"), "", []),
+            # exactly the app's normRotation(): nearest quarter turn, the rest is `angle`
+            "rotation": (math.floor(rotation / 90 + 0.5) * 90) % 360, "angle": angle, "zoom": zoom, "pan": pan,
+            "crop": crop, "flip_x": bool(_first(item, "flipX", "flipHorizontal", "mirrored")) or flip in ("horizontal", "x", "both"),
+            "flip_y": bool(_first(item, "flipY", "flipVertical")) or flip in ("vertical", "y", "both"),
+            "filter": filters[0] if filters else None, "speed": speed if speed and speed != 1 else None, "photo": photo,
+            "volume": 0.0 if item.get("muted") is True or item.get("mute") is True else (1.0 if volume is None else volume),
+        })
+    return clips
+
+
+def parse_overlay_layers(state: dict, skipped: list[str]) -> list[dict]:
+    layers = []
+    for i, item in enumerate((_overlay_items(state) or [])[:MAX_LAYERS]):
+        kind = str(item.get("kind") or item.get("type") or "text").lower()
+        text = _first(item, "text", "value", "emoji")
+        if not isinstance(text, str) or not text.strip():
+            if kind not in ("text", "caption"):   # an image sticker: handled by _stickers
+                layers.append({"kind": "image", "item": item, "label": f"overlays[{i}]"})
+            else:
+                skipped.append(f"overlays[{i}]: no text")
+            continue
+        label = f"overlays[{i}]"
+        num = lambda key, default, low=None, high=None: (  # noqa: E731
+            lambda v: default if v is None else v)(_num(item.get(key), f"{label}.{key}", skipped, low=low, high=high))
+        layers.append({
+            "kind": "emoji" if kind in ("sticker", "emoji") else kind, "text": text, "label": label, "item": item,
+            "x": num("x", 0.5), "y": num("y", 0.5), "scale": num("scale", 1.0, 0.05, 20), "rotation": num("rotation", 0.0),
+            "opacity": num("opacity", 1.0, 0, 1), "start": num("start", 0.0, 0), "end": _num(item.get("end"), f"{label}.end", skipped, low=0),
+        })
+    return layers
+
+
+# ---- fonts (EditorOverlays.jsx FONTS): the closest font installed on this server
+
+_FONT_FILES = {
+    "modern": ("Roboto-Regular.ttf", "Roboto[wdth,wght].ttf", "LiberationSans-Regular.ttf", "arial.ttf", "DejaVuSans.ttf"),
+    "modernBold": ("Roboto-Bold.ttf", "Roboto[wdth,wght].ttf", "LiberationSans-Bold.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"),
+    "classic": ("NotoSerif-Bold.ttf", "NotoSerif[wdth,wght].ttf", "Gelasio-Bold.ttf", "georgiab.ttf", "LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf"),
+    "classicLight": ("NotoSerif-Regular.ttf", "NotoSerif[wdth,wght].ttf", "Gelasio-Regular.ttf", "georgia.ttf", "LiberationSerif-Regular.ttf", "DejaVuSerif.ttf"),
+    "signature": ("DancingScript-Regular.ttf", "DancingScript[wght].ttf", "GreatVibes-Regular.ttf", "segoesc.ttf", "LiberationSerif-Italic.ttf", "DejaVuSans-Oblique.ttf"),
+    "editor": ("CutiveMono-Regular.ttf", "RobotoMono-Regular.ttf", "LiberationMono-Regular.ttf", "cour.ttf", "DejaVuSansMono.ttf"),
+    "poster": ("NotoSerif-Black.ttf", "NotoSerif[wdth,wght].ttf", "georgiab.ttf", "LiberationSerif-Bold.ttf", "DejaVuSerif-Bold.ttf"),
+    "bubble": ("Roboto-Medium.ttf", "Roboto[wdth,wght].ttf", "LiberationSans-Bold.ttf", "arialbd.ttf", "DejaVuSans-Bold.ttf"),
+}
+_FONT_WEIGHTS = {"modern": 400, "modernBold": 700, "classic": 700, "classicLight": 400, "signature": 400, "editor": 400,
+                 "poster": 900, "bubble": 800}
+_font_index: dict[str, str] | None = None
+
+
+def _installed_fonts() -> dict[str, str]:
+    """{file name in lower case: path}; RENDER_FONTS_DIR first. Scanned once."""
+    global _font_index
+    if _font_index is None:
+        found: dict[str, str] = {}
+        extra = os.getenv("RENDER_FONTS_DIR")
+        dirs = ([Path(extra)] if extra else []) + [Path("/usr/share/fonts"), Path("/usr/local/share/fonts")] + _windows_font_dirs()
+        for folder in dirs:
+            if folder.is_dir():
+                for path in folder.rglob("*"):
+                    if path.suffix.lower() in (".ttf", ".otf", ".ttc"):
+                        found.setdefault(path.name.lower(), str(path))
+        _font_index = found
+    return _font_index
+
+
+def _overlay_font(font_id: str, size: int):
+    from PIL import ImageFont
+
+    fonts = _installed_fonts()
+    path = next((fonts[n.lower()] for n in _FONT_FILES[font_id] if n.lower() in fonts), None) or find_font()
+    if path is None:
+        return None
+    font = ImageFont.truetype(path, size)
+    if "[" in Path(path).name:                 # variable font: pick the weight
+        try:
+            font.set_variation_by_axes([_FONT_WEIGHTS[font_id] if a["name"] in (b"Weight", "Weight") else a["default"]
+                                        for a in font.get_variation_axes()])
+        except (OSError, ValueError, KeyError):
+            pass
+    return font
+
+
+# Scripts the Latin fonts above have no glyphs for: (first, last code point, Noto name, other files)
+_SCRIPT_FONTS = (
+    (0x0600, 0x06FF, "Arabic", ()), (0x0900, 0x097F, "Devanagari", ("Lohit-Devanagari.ttf", "Nirmala.ttf")),
+    (0x0980, 0x09FF, "Bengali", ("Lohit-Bengali.ttf", "Nirmala.ttf")), (0x0A00, 0x0A7F, "Gurmukhi", ("Lohit-Gurmukhi.ttf", "Nirmala.ttf")),
+    (0x0A80, 0x0AFF, "Gujarati", ("Lohit-Gujarati.ttf", "Nirmala.ttf")), (0x0B00, 0x0B7F, "Oriya", ("Lohit-Odia.ttf", "Nirmala.ttf")),
+    (0x0B80, 0x0BFF, "Tamil", ("Lohit-Tamil.ttf", "Nirmala.ttf")), (0x0C00, 0x0C7F, "Telugu", ("Lohit-Telugu.ttf", "Nirmala.ttf")),
+    (0x0C80, 0x0CFF, "Kannada", ("Lohit-Kannada.ttf", "Nirmala.ttf")), (0x0D00, 0x0D7F, "Malayalam", ("Lohit-Malayalam.ttf", "Nirmala.ttf")),
+    (0x0E00, 0x0E7F, "Thai", ()), (0x3040, 0x9FFF, "CJK", ("NotoSansCJK-Regular.ttc", "msyh.ttc")), (0xAC00, 0xD7AF, "CJK", ("NotoSansCJK-Regular.ttc", "malgun.ttf")),
+)
+
+
+def _script_of(ch: str):
+    code = ord(ch)
+    return next((entry for entry in _SCRIPT_FONTS if entry[0] <= code <= entry[1]), None)
+
+
+def _script_font(entry, size: int, bold: bool):
+    """Font for a non-Latin script, or None when none is installed."""
+    from PIL import ImageFont
+
+    name, others, fonts = entry[2], entry[3], _installed_fonts()
+    files = (f"NotoSans{name}-{'Bold' if bold else 'Regular'}.ttf", f"NotoSans{name}[wdth,wght].ttf", f"NotoSans{name}[wght].ttf",
+             f"NotoSans{name}-Regular.ttf", f"NotoSerif{name}-Regular.ttf", *others)
+    path = next((fonts[f.lower()] for f in files if f.lower() in fonts), None)
+    if path is None:
+        return None
+    font = ImageFont.truetype(path, size)
+    if "[" in Path(path).name:
+        try:
+            font.set_variation_by_axes([(700 if bold else 400) if a["name"] in (b"Weight", "Weight") else a["default"]
+                                        for a in font.get_variation_axes()])
+        except (OSError, ValueError, KeyError):
+            pass
+    return font
+
+
+def _rgb(value, default=(255, 255, 255)) -> tuple[int, int, int]:
+    from PIL import ImageColor
+
+    try:
+        return ImageColor.getrgb(value.strip())[:3] if isinstance(value, str) else default
+    except ValueError:
+        return default
+
+
+_EMOJI = re.compile(
+    "(?:[\U0001F1E6-\U0001F1FF]{2}|[0-9#*]\ufe0f?\u20e3|"
+    "[\u2190-\u21ff\u2300-\u23ff\u2460-\u24ff\u25a0-\u27bf\u2900-\u297f\u2b00-\u2bff\u3030\u303d\u3297\u3299\U0001F000-\U0001FAFF]"
+    "[\ufe0f\U0001F3FB-\U0001F3FF]*(?:\u200d[\u2300-\u27bf\U0001F000-\U0001FAFF][\ufe0f\U0001F3FB-\U0001F3FF]*)*)")
+EMOJI_ADVANCE = 1.245            # width of an emoji as a multiple of the font size (Noto Color Emoji's own metric)
+
+
+def _emoji_image(value: str, size: float):
+    """One emoji as RGBA, as large as a phone draws it at this font size."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    path = find_emoji_font()
+    if path is None:
+        return None
+    try:
+        font = ImageFont.truetype(path, 109)
+    except OSError:
+        font = ImageFont.truetype(path, 96)
+    canvas = Image.new("RGBA", (320, 260))
+    ImageDraw.Draw(canvas).text((40, 40), value, font=font, embedded_color=True)
+    box = canvas.getbbox()
+    if box is None:
+        return None
+    img = canvas.crop(box)
+    advance = font.getlength(value) or img.width
+    ratio = size * EMOJI_ADVANCE / max(advance, 1)
+    return img.resize((max(1, round(img.width * ratio)), max(1, round(img.height * ratio))), Image.LANCZOS)
+
+
+def _layer_image(layer: dict, frame_w: int, skipped: list[str]):
+    """A text / caption / emoji layer drawn like EditorOverlays.jsx draws it
+    (font, size, colour, effect, background, alignment, 92 % max width),
+    rotated, on a transparent image whose centre is the layer's centre."""
+    from PIL import Image, ImageDraw, ImageFilter
+
+    item = layer["item"]
+    if layer["kind"] == "emoji":
+        size, bg, effect, align, raw = frame_w * 0.18 * layer["scale"], "none", "none", "center", (255, 255, 255)
+        font_id = "modernBold"
+    else:
+        style = item.get("style")
+        font_id = item.get("font") if item.get("font") in _FONT_FILES else "modernBold"
+        if item.get("font") and font_id != item.get("font"):
+            skipped.append(f"{layer['label']}: font {item['font']!r} is unknown; drawn in the default font")
+        bg = item.get("bg") or ("soft" if style in ("box", "highlight") else "none")
+        effect = item.get("effect") or ("hard" if layer["kind"] == "caption" or style in ("classic", "outline") else "none")
+        align = item.get("align") if item.get("align") in ("left", "right", "center") else "center"
+        size = frame_w * (0.052 if layer["kind"] == "caption" else 0.075) * layer["scale"]
+        raw = _rgb(item.get("color"))
+    color = raw
+    if bg == "solid":                          # contrast(): black on light colours, white on dark ones
+        color = (0, 0, 0) if (0.299 * raw[0] + 0.587 * raw[1] + 0.114 * raw[2]) / 255 > 0.6 else (255, 255, 255)
+    font = _overlay_font(font_id, max(4, round(size)))
+    if font is None:
+        skipped.append(f"{layer['label']}: no font file on the server (set RENDER_FONT_FILE)")
+        return None
+
+    dp = frame_w / PREVIEW_FRAME_W
+    pad_x, pad_y, radius = (10 * dp, 4 * dp, 8 * dp) if bg in ("solid", "soft") else (0, 0, 0)
+    max_w = frame_w * 0.92 - 2 * pad_x
+
+    emoji_cache: dict[str, object] = {}
+    script_fonts: dict[str, object] = {}
+    bold = _FONT_WEIGHTS[font_id] >= 600
+
+    def plain(text: str):
+        """Same-font pieces of a text without emoji."""
+        out, piece, current = [], "", None
+        for ch in text:
+            entry = _script_of(ch)
+            # spaces, digits, joiners and punctuation stay with the script around them
+            entry = current if entry is None and piece and not ch.isalpha() else entry
+            if piece and entry != current:
+                out.append((current, piece))
+                piece = ""
+            piece, current = piece + ch, entry
+        if piece:
+            out.append((current, piece))
+        result = []
+        for entry, piece in out:
+            use = font
+            if entry is not None:
+                if entry[2] not in script_fonts:
+                    script_fonts[entry[2]] = _script_font(entry, max(4, round(size)), bold)
+                    if script_fonts[entry[2]] is None:
+                        skipped.append(f"{layer['label']}: no {entry[2]} font on the server (install fonts-noto-core, or set RENDER_FONTS_DIR)")
+                use = script_fonts[entry[2]] or font
+            result.append((use, piece, use.getlength(piece)))
+        return result
+
+    def runs(text: str):
+        """[(font or None for an emoji, text, width)]"""
+        out, pos = [], 0
+        for m in _EMOJI.finditer(text):
+            emoji = m.group()
+            if emoji not in emoji_cache:
+                emoji_cache[emoji] = _emoji_image(emoji, size)
+            if emoji_cache[emoji] is None and len(emoji) == 1 and ord(emoji) < 0x10000:
+                continue                       # an ordinary symbol (■ → ★): the text font has it
+            out += plain(text[pos:m.start()])
+            out.append((None, emoji, size * EMOJI_ADVANCE))
+            pos = m.end()
+        return out + plain(text[pos:])
+    width = lambda text: sum(r[2] for r in runs(text))  # noqa: E731
+
+    lines: list[str] = []
+    for paragraph in layer["text"].replace("\r\n", "\n").split("\n"):
+        line = ""
+        for word in re.findall(r"\S+\s*", paragraph) or [""]:
+            if line and width((line + word).rstrip()) > max_w:
+                lines.append(line.rstrip())
+                line = ""
+            while width(word.rstrip()) > max_w and len(word) > 1:      # one word wider than the frame
+                cut = next((n for n in range(len(word) - 1, 0, -1) if width(word[:n]) <= max_w), 1)
+                lines.append(word[:cut])
+                word = word[cut:]
+            line += word
+        lines.append(line.rstrip())
+
+    line_h = size * 1.172                      # Roboto's line height, what the app gets without a lineHeight
+    text_w = max((width(l) for l in lines), default=1)
+    box_w, box_h = text_w + 2 * pad_x, line_h * len(lines) + 2 * pad_y
+    glow = {"neon": (raw, 0.5), "halo": ((255, 255, 255), 0.3), "shimmer": ((255, 255, 255), 0.15),
+            "digital": ((0x7D, 0xB6, 0xFF), 0.25), "dreamy": ((255, 255, 255), 0.6)}.get(effect)
+    offset = {"hard": 0.06, "block": 0.12}.get(effect, 0) * size
+    margin = math.ceil((glow[1] * size * 1.5 if glow else 0) + offset + size * 0.3) + 2
+    img = Image.new("RGBA", (math.ceil(box_w) + 2 * margin, math.ceil(box_h) + 2 * margin))
+    text_layer = Image.new("RGBA", img.size)
+    draw = ImageDraw.Draw(text_layer)
+    ascent, descent = font.getmetrics()
+    for n, line in enumerate(lines):
+        left = {"left": 0, "right": text_w - width(line), "center": (text_w - width(line)) / 2}[align]
+        x, y = margin + pad_x + left, margin + pad_y + n * line_h
+        baseline = y + (line_h - (ascent + descent)) / 2 + ascent
+        for run_font, part, w in runs(line):
+            if run_font is None:
+                glyph = emoji_cache[part]
+                if glyph is None:
+                    skipped.append(f"{layer['label']}: no emoji font / glyph for {part!r} (set RENDER_EMOJI_FONT)")
+                else:
+                    text_layer.alpha_composite(glyph, (max(0, round(x + (w - glyph.width) / 2)), max(0, round(y + (line_h - glyph.height) / 2))))
+            else:
+                draw.text((x, baseline), part, font=run_font, fill=color + (255,), anchor="ls")
+            x += w
+    if not text_layer.getbbox():
+        return None
+    if bg in ("solid", "soft"):
+        ImageDraw.Draw(img).rounded_rectangle(
+            (margin, margin, margin + box_w, margin + box_h), radius=radius, fill=raw + (255,) if bg == "solid" else (0, 0, 0, 153))
+    alpha = text_layer.getchannel("A")
+    if offset:
+        shadow = Image.new("RGBA", img.size, (0, 0, 0, 0))
+        shadow.paste((0, 0, 0, 255), (round(offset), round(offset)), alpha)
+        img.alpha_composite(shadow)
+    if glow:
+        shadow = Image.new("RGBA", img.size, glow[0] + (0,))
+        shadow.putalpha(alpha.filter(ImageFilter.GaussianBlur(glow[1] * size / 2)))
+        img.alpha_composite(shadow)
+    img.alpha_composite(text_layer)
+    if layer["opacity"] < 1:
+        img.putalpha(img.getchannel("A").point(lambda a: round(a * layer["opacity"])))
+    if layer["rotation"] % 360:
+        img = img.rotate(-layer["rotation"], expand=True, resample=Image.BICUBIC)
+    return img
+
+
+# ---- the six steps
+
+def clip_geometry(src_w: float, src_h: float, clip: dict, canvas: tuple[int, int]) -> dict:
+    """The app's getStageGeometry() on the real canvas: total scale of the
+    source, total rotation and offset of its centre, in canvas pixels."""
+    W, H = canvas
+    if clip.get("photo"):                      # PhotoStatic: contain, then its own scale / rotation / move
+        p = clip["photo"]
+        return {"scale": min(W / src_w, H / src_h) * p["z"], "degrees": p["r"], "dx": p["x"] * W, "dy": p["y"] * H, "zoom": p["z"]}
+    vw, vh = (src_h, src_w) if clip["rotation"] % 180 else (src_w, src_h)
+    cover, fit = max(W / vw, H / vh), min(W / vw, H / vh)
+    zoom = clip["zoom"] if clip["zoom"] is not None else fit / cover       # nothing saved: whole video visible
+    return {"scale": cover * zoom, "degrees": clip["rotation"] + clip["angle"], "dx": clip["pan"][0] * W, "dy": clip["pan"][1] * H,
+            "zoom": zoom}
+
+
+def _even(value: float) -> int:
+    return max(2, 2 * round(value / 2))
+
+
+def clip_transform_filters(src_w: float, src_h: float, clip: dict, canvas: tuple[int, int]) -> tuple[list[str], bool]:
+    """FFmpeg filters for steps 2-4 (fit + rotate, zoom, position) and whether
+    some of the canvas stays empty. The fit and zoom factors are one scale
+    around the centre; enlargement happens after the cut to the visible
+    window, so a zoomed 1080p clip never becomes a 7680 px intermediate."""
+    W, H = canvas
+    g = clip_geometry(src_w, src_h, clip, canvas)
+    pre = min(g["scale"], 1.0)                 # shrink before the rotation, enlarge at the end
+    post = g["scale"] / pre
+    w, h = _even(src_w * pre), _even(src_h * pre)
+    empty = not _covers(src_w, src_h, g, canvas)
+    # transparency is only needed when part of the canvas stays empty; without it this is much faster
+    chain = [f"scale={w}:{h}:flags=bicubic", "setsar=1", "format=rgba" if empty else "format=yuv444p"]
+    if clip["flip_x"]:
+        chain.append("hflip")
+    if clip["flip_y"]:
+        chain.append("vflip")
+    turn = g["degrees"] % 360
+    if abs(turn - 90) < 0.01:
+        chain.append("transpose=1"); w, h = h, w
+    elif abs(turn - 180) < 0.01:
+        chain.append("hflip,vflip")
+    elif abs(turn - 270) < 0.01:
+        chain.append("transpose=2"); w, h = h, w
+    elif 0.01 <= turn <= 359.99:
+        a = math.radians(turn)
+        rw = _even(abs(w * math.cos(a)) + abs(h * math.sin(a)) + 1)
+        rh = _even(abs(w * math.sin(a)) + abs(h * math.cos(a)) + 1)
+        chain.append(f"rotate={a:.6f}:ow={rw}:oh={rh}:c=black@0")
+        w, h = rw, rh
+    # visible window in the rotated picture
+    win_w, win_h = W / post, H / post
+    left, top = w / 2 - g["dx"] / post - win_w / 2, h / 2 - g["dy"] / post - win_h / 2
+    x0, y0, x1, y1 = math.floor(left + 1e-6), math.floor(top + 1e-6), math.ceil(left + win_w - 1e-6), math.ceil(top + win_h - 1e-6)
+    pad_l, pad_t, pad_r, pad_b = max(0, -x0), max(0, -y0), max(0, x1 - w), max(0, y1 - h)
+    if pad_l or pad_t or pad_r or pad_b:
+        chain.append(f"pad={w + pad_l + pad_r}:{h + pad_t + pad_b}:{pad_l}:{pad_t}:color=black@0")
+    chain.append(f"crop={x1 - x0}:{y1 - y0}:{x0 + pad_l}:{y0 + pad_t}:exact=1")
+    if post != 1 or (x1 - x0, y1 - y0) != (W, H):
+        chain.append(f"scale={max(W, round((x1 - x0) * post))}:{max(H, round((y1 - y0) * post))}:flags=bicubic")
+        chain.append(f"crop={W}:{H}:{max(0, round((left - x0) * post))}:{max(0, round((top - y0) * post))}:exact=1")
+    return chain, empty
+
+
+def _covers(src_w: float, src_h: float, g: dict, canvas: tuple[int, int]) -> bool:
+    """Is every canvas corner inside the placed video (then all of it is)?"""
+    a, (W, H) = math.radians(g["degrees"]), canvas
+    for x, y in ((0, 0), (W, 0), (0, H), (W, H)):
+        x, y = x - W / 2 - g["dx"], y - H / 2 - g["dy"]
+        u, v = x * math.cos(a) + y * math.sin(a), y * math.cos(a) - x * math.sin(a)
+        if abs(u) > src_w * g["scale"] / 2 + 1.5 or abs(v) > src_h * g["scale"] / 2 + 1.5:
+            return False
+    return True
+
+
+def _mobile_segments(settings: RenderSettings, info: dict, skipped: list[str]) -> list[dict]:
+    """Where each editor clip lies in the uploaded file: [{clip, from, to, w, h, x, y}] (seconds, picture box)."""
+    total, width, height = info["duration"] or 0.0, info["width"], info["height"]
+    if not total or not width or not height:
+        raise RenderError("Could not read the length and size of the uploaded video")
+    clips, joined = settings.mobile, settings.joined_clips
+    whole = {"w": width, "h": height, "x": 0, "y": 0}
+
+    def cut(clip, offset, length, box, trimmed_from=0.0):
+        a = min(max(clip["start"] - trimmed_from, 0.0), length)
+        b = length if clip["end"] is None else min(max(clip["end"] - trimmed_from, 0.0), length)
+        if b - a < 0.05:
+            skipped.append(f"trim {clip['start']:g}-{clip['end'] or 0:g}s is outside the clip ({length:.2f}s): not trimmed")
+            a, b = 0.0, length
+        return {"clip": clip, "from": offset + a, "to": offset + b, **box}
+
+    if len(clips) == 1 and not joined:
+        return [cut(clips[0], 0.0, total, whole)]
+    if joined and len(joined) == len(clips):
+        out = []
+        for clip, part in zip(clips, joined):
+            length = float(part.get("duration_seconds") or 0)
+            sw, sh = part.get("source_width") or width, part.get("source_height") or height
+            r = min(width / sw, height / sh)
+            box = {"w": sw * r, "h": sh * r, "x": (width - sw * r) / 2, "y": (height - sh * r) / 2}
+            clip = dict(clip)
+            # edits sent as `clip_settings` were already drawn when the clips were joined: not a second time
+            if any(part.get(k) for k in ("crop", "zoom", "position", "rotation")):
+                clip.update(zoom=None, pan=(0.0, 0.0), rotation=0, angle=0.0, crop=None, photo=None)
+                box = dict(whole)
+            if part.get("filter"):
+                clip["filter"] = None
+            out.append(cut(clip, float(part.get("offset_seconds") or 0), length, box, float(part.get("start") or 0)))
+        return out
+    # One file for several clips, joined by the app: match the durations.
+    full = [c["duration"] for c in clips]
+    kept = [(c["end"] if c["end"] is not None else (c["duration"] or 0)) - c["start"] for c in clips]
+    for lengths, already_trimmed in ((full, False), (kept, True)):
+        if all(lengths) and total and abs(sum(lengths) - total) <= max(0.5, 0.1 * len(clips)):
+            out, offset = [], 0.0
+            for clip, length in zip(clips, lengths):
+                length = min(length, total - offset)
+                out.append(cut({**clip, "start": 0.0, "end": None} if already_trimmed else clip, offset, length, whole))
+                offset += length
+            return out
+    raise RenderError(f"editor_state.videos has {len(clips)} clips but the upload is one {total:.1f}s video: "
+                      "send every clip as its own `clips` file")
+
+
+def _mobile_graph(settings: RenderSettings, info: dict, workdir: Path, inputs: list[str], graph: list[str],
+                  applied: list[str], skipped: list[str]) -> tuple[float, str | None]:
+    """Draw the mobile editor's edits: adds the filters that end in [main]
+    (and the original sound in the returned label). Returns the duration."""
+    W, H = canvas = settings.canvas
+    segments = _mobile_segments(settings, info, skipped)
+    has_audio = info["has_audio"] and settings.original_volume > 0
+    timeline, total, content, labels = [], 0.0, 0.0, []
+    for n, seg in enumerate(segments):
+        clip = seg["clip"]
+        length, speed = seg["to"] - seg["from"], clip["speed"] or settings.speed or 1.0
+        timeline.append((content, content + length, total, speed))
+        content += length
+        total += length / speed
+        box_w, box_h = seg["w"], seg["h"]
+        v = [f"trim=start={seg['from']:.4f}:end={seg['to']:.4f}", "setpts=PTS-STARTPTS"]           # 1 trim
+        x, y = seg["x"], seg["y"]
+        if clip["crop"]:
+            x, y = x + box_w * clip["crop"][0], y + box_h * clip["crop"][1]
+            box_w, box_h = box_w * clip["crop"][2], box_h * clip["crop"][3]
+        if (round(box_w), round(box_h)) != (info["width"], info["height"]):
+            v.append(f"crop={math.floor(box_w)}:{math.floor(box_h)}:{math.ceil(x)}:{math.ceil(y)}:exact=1")
+            box_w, box_h = math.floor(box_w), math.floor(box_h)
+        transform, empty = clip_transform_filters(box_w, box_h, clip, canvas)                      # 2 fit + rotate, 3 zoom, 4 position
+        v += transform
+        look = []                                                                                  # 5 filter
+        chosen = clip["filter"] or (settings.filters[0] if settings.filters else None)
+        for name, intensity in ([chosen] if chosen else []):
+            chain = _filter_chain(name, intensity)
+            if chain is None and name in EFFECT_NAMES:
+                chain = _effect_chain(name, intensity)
+            if chain is None:
+                raise RenderError(f"filter '{name}' is not supported by the server renderer (see GET /api/filters)")
+            if chain:
+                look.append(chain)
+        for name, value in settings.effects:
+            chain = _effect_chain(name, value)
+            if chain is None:
+                skipped.append(f"effect '{name}' is not supported by the server renderer")
+            elif chain:
+                look.append(chain)
+        tail = ([f"setpts=PTS/{speed:.4f}"] if speed != 1 else []) + ["setsar=1", "fps=30", "format=yuv420p"]
+        if look and empty:
+            # the filter colours the video, not the empty (black) part of the
+            # canvas: multiply the filtered picture by the video's own outline
+            graph.append(f"[0:v]{','.join(v)},format=rgba,split[k{n}][m{n}];[m{n}]alphaextract[a{n}];[k{n}]format=gbrp,{','.join(look)},format=gbrap[f{n}];"
+                         f"[f{n}][a{n}]alphamerge,premultiply=inplace=1,{','.join(['format=gbrp'] + tail)}[v{n}]")
+        else:
+            graph.append(f"[0:v]{','.join(v + (['format=gbrp'] if empty or look else []) + look + tail)}[v{n}]")
+        labels.append(f"[v{n}]")
+        if has_audio:
+            a = [f"atrim=start={seg['from']:.4f}:end={seg['to']:.4f}", "asetpts=PTS-STARTPTS"]
+            if speed != 1:
+                a += _atempo_chain(speed)
+            if clip["volume"] != 1:
+                a.append(f"volume={clip['volume']:.3f}")
+            a += ["aformat=sample_rates=44100:channel_layouts=stereo", "apad", f"atrim=end={length / speed:.4f}"]
+            graph.append(f"[0:a]{','.join(a)}[s{n}]")
+            labels.append(f"[s{n}]")
+        g = clip_geometry(box_w, box_h, clip, canvas)
+        note = (f"clip {n + 1}: trim {seg['from']:.2f}-{seg['to']:.2f}s, fit {W}x{H}, rotate {g['degrees']:g}°, zoom x{g['zoom']:.3g}, "
+                f"pan ({g['dx']:.0f}, {g['dy']:.0f}) px, filter {chosen[0] if chosen else 'none'}")
+        applied.append(note + (f", speed x{speed:g}" if speed != 1 else "") + (", flipped" if clip["flip_x"] or clip["flip_y"] else ""))
+    if len(segments) > 1:
+        graph.append(f"{''.join(labels)}concat=n={len(segments)}:v=1:a={1 if has_audio else 0}[base0]" + ("[joined_a]" if has_audio else ""))
+        base, sound = "[base0]", "[joined_a]" if has_audio else None
+    else:
+        base, sound = "[v0]", "[s0]" if has_audio else None
+
+    def at(t: float) -> float:
+        """Editor time -> time in the finished video (they differ only with a speed change)."""
+        for a, b, out, speed in timeline:
+            if t <= b:
+                return out + max(0.0, t - a) / speed
+        return total
+
+    drawn = 0
+    for n, layer in enumerate(settings.layers):                                                    # 6 text + stickers
+        if layer["kind"] == "image":
+            png = workdir / f"layer{n}.png"
+            item = layer["item"]
+            size = _num(item.get("scale"), layer["label"], skipped, low=0.05, high=20) or 1.0
+            if not item.get("path") or not _sticker_png({**item, "kind": "image"}, W * 0.18 * EMOJI_ADVANCE * size, png, skipped, layer["label"]):
+                continue
+            x, y = (_num(item.get(k), layer["label"], skipped) for k in ("x", "y"))
+            start, end = item.get("start") or 0.0, item.get("end")
+            opacity = _num(item.get("opacity"), layer["label"], skipped, low=0, high=1)
+            if opacity is not None and opacity < 1:
+                from PIL import Image
+                with Image.open(png) as img:
+                    img = img.convert("RGBA")
+                    img.putalpha(img.getchannel("A").point(lambda a: round(a * opacity)))
+                    img.save(png, "PNG")
+            x, y = 0.5 if x is None else x, 0.5 if y is None else y
+        else:
+            img = _layer_image(layer, W, skipped)
+            if img is None:
+                continue
+            png = workdir / f"layer{n}.png"
+            img.save(png, "PNG")
+            x, y, start, end = layer["x"], layer["y"], layer["start"], layer["end"]
+        if start >= content or (end is not None and end <= start):
+            skipped.append(f"{layer['label']}: its time ({start:g}-{end if end is not None else content:g}s) is outside the {content:.1f}s video")
+            continue
+        enable = None
+        if start > 0 or (end is not None and end < content):
+            enable = f"between(t,{at(start):.3f},{at(end) if end is not None else total + 1:.3f})"
+        idx = len(inputs) // 2
+        inputs += ["-i", _input_path(str(png))]
+        graph.append(f"{base}[{idx}:v]overlay=x={x * W:.2f}-w/2:y={y * H:.2f}-h/2:eof_action=repeat"
+                     + (f":enable='{enable}'" if enable else "") + f"[o{n}]")
+        base = f"[o{n}]"
+        drawn += 1
+    if drawn:
+        applied.append(f"{drawn} text / sticker layer(s)")
+    graph.append(f"{base}setsar=1,format=yuv420p[main]")
+    return total, sound
+
+
+def mobile_is_noop(settings: RenderSettings, info: dict) -> bool:
+    """The editor was opened but nothing changed, and the upload already has
+    the canvas shape: publish it as it is, without another encode."""
+    if len(settings.mobile or []) != 1 or settings.layers or settings.effects or settings.filters or settings.speed \
+            or settings.audio_url or settings.original_volume != 1 or not info["width"] or not info["height"]:
+        return False
+    c, W, H = settings.mobile[0], *settings.canvas
+    return (not c["start"] and (c["end"] is None or c["end"] >= (info["duration"] or 0) - 0.1) and not c["rotation"] and not c["angle"]
+            and (c["zoom"] is None or abs(c["zoom"] - 1) < 1e-3) and not any(c["pan"]) and c["volume"] == 1
+            and not any(c[k] for k in ("crop", "flip_x", "flip_y", "filter", "speed", "photo"))
+            and abs(info["width"] / info["height"] - W / H) < 0.01)
+
+
+
+def _collect_mobile(db: Session, kind: str, row, state: dict, s: RenderSettings) -> None:
+    s.mobile = parse_mobile_clips(state, s.skipped)
+    s.canvas = REEL_CANVAS if kind == "reel" else LONG_VIDEO_CANVAS
+    s.layers = parse_overlay_layers(state, s.skipped)
+    if not s.layers and _overlay_items(state) is None:
+        # the documented texts / stickers lists next to `videos`: same drawing, app names
+        for n, item in enumerate(i for i in state.get("texts") or [] if isinstance(i, dict)):
+            s.layers += parse_overlay_layers({"overlays": [{**item, "kind": "text"}]}, s.skipped)
+        for item in (i for i in state.get("stickers") or [] if isinstance(i, dict)):
+            is_text = str(item.get("kind") or item.get("type") or "").lower() == "text"
+            s.layers += parse_overlay_layers({"overlays": [{**item, "kind": "text" if is_text else (item.get("kind") or "sticker")}]}, s.skipped)
+    for layer in s.layers:
+        if layer["kind"] == "image":           # library / uploaded picture: same access rules as `stickers`
+            item = layer["item"]
+            wanted = "sticker" if item.get("sticker_id") is not None else "image"
+            url = _first(item, "url", "sticker_url", "imageUrl", "image", "uri", "source")
+            found = _stickers(db, {"stickers": [{**item, "kind": wanted, "url": url}]}, row.user_id, s.skipped)
+            layer["item"] = {**item, "path": found[0]["path"]} if found else item
+    clips = state.get("clips")
+    if not isinstance(clips, list) and row.id:
+        # a later editor_state without the clip list: what the last render used
+        job = last_render_job(db, kind, row.id)
+        clips = ((job.result or {}).get("settings") or {}).get("clips") if job is not None else None
+    s.joined_clips = [c for c in clips or [] if isinstance(c, dict)]
+
+
 def collect_settings(db: Session, kind: str, row) -> RenderSettings:
     """Everything the editor saved for this reel / long video, validated."""
     state = row.editor_state if isinstance(row.editor_state, dict) else {}
     s = RenderSettings()
     sk = s.skipped
     s.client_rendered = state.get("client_rendered") is True
+    mobile = is_mobile_state(state)
 
-    trim = state.get("trim")
+    trim = None if mobile else state.get("trim")
     if isinstance(trim, dict):
         start = _num(trim.get("start"), "trim.start", sk, low=0)
         end = _num(trim.get("end"), "trim.end", sk, low=0)
@@ -514,7 +1221,10 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
     elif trim is not None:
         sk.append("trim: must be an object {start, end}")
 
-    s.crop, s.zoom, s.position, s.rotation = parse_frame_edits(state, "", sk)
+    if mobile:
+        _collect_mobile(db, kind, row, state, s)
+    else:
+        s.crop, s.zoom, s.position, s.rotation = parse_frame_edits(state, "", sk)
 
     s.filters = _filter_items(state.get("filters"), sk) + _filter_items(state.get("filter"), sk)
     filter_id = getattr(row, "filter_id", None) or state.get("filter_id")
@@ -525,6 +1235,13 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
         s.filters.append((entry.key if entry else filter_id.strip().lower(), 1.0))
     if kind == "reel" and getattr(row, "remix_filter", None):
         s.filters.append((row.remix_filter.lower(), 1.0))
+    # The same filter named in two places (the form's filter_id and the
+    # editor_state) is one choice: drawn once.
+    keys = [n for n, _ in s.filters]
+    s.filters = [f for i, f in enumerate(s.filters) if f[0] not in keys[:i]]
+    if mobile:
+        # one look per clip: the clip's own filter, else the first real one here
+        s.filters = [f for f in s.filters if _filter_chain(*f) != ""][:1]
     # The app sends some player controls inside `effects` (e.g.
     # effects.playback_speed); they are settings, not visual effects.
     raw_effects = state.get("effects")
@@ -533,8 +1250,9 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
         effect_controls = {k: raw_effects[k] for k in EFFECT_CONTROL_KEYS if k in raw_effects}
         raw_effects = {k: v for k, v in raw_effects.items() if k not in EFFECT_CONTROL_KEYS}
     s.effects = _effect_items(raw_effects, sk)
-    s.texts = _texts(state, sk)
-    s.overlays = _stickers(db, state, row.user_id, sk)
+    if not mobile:
+        s.texts = _texts(state, sk)
+        s.overlays = _stickers(db, state, row.user_id, sk)
     s.ignored = sorted(k for k in state if k not in KNOWN_STATE_KEYS)
 
     # Speed, first one that is set (1 = not set): remix speed, the video's
@@ -562,6 +1280,11 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
     if audio_cfg.get("mute_original") is True or effect_controls.get("mute") is True \
             or effect_controls.get("muted") is True:
         original_volume = 0.0
+    voice = _overlay_voice(state)
+    if voice.get("muteOriginal") is True:
+        original_volume = 0.0
+    if voice.get("uri") and not row.audio_id:
+        sk.append("overlays.voice: the recording is a file on the phone; upload it with POST /api/audio/voice and send its audio_id")
     s.audio_volume = 1.0 if volume is None else volume
     s.original_volume = 1.0 if original_volume is None else original_volume
 
@@ -577,6 +1300,8 @@ def collect_settings(db: Session, kind: str, row) -> RenderSettings:
             s.audio_source = audio.audio_source
             start = _num(row.audio_start_seconds, "audio_start_seconds", sk, low=0)
             s.audio_start = start or 0.0
+            if audio.audio_source == "voice" and voice:
+                s.audio_delay = _num(voice.get("start"), "voice.start", sk, low=0) or 0.0
 
     return s
 
@@ -829,6 +1554,11 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
 
     inputs = ["-i", str(source)]
     audio_input = None
+    graph: list[str] = []
+    mobile_sound = None
+    if settings.mobile:
+        # PNG layers come first in `inputs`; the selected sound is added after
+        duration, mobile_sound = _mobile_graph(settings, info, workdir, inputs, graph, applied, skipped)
     if settings.audio_url and not duration:
         raise RenderError("Could not read the video duration needed to fit the selected audio")
     if settings.audio_url:
@@ -840,7 +1570,6 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
             raise RenderError("The selected audio file has no readable audio stream")
         audio_input = len(inputs) // 2
         inputs += ["-i", str(apath)]
-    graph: list[str] = []
     v = ["setpts=PTS-STARTPTS"]
     if start or settings.trim_end is not None:
         v.insert(0, f"trim=start={start:.3f}" + (f":end={end:.3f}" if end is not None else ""))
@@ -872,7 +1601,9 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
         v.append(f"setpts=PTS/{speed:.4f}")
         applied.append(f"speed x{speed:g}")
 
-    if settings.texts:
+    if settings.mobile:
+        overlay_inputs = []
+    if settings.texts and not settings.mobile:
         font_src = find_font()
         if font_src is None:
             skipped.append("texts: no font file on the server (set RENDER_FONT_FILE)")
@@ -921,7 +1652,9 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
         png = workdir / f"sticker{n}.png"
         if _sticker_png(item, out_w * min(size, 1.0), png, skipped, f"stickers[{n}]"):
             overlay_inputs.append((item, png))
-    if overlay_inputs:
+    if settings.mobile:
+        pass                                   # [main] is drawn by _mobile_graph
+    elif overlay_inputs:
         graph.append(f"[0:v]{','.join(v)}[base0]")
         label = "[base0]"
         for n, (item, png) in enumerate(overlay_inputs):
@@ -945,7 +1678,11 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
     # ---- audio
     a_parts = []
     keep_original = info["has_audio"] and settings.original_volume > 0
-    if keep_original:
+    if mobile_sound:
+        level = f"volume={settings.original_volume:.3f}" if settings.original_volume != 1.0 else "anull"
+        graph.append(f"{mobile_sound}{level}[orig_a]")
+        a_parts.append("[orig_a]")
+    elif keep_original and not settings.mobile:
         chain = ["asetpts=PTS-STARTPTS"]
         if start or settings.trim_end is not None:
             chain.insert(0, f"atrim=start={start:.3f}" + (f":end={end:.3f}" if end is not None else ""))
@@ -960,6 +1697,8 @@ def build_plan(settings: RenderSettings, source: Path, output: Path, workdir: Pa
         applied.append("original audio muted")
     if audio_input is not None:
         chain = [f"atrim=start={settings.audio_start:.3f}", "asetpts=PTS-STARTPTS"]
+        if settings.audio_delay:
+            chain.append(f"adelay={round(settings.audio_delay * 1000)}:all=1")
         if settings.audio_volume != 1.0:
             chain.append(f"volume={settings.audio_volume:.3f}")
         chain.append("apad")
@@ -1125,7 +1864,10 @@ def apply_to_row(db: Session, row, *, source_url: str | None = None, regenerate_
     if not ffmpeg_available():
         raise RenderError("FFmpeg is not installed on the server")
     source_path = media_service._local_path_from_url(source_url)
-    if source_path is None or not source_path.is_file() or probe(source_path) is None:
+    source_info = probe(source_path) if source_path is not None and source_path.is_file() else None
+    if settings.mobile and source_info is not None and mobile_is_noop(settings, source_info) and row.video_url == source_url:
+        return None
+    if source_info is None:
         # Same leniency as before for files ffprobe can't read (the upload
         # itself was accepted without metadata): keep it, don't render.
         logger.warning("render of %s %s skipped: %s is missing or not a readable video", kind, row.id, source_url)

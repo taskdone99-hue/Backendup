@@ -70,7 +70,7 @@ def test_tagged_collaborator_cannot_delete(client, db, make_user, make_reel):
 def test_missing_reel_returns_404(client, db, make_user):
     client.login(make_user("owner"))
 
-    response = _delete(client, 999_999)
+    response = _delete(client, "no-such-reel")
 
     assert response.status_code == 404
     assert "not found" in _error(response).lower()
@@ -89,7 +89,7 @@ def test_missing_reel_404s_before_the_ownership_check(client, db, make_user):
     """A stranger asking for a reel that doesn't exist gets 404, not 403."""
     client.login(make_user("stranger"))
 
-    assert _delete(client, 999_999).status_code == 404
+    assert _delete(client, "no-such-reel").status_code == 404
 
 
 def test_anonymous_cannot_delete(client, db, make_user, make_reel):

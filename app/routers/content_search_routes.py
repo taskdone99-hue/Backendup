@@ -218,7 +218,7 @@ def search_creator_content(
 
     items = [
         {
-            "id": row.id,
+            "uid": row.video_uid,
             "content_type": content_type,
             "title": row.title,
             "caption": row.caption,

@@ -69,14 +69,15 @@ def test_pending_mixed_types_pagination_order_and_no_duplicates(client, db, scen
     client.login(me)
     full = client.get("/api/tags/pending", params={"limit": 100}).json()
     assert full["total"] == 5
-    keys = [(i["content_type"], i["content_id"]) for i in full["items"]]
+    ref = lambda i: (i["content_type"], i["content_uid"] if i["content_type"] == "reel" else i["content_id"])  # noqa: E731
+    keys = [ref(i) for i in full["items"]]
     assert len(set(keys)) == 5                                   # no duplicates
-    assert keys == [(k, o.id) for k, o in reversed(objs)]        # newest first
+    assert keys == [(k, o.video_uid if k == "reel" else o.id) for k, o in reversed(objs)]        # newest first
 
     pages = [client.get("/api/tags/pending", params={"limit": 2, "offset": o}).json() for o in (0, 2, 4, 8)]
     assert [len(p["items"]) for p in pages] == [2, 2, 1, 0]
     assert all(p["total"] == 5 for p in pages)
-    paged = [(i["content_type"], i["content_id"]) for p in pages for i in p["items"]]
+    paged = [ref(i) for p in pages for i in p["items"]]
     assert paged == keys
 
 
@@ -129,11 +130,11 @@ def test_approve_then_decline_removes_approved_tag_and_second_decline_404(client
     reel = make_reel(owner)
     _tag(client, owner, me, "reel", reel)
     client.login(me)
-    assert client.post(f"/api/tags/reel/{reel.id}/approve").status_code == 200
+    assert client.post(f"/api/tags/reel/{reel.video_uid}/approve").status_code == 200
     assert db.query(models.ReelTag).one().is_approved is True
-    assert client.post(f"/api/tags/reel/{reel.id}/decline").status_code == 200
+    assert client.post(f"/api/tags/reel/{reel.video_uid}/decline").status_code == 200
     assert db.query(models.ReelTag).count() == 0
-    assert client.post(f"/api/tags/reel/{reel.id}/approve").status_code == 404
+    assert client.post(f"/api/tags/reel/{reel.video_uid}/approve").status_code == 404
 
 
 def test_approve_story_tag_and_pending_drops_it(client, db, scene, make_story):

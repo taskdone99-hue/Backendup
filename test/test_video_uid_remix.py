@@ -33,7 +33,8 @@ def test_long_video_remix_by_uid_create_replace_and_list(client, db, make_user):
     r = client.post(f"/api/videos/uid/{video.video_uid}/audio-remix", json={"audio_id": a1.id})
     assert r.status_code == 201, r.text
     body = r.json()
-    assert (body["video_id"], body["video_uid"], body["user_id"], body["audio_id"]) == (video.id, video.video_uid, fan.id, a1.id)
+    assert (body["video_uid"], body["user_id"], body["audio_id"]) == (video.video_uid, fan.id, a1.id)
+    assert "video_id" not in body and "video_id" not in body["original"]
 
     again = client.post(f"/api/videos/uid/{video.video_uid}/audio-remix", json={"audio_id": a2.id})
     assert again.status_code == 201 and again.json()["id"] == body["id"] and again.json()["audio_id"] == a2.id
@@ -87,9 +88,9 @@ def test_reel_uid_on_video_path_keeps_old_reel_remix_behaviour(client, make_user
     r = client.post(f"/api/videos/uid/{reel.video_uid}/audio-remix", data={"title": "Test title", "caption": "my take"},
                     files={"file": ("r.mp4", b"x", "video/mp4")})
     assert r.status_code == 201, r.text
-    assert r.json()["remixed_from_id"] == reel.id and r.json()["caption"] == "my take"
+    assert r.json()["remixed_from_uid"] == reel.video_uid and r.json()["caption"] == "my take"
     listing = client.get(f"/api/videos/uid/{reel.video_uid}/remixes").json()
-    assert listing["total"] == 1 and listing["items"][0]["remixed_from_id"] == reel.id
+    assert listing["total"] == 1 and listing["items"][0]["remixed_from_uid"] == reel.video_uid
     # same as the reel route
     assert client.get(f"/api/reels/uid/{reel.video_uid}/remixes").json()["total"] == 1
     missing = client.post(f"/api/videos/uid/{reel.video_uid}/audio-remix", data={"title": "Test title", "caption": "no file"})
@@ -135,7 +136,7 @@ def test_reel_remix_complete_flow_real_media(client, db, make_user, monkeypatch,
     )
     assert r.status_code == 201, r.text
     body = r.json()
-    assert body["remixed_from_id"] == original.id and body["remix_of"]["video_uid"] == original.video_uid
+    assert body["remixed_from_uid"] == original.video_uid and body["remix_of"]["video_uid"] == original.video_uid
     assert body["audio"]["id"] == sound.id and body["video_uid"] and body["video_uid"] != original.video_uid
     assert (body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == (2.0, "warm", 0.5)
 

@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from starlette.concurrency import run_in_threadpool
 
 from app import models, schemas
+from app.services import engagement
 from app.services.push_service import send_push
 from app.ws_manager import notification_manager
 
@@ -81,15 +82,14 @@ def notification_allowed(prefs: models.NotificationPreference | None,
 
 
 def notification_outs(db, rows) -> list:
-    """NotificationOut for each row; long-video targets carry their video_uid
-    (looked up in one query), never the numeric id."""
-    video_ids = {n.target_id for n in rows if n.target_type == "video" and n.target_id}
-    uids = dict(db.query(models.Video.id, models.Video.video_uid).filter(models.Video.id.in_(video_ids)).all()) if video_ids else {}
+    """NotificationOut for each row; reel and long-video targets carry their
+    UID (looked up in bulk), never the numeric id."""
+    refs = engagement.public_ids(db, [(n.target_type, n.target_id) for n in rows])
     outs = []
     for n in rows:
         out = schemas.NotificationOut.model_validate(n)
-        if n.target_type == "video":
-            out.target_uid = uids.get(n.target_id)
+        if n.target_type in engagement.UID_MODELS:
+            out.target_uid = refs.get((n.target_type, n.target_id))
         outs.append(out)
     return outs
 
@@ -159,6 +159,9 @@ async def notify_user(
         .all()
     ] if (prefs is None or prefs.push_enabled) else []
     if tokens:
+        # Push data names the content like the API does: a reel's / video's UID
+        # (also as `target_uid`), a numeric id for anything else.
+        ref = engagement.public_id(db, target_type, target_id)
         try:
             await run_in_threadpool(
                 send_push,
@@ -170,7 +173,8 @@ async def notify_user(
                     "type": notification.type.value,
                     "notification_id": str(notification.id),
                     "target_type": target_type or "",
-                    "target_id": str(target_id) if target_id is not None else "",
+                    "target_id": str(ref) if ref is not None else "",
+                    **({"target_uid": str(ref or "")} if target_type in engagement.UID_MODELS else {}),
                 },
             )
         except Exception:

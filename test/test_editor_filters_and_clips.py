@@ -160,7 +160,7 @@ def test_reel_numeric_warm_filter_is_rendered(client, make_user, db, media_root,
     client.login(make_user())
     r = client.post("/api/reels", files={"file": _f(clipsrc, "gray.mp4")}, data={"title": "Warm", "filter_id": "2"})
     assert r.status_code == 201, r.text
-    reel = db.get(models.Reel, r.json()["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     assert reel.editor_state["filter_id"] == "2"                                    # stored as sent
     job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=reel.id, kind="render").one()
     assert "filter warm" in job.result["applied"]
@@ -177,7 +177,7 @@ def test_warm_and_cool_shift_midtones(client, make_user, db, media_root, clipsrc
     client.login(make_user())
     r = client.post("/api/reels", files={"file": _f(clipsrc, "gray.mp4")}, data={"title": "T", "filter_id": fid})
     assert r.status_code == 201, r.text
-    reel = db.get(models.Reel, r.json()["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     red, _, blue = _rgb(reel.video_url)
     assert sign * (red - blue) > 15
 
@@ -187,10 +187,10 @@ def test_natural_and_raw_leave_colours_unchanged(client, make_user, db, media_ro
     client.login(make_user())
     r = client.post("/api/reels", files={"file": _f(clipsrc, "dull.mp4")}, data={"title": "N", "filter_id": fid})
     assert r.status_code == 201, r.text
-    job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=r.json()["id"]).first()
+    job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().id).first()
     if job is not None:     # nothing to render at all is also fine
         assert f"filter {key} (no-op)" in job.result["applied"]
-    reel = db.get(models.Reel, r.json()["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     src = job.source_url if job else reel.video_url
     assert all(abs(a - b) < 4 for a, b in zip(_rgb(src), _rgb(reel.video_url)))
 
@@ -201,17 +201,17 @@ def test_long_video_neon_filter_and_patch_to_black_and_white(client, make_user, 
                     data={"title": "Neon", "filter_id": "3"})
     assert r.status_code == 201, r.text
     vid = r.json()
-    row = db.get(models.Video, vid["id"])
+    row = db.query(models.Video).filter_by(video_uid=vid["video_uid"]).one()
     assert row.filter_id == "3"
     job = db.query(models.MediaProcessingJob).filter_by(target_type="video", target_id=row.id, kind="render").one()
     assert "filter neon" in job.result["applied"]
     assert _sat(row.video_url) > _sat(job.source_url) + 20                         # more saturated
 
-    bad = client.patch(f"/api/videos/{row.id}", json={"filter_id": 999})
+    bad = client.patch(f"/api/videos/uid/{row.video_uid}", json={"filter_id": 999})
     assert bad.status_code == 400 and "filter_id" in bad.json()["message"]
     db.refresh(row)
     assert row.filter_id == "3"                                                     # unchanged
-    ok = client.patch(f"/api/videos/{row.id}", json={"filter_id": 11})            # JSON number works
+    ok = client.patch(f"/api/videos/uid/{row.video_uid}", json={"filter_id": 11})            # JSON number works
     assert ok.status_code == 200, ok.text
     db.refresh(row)
     assert row.filter_id == "11" and _sat(row.video_url) < 10                      # re-rendered black & white
@@ -240,14 +240,14 @@ def test_editor_state_filters_accept_numeric_ids(client, make_user, db, media_ro
     r = client.post("/api/reels", files={"file": _f(clipsrc, "a.mp4")},
                     data={"title": "S", "editor_state": json.dumps({"filters": [{"id": 11, "intensity": 1}]})})
     assert r.status_code == 201, r.text
-    reel = db.get(models.Reel, r.json()["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     assert _sat(reel.video_url) < 10
 
 
 def test_legacy_filter_names_still_work(client, make_user, db, media_root, clipsrc):
     client.login(make_user())
     r = client.post("/api/reels", files={"file": _f(clipsrc, "a.mp4")}, data={"title": "L", "filter_id": "bw"})
-    assert r.status_code == 201 and _sat(db.get(models.Reel, r.json()["id"]).video_url) < 10
+    assert r.status_code == 201 and _sat(db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().video_url) < 10
 
 
 # ================================================================ multi-clip reels
@@ -260,7 +260,7 @@ def test_reel_from_three_clips_trim_filter_and_audio_per_clip(client, make_user,
     r = _reel(client, _clips(clipsrc, "a.mp4", "b.mp4", "c.mp4"), clip_settings=json.dumps(settings))
     assert r.status_code == 201, r.text
     body = r.json()
-    reel = db.get(models.Reel, body["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=body["video_uid"]).one()
     info = _probe(reel.video_url)
     assert abs(info["duration"] - 4.5) < 0.3                                   # 2.0 + 1.5 + 1.0
     assert (info["width"], info["height"]) == (320, 568) and info["has_audio"]  # first clip's frame size
@@ -283,7 +283,7 @@ def test_clips_then_global_filter_and_trim_from_editor_state(client, make_user, 
     r = _reel(client, _clips(clipsrc, "a.mp4", "c.mp4"), filter_id="11",
               editor_state=json.dumps({"trim": {"start": 1, "end": 4}}))
     assert r.status_code == 201, r.text
-    reel = db.get(models.Reel, r.json()["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     assert abs(_probe(reel.video_url)["duration"] - 3.0) < 0.3                 # 3 s + 2 s joined, then trimmed 1..4
     assert _sat(reel.video_url, 0.5) < 10 and _sat(reel.video_url, 2.5) < 10   # global filter on everything
     assert _tone_window(reel.video_url, 0.2, 1.8) > 1                          # first clip's audio survives the render
@@ -294,7 +294,7 @@ def test_clips_async_upload_processes_and_publishes(client, make_user, db, media
     client.login(make_user())
     r = client.post("/api/reels", files=_clips(clipsrc, "a.mp4", "a.mp4"), data={"title": "Async"}, headers=ASYNC)
     assert r.status_code == 202, r.text
-    rid = r.json()["reel"]["id"]
+    rid = db.query(models.Reel).filter_by(video_uid=r.json()["reel"]["video_uid"]).one().id
     assert db.get(models.Reel, rid).upload_status == "PROCESSING"
     run_jobs()
     reel = db.get(models.Reel, rid)
@@ -347,7 +347,7 @@ def test_single_file_reel_is_unchanged(client, make_user, db, media_root, clipsr
     client.login(make_user())
     r = client.post("/api/reels", files={"file": _f(clipsrc, "a.mp4")}, data={"title": "Single"})
     assert r.status_code == 201, r.text
-    reel = db.get(models.Reel, r.json()["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     assert "clips" not in (reel.editor_state or {}) and abs(reel.duration_seconds - 3.0) < 0.3
 
 
@@ -358,7 +358,7 @@ def test_long_video_from_two_clips(client, make_user, db, media_root, clipsrc):
     r = client.post("/api/videos", files=_clips(clipsrc, "land1.mp4", "land2.mp4"),
                     data={"title": "Joined", "clip_settings": json.dumps([{"filter_id": 2}, {"keep_audio": False}])})
     assert r.status_code == 201, r.text
-    row = db.get(models.Video, r.json()["id"])
+    row = db.query(models.Video).filter_by(video_uid=r.json()["video_uid"]).one()
     info = _probe(row.video_url)
     assert abs(info["duration"] - 4.0) < 0.3 and (row.width, row.height) == (640, 360)
     assert row.orientation == "horizontal" and row.upload_status == "PUBLISHED" and row.thumbnail_url
@@ -467,7 +467,7 @@ def test_remix_filter_by_name_or_id_is_applied_to_the_remixers_clip(client, make
         r = client.post(f"/api/reels/uid/{original['video_uid']}/audio-remix", files={"file": _f(clipsrc, "gray.mp4")},
                         data={"title": f"Remix {value}", "filter": value})
         assert r.status_code == 201, r.text
-        row = db.get(models.Reel, r.json()["id"])
+        row = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
         assert row.remix_filter == stored
         dur = _probe(row.video_url)["duration"]
         rgb = _rgb(row.video_url, at=round(dur - 0.5, 2))             # the remix is the remixer's clip
@@ -517,7 +517,7 @@ def test_reel_create_applies_cool(client, make_user, db, media_root, clipsrc, st
         data["editor_state"] = json.dumps(state)
     r = client.post("/api/reels", files={"file": _f(clipsrc, "gray.mp4")}, data=data)
     assert r.status_code == 201, r.text
-    reel = db.get(models.Reel, r.json()["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     assert reel.video_url.startswith("/static/reels/r_")                    # the rendered file is published
     assert _cool_shift(reel.video_url) > 15                                 # visibly bluer than the grey source
     job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=reel.id, kind="render").one()
@@ -532,7 +532,7 @@ def test_cool_intensity_scales_the_effect(client, make_user, db, media_root, cli
         r = client.post("/api/reels", files={"file": _f(clipsrc, "gray.mp4")},
                         data={"title": "Cool", "editor_state": json.dumps(state)})
         assert r.status_code == 201, r.text
-        shifts[intensity] = _cool_shift(db.get(models.Reel, r.json()["id"]).video_url)
+        shifts[intensity] = _cool_shift(db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().video_url)
     assert 4 < shifts[0.5] < shifts[1.0] - 4
 
 
@@ -709,7 +709,7 @@ def test_lifecycle_ffmpeg_join_failure_cleans_up_and_keeps_published_media(clien
     client.login(make_user())
     published = client.post("/api/reels", files={"file": _f(clipsrc, "blue.mp4")}, data={"title": "Live"})
     assert published.status_code == 201
-    live_file = _path(db.get(models.Reel, published.json()["id"]).video_url)
+    live_file = _path(db.query(models.Reel).filter_by(video_uid=published.json()["video_uid"]).one().video_url)
     uid = _life(client)
     real_run = clip_service._run
 
@@ -777,7 +777,7 @@ def test_zoom_position_and_crop_are_rendered(client, make_user, db, media_root, 
     r = client.post("/api/reels", files={"file": _f(clipsrc, "quad.mp4")},
                     data={"title": "t", "editor_state": json.dumps(state)})
     assert r.status_code == 201, r.text
-    reel = db.get(models.Reel, r.json()["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     assert _fills(reel.video_url, expect) and reel.editor_state == state
 
 
@@ -786,7 +786,7 @@ def test_rotation_turns_the_frame(client, make_user, db, media_root, clipsrc):
     r = client.post("/api/reels", files={"file": _f(clipsrc, "quad.mp4")},
                     data={"title": "t", "editor_state": json.dumps({"rotation": 90})})
     assert r.status_code == 201, r.text
-    url = db.get(models.Reel, r.json()["id"]).video_url
+    url = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().video_url
     info = _probe(url)
     assert (info["width"], info["height"]) == (568, 320)                     # portrait -> landscape
     assert _is("blue", _region(url, 1.0, 0.05, 0.05, 0.45, 0.45))           # clockwise: bottom-left -> top-left

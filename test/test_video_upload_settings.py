@@ -85,7 +85,7 @@ def test_language_update_saves_and_confirms(client, make_user, make_reel):
     assert r.status_code == 200
     body = r.json()
     assert body["message"] == "Language updated"
-    assert body["video_id"] == reel.id
+    assert body["reel_uid"] == reel.video_uid and "video_id" not in body
     assert body["language"] == "English"
     # the full video comes back too, with existing data untouched
     assert body["video"]["language"] == "English"
@@ -313,7 +313,7 @@ def test_hide_like_count_hides_count_from_everyone_but_owner(client, make_user, 
     _set(client, reel.video_uid, "engagement-settings", {"hide_like_count": True})
 
     client.login(fan)
-    liked = client.post("/api/likes", json={"target_type": "reel", "target_id": reel.id})
+    liked = client.post("/api/likes", json={"target_type": "reel", "target_id": reel.video_uid})
     assert liked.status_code == 201
     assert liked.json()["likes_count"] is None  # not echoed back to the liker either
 
@@ -360,7 +360,7 @@ def test_hide_like_count_applies_in_feeds(client, make_user, make_reel, db):
     _set(client, reel.video_uid, "engagement-settings", {"hide_like_count": True})
     client.login(fan)
     item = client.get("/api/reels/feed").json()["items"][0]
-    assert item["id"] == reel.id and item["likes_count"] is None
+    assert item["video_uid"] == reel.video_uid and item["likes_count"] is None
 
 
 def test_like_count_of_other_reels_and_posts_unaffected(client, make_user, make_reel, make_post):
@@ -370,7 +370,7 @@ def test_like_count_of_other_reels_and_posts_unaffected(client, make_user, make_
     client.login(owner)
     _set(client, hidden.video_uid, "engagement-settings", {"hide_like_count": True})
     client.login(fan)
-    assert client.post("/api/likes", json={"target_type": "reel", "target_id": visible.id}).json()["likes_count"] == 1
+    assert client.post("/api/likes", json={"target_type": "reel", "target_id": visible.video_uid}).json()["likes_count"] == 1
     assert client.post("/api/likes", json={"target_type": "post", "target_id": post.id}).json()["likes_count"] == 1
 
 
@@ -559,8 +559,8 @@ def test_restricted_reel_is_hidden_everywhere_from_other_users(
         page = client.get(f"/r/{rid}").text
         assert "secret-caption" not in page and "test.mp4" not in page
 
-        feed_ids = [i["id"] for i in client.get("/api/reels/feed").json()["items"]]
-        assert rid not in feed_ids and plain.id in feed_ids
+        feed_ids = [i["video_uid"] for i in client.get("/api/reels/feed").json()["items"]]
+        assert reel.video_uid not in feed_ids and plain.video_uid in feed_ids
         # The profile reels list identifies reels by `reel_uid` (no numeric reel id).
         profile_uids = [i["reel_uid"] for i in client.get(f"/api/users/{owner.id}/reels").json()["items"]]
         assert reel.video_uid not in profile_uids and plain.video_uid in profile_uids
@@ -568,10 +568,10 @@ def test_restricted_reel_is_hidden_everywhere_from_other_users(
 
     client.login(fan)
     assert client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "x"}).status_code == 404
-    assert client.post("/api/likes", json={"target_type": "reel", "target_id": reel.id}).status_code == 404
+    assert client.post("/api/likes", json={"target_type": "reel", "target_id": reel.video_uid}).status_code == 404
     assert client.post(f"/api/reels/uid/{reel.video_uid}/save").status_code == 404
     assert client.get(f"/api/share/reels/uid/{reel.video_uid}/link").status_code == 404
-    assert client.post("/api/watch/start", json={"reel_id": reel.id}).status_code == 404
+    assert client.post("/api/watch/start", json={"reel_uid": reel.video_uid}).status_code == 404
     assert client.get("/api/reels/home").json()["total"] == 1  # only the public one
 
     # the owner still has everything
@@ -651,8 +651,8 @@ def test_trending_excludes_private_reels(client, make_user, make_reel, db):
     client.login(owner)
     _set(client, hidden.video_uid, "visibility", {"visibility": "private"})
     client.login(fan)
-    ids = [i["id"] for i in client.get("/api/reels/trending").json()["items"]]
-    assert shown.id in ids and hidden.id not in ids
+    ids = [i["video_uid"] for i in client.get("/api/reels/trending").json()["items"]]
+    assert shown.video_uid in ids and hidden.video_uid not in ids
 
 
 def test_audio_and_location_lists_exclude_private_reels(client, make_user, make_reel, db):
@@ -666,9 +666,9 @@ def test_audio_and_location_lists_exclude_private_reels(client, make_user, make_
     client.login(owner)
     _set(client, hidden.video_uid, "visibility", {"visibility": "private"})
     client.login(fan)
-    a = [i["id"] for i in client.get(f"/api/audio/{audio.id}/reels").json()["items"]]
-    l = [i["id"] for i in client.get(f"/api/locations/{place.id}/reels").json()["items"]]
-    assert a == [shown.id] and l == [shown.id]
+    a = [i["video_uid"] for i in client.get(f"/api/audio/{audio.id}/reels").json()["items"]]
+    l = [i["video_uid"] for i in client.get(f"/api/locations/{place.id}/reels").json()["items"]]
+    assert a == [shown.video_uid] and l == [shown.video_uid]
 
 
 def test_tagged_feed_excludes_private_reels(client, make_user, make_reel, db):
@@ -681,7 +681,7 @@ def test_tagged_feed_excludes_private_reels(client, make_user, make_reel, db):
     _set(client, hidden.video_uid, "visibility", {"visibility": "private"})
     client.login(fan)
     items = client.get(f"/api/users/{tagged.id}/tagged").json()["items"]
-    assert [i["reel"]["id"] for i in items] == [shown.id]
+    assert [i["reel"]["video_uid"] for i in items] == [shown.video_uid]
 
 
 def test_saved_reel_disappears_when_made_private(client, make_user, make_reel):
@@ -862,7 +862,7 @@ def test_scheduled_reel_is_not_public_before_its_time(client, make_user, make_re
     client.login(fan)
     assert client.get("/api/reels/home").json()["total"] == 0
     assert client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "x"}).status_code == 404
-    assert client.post("/api/likes", json={"target_type": "reel", "target_id": reel.id}).status_code == 404
+    assert client.post("/api/likes", json={"target_type": "reel", "target_id": reel.video_uid}).status_code == 404
 
     client.login(owner)  # the owner can still see and manage it
     assert client.get(f"/api/reels/uid/{reel.video_uid}").status_code == 200
@@ -883,7 +883,7 @@ def test_scheduled_reel_goes_live_when_its_time_arrives(client, make_user, make_
     monkeypatch.setattr(vss, "utcnow", lambda: when + timedelta(seconds=1))
 
     assert client.get(f"/api/reels/uid/{reel.video_uid}").status_code == 200
-    assert [i["id"] for i in client.get("/api/reels/feed").json()["items"]] == [reel.id]
+    assert [i["video_uid"] for i in client.get("/api/reels/feed").json()["items"]] == [reel.video_uid]
     assert client.get("/api/reels/home").json()["total"] == 1
     assert client.get(f"/api/users/{owner.id}/reels").json()["total"] == 1
     assert client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "first"}).status_code == 201
@@ -1106,7 +1106,6 @@ def test_reels_api_still_works(client, make_user, monkeypatch):
     client.login(owner)
     created = client.post("/api/reels", files={"file": ("r.mp4", b"x", "video/mp4")}, data={"title": "Test title", "caption": "hello"})
     assert created.status_code == 201
-    rid = created.json()["id"]
     ruid = created.json()["video_uid"]
     assert created.json()["visibility"] == "public"
 
@@ -1114,7 +1113,7 @@ def test_reels_api_still_works(client, make_user, monkeypatch):
     assert client.get(f"/api/reels/uid/{ruid}").json()["caption"] == "hello"
     assert client.get("/api/reels/feed").json()["total"] == 1
     assert client.post(f"/api/reels/uid/{created.json()['video_uid']}/comments", json={"content": "nice"}).status_code == 201
-    liked = client.post("/api/likes", json={"target_type": "reel", "target_id": rid})
+    liked = client.post("/api/likes", json={"target_type": "reel", "target_id": ruid})
     assert liked.status_code == 201 and liked.json()["likes_count"] == 1
     assert client.get(f"/api/reels/uid/{ruid}").json()["likes_count"] == 1
     assert client.get(f"/api/reels/uid/{ruid}/likes").json()["total"] == 1

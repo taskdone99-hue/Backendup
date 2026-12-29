@@ -122,15 +122,15 @@ def run(s: Smoke) -> None:
                    files={"file": ("video.mp4", open(video_clip, "rb"), "video/mp4")},
                    data={"title": "smoke test video"})
     if reel:
-        s.cleanup.append(("owner", "DELETE", f"/api/reels/{reel['record_id']}"))
+        s.cleanup.append(("owner", "DELETE", f"/api/reels/uid/{reel['content_uid']}"))
         s.wait_job(reel["upload_id"])
     if video:
         s.cleanup.append(("owner", "DELETE", f"/api/videos/uid/{video['content_uid']}"))
         s.wait_job(video["upload_id"])
     if not reel or not video:
         return
-    reel_id = reel["record_id"]
-    reel_uid = (s.call("reel detail", "owner", "GET", f"/api/reels/{reel_id}", 200) or {}).get("video_uid")
+    reel_uid = reel["content_uid"]
+    s.call("reel detail", "owner", "GET", f"/api/reels/uid/{reel_uid}", 200)
     video_uid = video["video"]["video_uid"]
 
     print("\n== Video comments (by uid)")
@@ -157,8 +157,8 @@ def run(s: Smoke) -> None:
             if c:
                 s.call("delete own reel comment (uid)", "commenter", "DELETE",
                        f"/api/reels/uid/{reel_uid}/comments/{c['id']}", 200)
-    rc2 = s.call("reel text comment (id)", "commenter", "POST", f"/api/reels/{reel_id}/comments", 201,
-                 json={"content": "by id"})
+    rc2 = s.call("reel comment", "commenter", "POST", f"/api/reels/uid/{reel_uid}/comments", 201,
+                 json={"content": "delete by comment id"})
     if rc2:
         s.call("delete comment (id)", "commenter", "DELETE", f"/api/comments/{rc2['id']}", 200)
 
@@ -166,7 +166,7 @@ def run(s: Smoke) -> None:
     B = "/api/comment-dm-automations"
     s.call("suggestions", "owner", "GET", f"{B}/suggestions", 200)
     a = s.call("create + activate", "owner", "POST", B, 201, json={
-        "name": "Smoke test", "content_type": "reel", "content_id": reel_id,
+        "name": "Smoke test", "target_type": "reel", "target_id": reel_uid,
         "reply_message": "Check your DMs!", "keywords": ["SMOKELINK"],
         "dm_message": "Hey! Thanks for commenting. Tap below to get the link 👇",
         "reaction_label": "Send link",
@@ -183,7 +183,7 @@ def run(s: Smoke) -> None:
         s.call("test (dry run)", "owner", "POST", f"{B}/{aid}/test", 200,
                json={"comment_text": "send me the smokelink please"})
         trigger = s.call("commenter comments keyword (triggers DM)", "commenter", "POST",
-                         f"/api/reels/{reel_id}/comments", 201, json={"content": "SMOKELINK please 🔥"})
+                         f"/api/reels/uid/{reel_uid}/comments", 201, json={"content": "SMOKELINK please 🔥"})
         logs = s.call("logs", "owner", "GET", f"{B}/{aid}/logs?include_tests=false", 200)
         run_row = (logs or {}).get("items", [{}])[0] if logs and logs.get("items") else {}
         ok = run_row.get("status") == "completed"
@@ -235,13 +235,12 @@ def run_hidden_words(s: Smoke) -> None:
     if post_id:
         s.cleanup.append(("owner", "DELETE", f"/api/posts/{post_id}"))
     if reel:
-        s.cleanup.append(("owner", "DELETE", f"/api/reels/{reel['record_id']}"))
+        s.cleanup.append(("owner", "DELETE", f"/api/reels/uid/{reel['content_uid']}"))
         s.wait_job(reel["upload_id"])
     if video:
         s.cleanup.append(("owner", "DELETE", f"/api/videos/uid/{video['content_uid']}"))
         s.wait_job(video["upload_id"])
-    reel_id = reel and reel["record_id"]
-    reel_uid = reel_id and (s.call("reel detail", "owner", "GET", f"/api/reels/{reel_id}", 200) or {}).get("video_uid")
+    reel_uid = reel and reel["content_uid"]
     video_uid = video and video["video"]["video_uid"]
 
     # Owner saves the words — nothing else (no toggle call).
@@ -261,18 +260,14 @@ def run_hidden_words(s: Smoke) -> None:
     targets = []
     if post_id:
         targets.append(("post", f"/api/posts/{post_id}/comments", f"/api/posts/{post_id}"))
-    if reel_id:
-        targets.append(("reel", f"/api/reels/{reel_id}/comments", f"/api/reels/{reel_id}"))
-        if reel_uid:
-            targets.append(("reel uid", f"/api/reels/uid/{reel_uid}/comments", f"/api/reels/uid/{reel_uid}"))
+    if reel_uid:
+        targets.append(("reel uid", f"/api/reels/uid/{reel_uid}/comments", f"/api/reels/uid/{reel_uid}"))
     if video_uid:
         targets.append(("video uid", f"/api/videos/uid/{video_uid}/comments", None))
 
     print("\n== Hidden Words: commenter comments")
     posted = {}
     for label, list_path, _ in targets:
-        if label in ("reel uid", "video id"):
-            continue                       # same rows as "reel" / "video uid" — just read back
         for text in bad + good:
             c = s.call(f"{label}: comment '{text}'", "commenter", "POST", list_path, 201, json={"content": text})
             if c:

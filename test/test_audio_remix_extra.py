@@ -204,8 +204,8 @@ def test_reels_grid_pagination_validation_and_visibility(client, db, make_user, 
     p1 = client.get(f"{BASE}/{audio.id}/reels", params={"limit": 2}).json()
     p2 = client.get(f"{BASE}/{audio.id}/reels", params={"limit": 2, "offset": 2}).json()
     assert p1["total"] == p2["total"] == 3                           # private author's reel excluded
-    ids = [i["id"] for i in p1["items"] + p2["items"]]
-    assert ids == [r.id for r in reversed(mine)]
+    ids = [i["video_uid"] for i in p1["items"] + p2["items"]]
+    assert ids == [r.video_uid for r in reversed(mine)]
     for params in ({"limit": 0}, {"offset": -1}, {"sort": "random"}):
         assert client.get(f"{BASE}/{audio.id}/reels", params=params).status_code == 400
     assert client.get(f"{BASE}/{audio.id}/reels", params={"sort": "popular"}).json()["total"] == 3

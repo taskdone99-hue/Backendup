@@ -75,8 +75,9 @@ def test_reel_async_upload_returns_202_then_publishes(client, db, make_user, cli
     assert r.headers["location"] == f"/api/media/jobs/{body['upload_id']}"
     assert body["reel"]["caption"] == "hello" and body["reel"]["thumbnail_url"] is None
     assert body["media"]["video_url"] and _file(body["media"]["video_url"], media_root).is_file()
-    reel_id = body["record_id"]
     reel_uid = body["reel"]["video_uid"]
+    assert body["content_uid"] == reel_uid and "record_id" not in body
+    reel_id = db.query(models.Reel).filter_by(video_uid=reel_uid).one().id
 
     # Hidden from other people while processing.
     client.login(viewer)
@@ -135,7 +136,8 @@ def test_long_video_async_valid_and_invalid(client, db, make_user, clips, media_
     good = client.get(f"/api/media/jobs/{ok.json()['upload_id']}").json()
     assert good["status"] == "completed" and good["upload_status"] == "PUBLISHED"
     assert (good["media"]["width"], good["media"]["height"]) == (320, 180)
-    video = db.query(models.Video).get(ok.json()["record_id"])
+    assert "record_id" not in ok.json()                          # long videos: UID only
+    video = db.query(models.Video).filter_by(video_uid=ok.json()["content_uid"]).one()
     assert video.orientation == "horizontal" and video.aspect_ratio == "320:180" and video.file_size > 0
 
     failed = client.get(f"/api/media/jobs/{bad.json()['upload_id']}").json()
@@ -212,7 +214,7 @@ def test_stale_jobs_are_requeued_and_old_failures_cleaned(client, db, make_user,
 def test_deleted_reel_while_queued_fails_cleanly(client, db, make_user, clips, media_root, run_jobs):
     client.login(make_user("u"))
     r = client.post("/api/reels", headers=ASYNC, files={"file": ("r.mp4", clips["portrait"], "video/mp4")}, data={"title": "Test title"})
-    reel = db.query(models.Reel).get(r.json()["record_id"])
+    reel = db.query(models.Reel).filter_by(video_uid=r.json()["content_uid"]).one()
     db.delete(reel)
     db.commit()
     run_jobs()
@@ -322,7 +324,7 @@ def test_qualities_are_pregenerated_after_processing(client, make_user, clips, m
     run_jobs()
     st = client.get(f"/api/media/jobs/{r.json()['upload_id']}").json()
     assert [q["quality"] for q in st["media"]["qualities"]] == ["144p"]  # 180p source: no upscaling
-    q = client.get(f"/api/videos/{r.json()['record_id']}/qualities").json()
+    q = client.get(f"/api/videos/uid/{r.json()['content_uid']}/qualities").json()
     assert q["available_qualities"] == ["144p"] and q["status"] == "ready"
 
 
@@ -538,7 +540,7 @@ def test_existing_one_call_reel_upload_still_works(client, db, make_user, clips,
     assert body["upload_status"] == "PUBLISHED" and body["video_uid"] and body["thumbnail_url"]
     sync = client.post("/api/reels/initiate").json()["reel_uid"]
     keys = set(client.put(f"/api/reels/{sync}/upload", files={"file": ("r.mp4", clips["portrait"], "video/mp4")}).json())
-    assert keys == {"message", "reel_uid", "record_id", "upload_status", "upload_progress", "video_url", "thumbnail_url"}
+    assert keys == {"message", "reel_uid", "upload_status", "upload_progress", "video_url", "thumbnail_url"}
 
 
 def test_existing_video_upload_still_works(client, db, make_user, clips, media_root):
@@ -546,7 +548,7 @@ def test_existing_video_upload_still_works(client, db, make_user, clips, media_r
     uid = client.post("/api/videos/initiate", data={"title": "Old video"}).json()["video_uid"]
     r = client.put(f"/api/videos/{uid}/upload", files={"file": ("v.mp4", clips["landscape"], "video/mp4")})
     assert r.status_code == 200
-    assert set(r.json()) == {"message", "video_uid", "record_id", "upload_status", "upload_progress", "video_url", "thumbnail_url"}
+    assert set(r.json()) == {"message", "video_uid", "upload_status", "upload_progress", "video_url", "thumbnail_url"}
     row = db.query(models.Video).filter_by(video_uid=uid).one()
     assert (row.width, row.height, row.orientation) == (320, 180, "horizontal")
     assert client.post(f"/api/videos/{uid}/complete").json()["upload_status"] == "READY"

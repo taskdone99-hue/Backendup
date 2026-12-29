@@ -1,6 +1,6 @@
 """
-Comments (on posts) and the generic like system (posts, reels, and comments
-can all be liked through the same /api/likes endpoints — see models.Like).
+Comments (on posts) and the generic like system (posts, reels, videos and
+comments can all be liked through the same /api/likes endpoints — see models.Like).
 """
 
 from typing import Literal
@@ -153,24 +153,15 @@ def _to_comment_out(
     db: Session, comment: models.Comment, viewer_id: int | None, owner_id: int | None = None
 ) -> schemas.CommentOut:
     out = schemas.CommentOut.model_validate(comment)
+    if comment.reel_id is not None:
+        reel = db.get(models.Reel, comment.reel_id)   # loaded once per page: one reel
+        out.reel_uid = reel.video_uid if reel is not None else None
     out.user = schemas.UserSummaryOut.model_validate(comment.user)
     out.likes_count = engagement.likes_count(db, models.LikeTargetType.comment, comment.id)
     out.replies_count = _visible_replies_count(db, comment, viewer_id, owner_id)
     out.like_id = engagement.get_like_id(db, viewer_id, models.LikeTargetType.comment, comment.id)
     out.is_liked = out.like_id is not None
     return out
-
-
-TARGET_MODELS = {
-    models.LikeTargetType.post: models.Post,
-    models.LikeTargetType.reel: models.Reel,
-    models.LikeTargetType.comment: models.Comment,
-}
-
-
-def _target_exists(db: Session, target_type: models.LikeTargetType, target_id: int) -> bool:
-    model = TARGET_MODELS[target_type]
-    return db.query(model).filter(model.id == target_id).first() is not None
 
 
 async def _notify_comment_mentions(db: Session, comment: models.Comment, author: models.User,
@@ -406,29 +397,8 @@ def like_comment(
     """Idempotent — liking an already-liked comment just returns the existing like."""
     comment = _get_comment_or_404(db, comment_id)
     _guard_reel_comment(db, comment, current_user.id)
-    existing = (
-        db.query(models.Like)
-        .filter(
-            models.Like.user_id == current_user.id,
-            models.Like.target_type == models.LikeTargetType.comment,
-            models.Like.target_id == comment_id,
-        )
-        .first()
-    )
-    if existing is None:
-        existing = models.Like(
-            user_id=current_user.id,
-            target_type=models.LikeTargetType.comment,
-            target_id=comment_id,
-        )
-        db.add(existing)
-        db.commit()
-        db.refresh(existing)
-
-    count = engagement.likes_count(db, models.LikeTargetType.comment, comment_id)
-    like_out = schemas.LikeOut.model_validate(existing)
-    like_out.user = schemas.UserSummaryOut.model_validate(existing.user)
-    return schemas.LikeActionResponse(message="Comment liked", like=like_out, likes_count=count)
+    return _like(db, current_user, models.LikeTargetType.comment, comment_id,
+                 public_id=comment_id, message="Comment liked")
 
 
 @router.patch("/api/comments/{comment_id}", response_model=schemas.CommentOut)
@@ -527,70 +497,61 @@ def like_target(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Idempotent — liking something twice just returns the existing like, no duplicate row."""
-    if not _target_exists(db, payload.target_type, payload.target_id):
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"{payload.target_type.value.capitalize()} not found",
+    """Like by `target_type` + `target_id`: a reel's / video's UID, a post's
+    or comment's numeric id. Liking twice returns the existing like."""
+    target_id = engagement.resolve_public_id(db, payload.target_type, payload.target_id)
+    if payload.target_type == "video":
+        from app.routers.video_engagement_routes import like_video
+        result = like_video(target_id, db, current_user)
+        row = db.query(models.VideoLike).filter_by(video_id=target_id, user_id=current_user.id).first()
+        return schemas.LikeActionResponse(
+            message="Liked", likes_count=result["likes_count"],
+            like=schemas.LikeOut(
+                id=row.id, user_id=row.user_id, user=schemas.UserSummaryOut.model_validate(current_user),
+                target_type="video", target_id=payload.target_id, created_at=row.created_at,
+            ),
         )
 
-    liked_reel = None
-    if payload.target_type == models.LikeTargetType.post:
-        liked_reel = _get_post_or_404(db, payload.target_id)  # (a post: only its like-hiding is used below)
+    content = None   # the post / reel: only its like-hiding is used below
+    if payload.target_type == "post":
+        content = _get_post_or_404(db, target_id)
         # same rule as commenting: blocked -> 404, private account not followed -> 403
-        _require_author_visible_for(db, liked_reel.user, current_user.id)
-    elif payload.target_type == models.LikeTargetType.reel:
-        liked_reel = _get_reel_or_404(db, payload.target_id)
-        _require_author_visible_for(db, liked_reel.user, current_user.id)
-        require_reel_viewable(db, liked_reel, current_user.id)
-    elif payload.target_type == models.LikeTargetType.comment:
-        _guard_reel_comment(
-            db, _get_comment_or_404(db, payload.target_id), current_user.id
-        )
+        _require_author_visible_for(db, content.user, current_user.id)
+    elif payload.target_type == "reel":
+        content = _get_reel_or_404(db, target_id)
+        _require_author_visible_for(db, content.user, current_user.id)
+        require_reel_viewable(db, content, current_user.id)
+    else:
+        _guard_reel_comment(db, _get_comment_or_404(db, target_id), current_user.id)
+    return _like(db, current_user, models.LikeTargetType(payload.target_type), target_id,
+                 public_id=payload.target_id, content=content)
 
-    existing = (
-        db.query(models.Like)
-        .filter(
-            models.Like.user_id == current_user.id,
-            models.Like.target_type == payload.target_type,
-            models.Like.target_id == payload.target_id,
-        )
-        .first()
-    )
-    if existing is None:
-        existing = models.Like(
-            user_id=current_user.id,
-            target_type=payload.target_type,
-            target_id=payload.target_id,
-        )
-        db.add(existing)
+
+def _like(db: Session, user: models.User, target_type: models.LikeTargetType, target_id: int, *,
+          public_id: int | str, content=None, message: str = "Liked") -> schemas.LikeActionResponse:
+    """Idempotent: one like per user and target, also for two taps at the
+    same moment (the unique constraint refuses the second one)."""
+    key = {"user_id": user.id, "target_type": target_type, "target_id": target_id}
+    like = db.query(models.Like).filter_by(**key).first()
+    if like is None:
+        db.add(models.Like(**key))
         try:
             db.commit()
         except IntegrityError:
-            # Two near-simultaneous taps (e.g. a rapid double-tap-to-like)
-            # both passed the check above and both tried to insert — the
-            # unique constraint on (user_id, target_type, target_id) caught
-            # the second one. Not an error from the client's point of view;
-            # fall through to the row the other request just created.
             db.rollback()
-            existing = (
-                db.query(models.Like)
-                .filter(
-                    models.Like.user_id == current_user.id,
-                    models.Like.target_type == payload.target_type,
-                    models.Like.target_id == payload.target_id,
-                )
-                .first()
-            )
-        else:
-            db.refresh(existing)
-
-    count = engagement.likes_count(db, payload.target_type, payload.target_id)
-    if liked_reel is not None and likes_hidden_from(liked_reel, current_user.id):
-        count = None  # owner hid the like count — the liker doesn't get it back either
-    like_out = schemas.LikeOut.model_validate(existing)
-    like_out.user = schemas.UserSummaryOut.model_validate(existing.user)
-    return schemas.LikeActionResponse(message="Liked", like=like_out, likes_count=count)
+        like = db.query(models.Like).filter_by(**key).first()
+        if like is None:
+            raise HTTPException(status_code=409, detail="Could not create like")
+    count = engagement.likes_count(db, target_type, target_id)
+    if content is not None and likes_hidden_from(content, user.id):
+        count = None  # owner hid the like count: the liker doesn't get it back either
+    return schemas.LikeActionResponse(
+        message=message, likes_count=count,
+        like=schemas.LikeOut(
+            id=like.id, user_id=like.user_id, user=schemas.UserSummaryOut.model_validate(user),
+            target_type=target_type.value, target_id=public_id, created_at=like.created_at,
+        ),
+    )
 
 
 @router.delete("/api/likes/{like_id}", response_model=schemas.MessageResponse)
@@ -615,8 +576,8 @@ def unlike(
 
 @router.delete("/api/likes", response_model=schemas.MessageResponse)
 def unlike_target(
-    target_type: models.LikeTargetType = Query(...),
-    target_id: int = Query(..., gt=0),
+    target_type: schemas.LikeTarget = Query(...),
+    target_id: str = Query(..., description="Reel / video: its UID. Post / comment: numeric id."),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -627,19 +588,19 @@ def unlike_target(
     DELETE /api/likes/{like_id} with. This is the endpoint for that case;
     /api/likes/{like_id} is kept for callers that do have the id.
     """
-    like = (
-        db.query(models.Like)
-        .filter(
-            models.Like.user_id == current_user.id,
-            models.Like.target_type == target_type,
-            models.Like.target_id == target_id,
-        )
-        .first()
-    )
-    if like is not None:
-        db.delete(like)
-        db.commit()
-
+    numeric_id = engagement.resolve_public_id(db, target_type, target_id)
+    if target_type == "video":
+        from app.routers.video_engagement_routes import unlike_video
+        unlike_video(numeric_id, db, current_user)
+        return schemas.MessageResponse(message="Unliked")
+    if target_type == "post":
+        _get_post_or_404(db, numeric_id)
+    elif target_type == "comment":
+        _get_comment_or_404(db, numeric_id)
+    db.query(models.Like).filter_by(
+        user_id=current_user.id, target_type=models.LikeTargetType(target_type), target_id=numeric_id,
+    ).delete(synchronize_session=False)
+    db.commit()
     return schemas.MessageResponse(message="Unliked")
 
 
@@ -678,66 +639,22 @@ def get_post_likes(
     return schemas.PaginatedLikesResponse(total=total, limit=limit, offset=offset, items=items)
 
 
-def get_reel_likes(
-    reel_id: int,
-    limit: int = Query(20, ge=1, le=100),
-    offset: int = Query(0, ge=0),
-    db: Session = Depends(get_db),
-    current_user: models.User | None = Depends(get_current_user_optional),
-):
-    reel = _get_reel_or_404(db, reel_id)
-    viewer_id = current_user.id if current_user else None
-    require_reel_viewable(db, reel, viewer_id)
-    if likes_hidden_from(reel, viewer_id):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN, detail="Likes are hidden on this reel"
-        )
-    query = (
-        db.query(models.User)
-        .join(models.Like, models.Like.user_id == models.User.id)
-        .filter(
-            models.Like.target_type == models.LikeTargetType.reel,
-            models.Like.target_id == reel_id,
-        )
-        .order_by(models.Like.created_at.desc())
-    )
-    total = query.count()
-    users = query.offset(offset).limit(limit).all()
-    viewer_id = current_user.id if current_user else None
-    items = []
-    for user in users:
-        summary = schemas.UserSummaryOut.model_validate(user)
-        if viewer_id is not None and viewer_id != user.id:
-            summary.is_following = db.query(models.Follow).filter(
-                models.Follow.follower_id == viewer_id,
-                models.Follow.following_id == user.id,
-            ).first() is not None
-        items.append(summary)
-    return schemas.PaginatedLikesResponse(total=total, limit=limit, offset=offset, items=items)
-
-
 # ==========================================================================
 # UID-based Reel engagement endpoints
 # ==========================================================================
 
-def _find_reel_by_uid(db: Session, reel_uid: str) -> models.Reel | None:
-    """Reel by its public `video_uid`, falling back to the numeric reel id."""
-    uid = (reel_uid or "").strip()
-    if not uid:
-        return None
-    reel = db.query(models.Reel).filter(models.Reel.video_uid == uid).first()
-    if reel is None:
-        reel_id = _numeric_id(uid)
-        if reel_id is not None:
-            reel = db.query(models.Reel).filter(models.Reel.id == reel_id).first()
-    return reel
-
-
 def _get_reel_by_uid_or_404(db: Session, reel_uid: str) -> models.Reel:
-    reel = _find_reel_by_uid(db, reel_uid)
-    if reel is None:
-        raise HTTPException(status_code=404, detail="Reel not found")
-    return reel
+    """Reel by its UID only (a numeric id is a 422)."""
+    return _get_reel_or_404(db, engagement.resolve_public_id(db, "reel", reel_uid))
+
+
+def _reel_comment_or_404(db: Session, reel_uid: str, comment_id: int) -> models.Comment:
+    """The comment, if it is on this reel."""
+    reel = _get_reel_by_uid_or_404(db, reel_uid)
+    comment = db.get(models.Comment, comment_id)
+    if comment is None or comment.reel_id != reel.id:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+    return comment
 
 
 @router.post("/api/reels/uid/{reel_uid}/like",
@@ -754,38 +671,8 @@ def like_reel_by_uid(
     _require_author_visible_for(db, reel.user, current_user.id)
     require_reel_viewable(db, reel, current_user.id)
 
-    filters = (
-        models.Like.user_id == current_user.id,
-        models.Like.target_type == models.LikeTargetType.reel,
-        models.Like.target_id == reel.id,
-    )
-    existing = db.query(models.Like).filter(*filters).first()
-
-    if existing is None:
-        existing = models.Like(
-            user_id=current_user.id,
-            target_type=models.LikeTargetType.reel,
-            target_id=reel.id,
-        )
-        db.add(existing)
-        try:
-            db.commit()
-        except IntegrityError:
-            db.rollback()
-            existing = db.query(models.Like).filter(*filters).first()
-        else:
-            db.refresh(existing)
-
-    if existing is None:
-        raise HTTPException(status_code=409, detail="Could not create like")
-
-    count = engagement.likes_count(db, models.LikeTargetType.reel, reel.id)
-    if likes_hidden_from(reel, current_user.id):
-        count = None
-
-    like_out = schemas.LikeOut.model_validate(existing)
-    like_out.user = schemas.UserSummaryOut.model_validate(existing.user)
-    return schemas.LikeActionResponse(message="Liked", like=like_out, likes_count=count)
+    return _like(db, current_user, models.LikeTargetType.reel, reel.id,
+                 public_id=reel.video_uid, content=reel)
 
 
 @router.delete("/api/reels/uid/{reel_uid}/like",
@@ -812,7 +699,7 @@ def unlike_reel_by_uid(
 
 
 @router.get("/api/reels/uid/{reel_uid}/likes",
-            response_model=schemas.PaginatedLikesResponse)
+            response_model=schemas.PaginatedReelLikesResponse)
 def get_reel_likes_by_uid(
     reel_uid: str,
     limit: int = Query(20, ge=1, le=100),
@@ -839,9 +726,12 @@ def get_reel_likes_by_uid(
     total = query.count()
     users = query.offset(offset).limit(limit).all()
 
-    items = _liker_summaries(db, users, viewer_id)
+    items = [
+        schemas.LikerOut(id=user.id, is_followed_by=summary.is_followed_by, **engagement.liker_profile(user, summary.is_following))
+        for user, summary in zip(users, _liker_summaries(db, users, viewer_id))
+    ]
 
-    return schemas.PaginatedLikesResponse(
+    return schemas.PaginatedReelLikesResponse(
         total=total, limit=limit, offset=offset, items=items
     )
 
@@ -886,11 +776,51 @@ def delete_reel_comment_by_uid(
 ):
     """UID twin of DELETE /api/comments/{comment_id}: same rules (own
     comments only) and same cleanup (replies and likes)."""
-    reel = _get_reel_by_uid_or_404(db, reel_uid)
-    comment = db.query(models.Comment).filter(models.Comment.id == comment_id).first()
-    if comment is None or comment.reel_id != reel.id:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Comment not found")
+    _reel_comment_or_404(db, reel_uid, comment_id)
     return delete_comment(comment_id, db, current_user)
+
+
+# Same comment actions as /api/videos/uid/{video_uid}/comments/{comment_id}.
+@router.patch("/api/reels/uid/{reel_uid}/comments/{comment_id}", response_model=schemas.CommentOut)
+async def edit_reel_comment_by_uid(
+    reel_uid: str,
+    comment_id: int,
+    payload: schemas.CommentCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Edit your own comment or reply on this reel (PATCH /api/comments/{comment_id})."""
+    _reel_comment_or_404(db, reel_uid, comment_id)
+    return await edit_comment(comment_id, payload, db, current_user)
+
+
+@router.post("/api/reels/uid/{reel_uid}/comments/{comment_id}/reply",
+             response_model=schemas.CommentOut, status_code=status.HTTP_201_CREATED)
+async def reply_to_reel_comment_by_uid(
+    reel_uid: str,
+    comment_id: int,
+    payload: schemas.CommentCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Reply to a comment on this reel (POST /api/comments/{comment_id}/reply)."""
+    _reel_comment_or_404(db, reel_uid, comment_id)
+    return await reply_to_comment(comment_id, payload, db, current_user)
+
+
+@router.get("/api/reels/uid/{reel_uid}/comments/{comment_id}/replies",
+            response_model=schemas.PaginatedCommentsResponse)
+def get_reel_comment_replies_by_uid(
+    reel_uid: str,
+    comment_id: int,
+    limit: int = Query(20, ge=1, le=100),
+    offset: int = Query(0, ge=0),
+    db: Session = Depends(get_db),
+    current_user: models.User | None = Depends(get_current_user_optional),
+):
+    """Replies to a comment on this reel (GET /api/comments/{comment_id}/replies)."""
+    _reel_comment_or_404(db, reel_uid, comment_id)
+    return get_comment_replies(comment_id, limit, offset, db, current_user)
 
 
 @router.get("/api/reels/uid/{reel_uid}/comments",

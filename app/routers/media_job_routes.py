@@ -74,8 +74,7 @@ def job_status_payload(db: Session, job: models.MediaProcessingJob) -> dict:
         "max_attempts": job.max_attempts,
         "error": job.error if job.status in ("failed", "queued") else None,
         "content_type": job.target_type,
-        # reels keep record_id; long videos are identified by content_uid only
-        **({} if job.target_type == "video" else {"record_id": job.target_id}),
+        # reels and long videos are identified by content_uid only
         "content_uid": target.video_uid if target is not None else None,
         "upload_status": target.upload_status if target is not None else None,
         "media": {
@@ -167,8 +166,7 @@ def _chunk_state(model, uid: str, row) -> dict:
     part = _part_path(model, uid)
     received = part.stat().st_size if part.exists() else 0
     key = "reel_uid" if model is models.Reel else "video_uid"
-    ref = {key: uid} if model is models.Video else {key: uid, "record_id": row.id}
-    return {**ref, "received_bytes": received,
+    return {key: uid, "received_bytes": received,
             "upload_status": row.upload_status, "upload_progress": row.upload_progress}
 
 

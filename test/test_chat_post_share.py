@@ -46,7 +46,7 @@ def test_share_post_with_note(client, make_user, make_post, convo):
     body = r.json()
     assert body["content"] == "you'll love this"
     assert body["shared_post_id"] == post.id
-    assert body["shared_reel_id"] is None
+    assert body["shared_reel_uid"] is None
     card = body["shared_post"]
     assert card["is_available"] is True and card["post_id"] == post.id
     assert card["media_url"] == "/static/p.jpg"

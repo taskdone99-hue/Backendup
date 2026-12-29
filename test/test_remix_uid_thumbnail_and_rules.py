@@ -168,7 +168,7 @@ def test_get_reel_by_uid_respects_privacy(client, make_user, make_reel):
     stranger = make_user("gu_stranger")
     reel = _reel(make_reel, creator)
     client.login(creator)
-    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["id"] == reel.id
+    assert client.get(f"/api/reels/uid/{reel.video_uid}").json()["video_uid"] == reel.video_uid
     client.login(stranger)
     assert client.get(f"/api/reels/uid/{reel.video_uid}").status_code in (403, 404)
     assert client.get(f"/api/reels/uid/{uuid.uuid4()}").status_code == 404

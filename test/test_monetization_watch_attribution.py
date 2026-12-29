@@ -35,6 +35,7 @@ Run with:
 
 import os
 import sys
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -134,7 +135,7 @@ def _make_user(username: str) -> int:
 
 def _make_reel(owner_id: int) -> int:
     db = TestSessionLocal()
-    r = models.Reel(user_id=owner_id, video_url="/static/reels/attr.mp4")
+    r = models.Reel(user_id=owner_id, video_url="/static/reels/attr.mp4", video_uid=str(uuid.uuid4()))
     db.add(r)
     db.commit()
     db.refresh(r)
@@ -149,6 +150,15 @@ def _monetization_status(user_id: int) -> dict:
     return resp.json()
 
 
+def _reel_uid(reel_id: int) -> str:
+    """Reels are watched by UID."""
+    db = TestSessionLocal()
+    try:
+        return db.get(models.Reel, reel_id).video_uid
+    finally:
+        db.close()
+
+
 def _watch(viewer_id: int, reel_id: int, seconds: float) -> dict:
     """
     Drive a real, complete watch session through the actual /watch/start
@@ -158,7 +168,7 @@ def _watch(viewer_id: int, reel_id: int, seconds: float) -> dict:
     test/test_watch_session_caps.py.
     """
     start = client.post(
-        "/api/watch/start", headers=_auth_headers(viewer_id), json={"reel_id": reel_id}
+        "/api/watch/start", headers=_auth_headers(viewer_id), json={"reel_uid": _reel_uid(reel_id)}
     ).json()
 
     db = TestSessionLocal()
@@ -345,7 +355,7 @@ def test_stale_abandoned_session_is_not_counted_toward_owner():
     # Viewer starts watching reel_a, app is killed -- no /watch/end ever
     # arrives. Backdate the still-open session to simulate it sitting
     # abandoned for ~26 hours.
-    client.post("/api/watch/start", headers=_auth_headers(viewer), json={"reel_id": reel_a})
+    client.post("/api/watch/start", headers=_auth_headers(viewer), json={"reel_uid": _reel_uid(reel_a)})
     db = TestSessionLocal()
     stale = (
         db.query(models.WatchSession)
@@ -360,7 +370,7 @@ def test_stale_abandoned_session_is_not_counted_toward_owner():
     # Viewer starts watching reel_b -- this auto-closes the stale reel_a
     # session using "now", producing a huge elapsed duration that must be
     # flagged invalid rather than credited to the owner.
-    resp = client.post("/api/watch/start", headers=_auth_headers(viewer), json={"reel_id": reel_b})
+    resp = client.post("/api/watch/start", headers=_auth_headers(viewer), json={"reel_uid": _reel_uid(reel_b)})
     assert resp.status_code == 201
 
     db = TestSessionLocal()
@@ -407,7 +417,7 @@ def test_a_second_watch_start_cannot_credit_the_same_session_twice():
     reel = _make_reel(owner)
 
     first_start = client.post(
-        "/api/watch/start", headers=_auth_headers(viewer), json={"reel_id": reel}
+        "/api/watch/start", headers=_auth_headers(viewer), json={"reel_uid": _reel_uid(reel)}
     ).json()
 
     db = TestSessionLocal()
@@ -425,7 +435,7 @@ def test_a_second_watch_start_cannot_credit_the_same_session_twice():
     # auto-close the first one (crediting ~30s) rather than leaving it
     # open/uncounted or double-crediting it.
     second_start = client.post(
-        "/api/watch/start", headers=_auth_headers(viewer), json={"reel_id": reel}
+        "/api/watch/start", headers=_auth_headers(viewer), json={"reel_uid": _reel_uid(reel)}
     )
     assert second_start.status_code == 201
 

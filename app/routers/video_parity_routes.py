@@ -4,14 +4,14 @@ from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
 from sqlalchemy import func
-from app.services.engagement import shares_count
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app import models
 from app.services.long_video_visibility import can_view_video, visible_videos_clause
 from app.auth import get_current_user
 from app.database import get_db
-from app.services import content_audio_service, tag_service, remix_rules
+from app.services import content_audio_service, engagement, tag_service, remix_rules
+from app.routers.reel_insights_routes import _share_and_save_totals, age_breakdown, gender_breakdown
 from app.routers.long_video_routes import _out, delete_video as _delete_video_by_id
 
 router = APIRouter(tags=["Videos", "Video Insights"])
@@ -113,9 +113,8 @@ def save_video(video_id: int, db: Session, user):
 
 def unsave_video(video_id: int, db: Session, user):
     _video(db, video_id)
-    saved = db.query(models.VideoSavedItem).filter_by(video_id=video_id, user_id=user.id).first()
-    if saved:
-        db.delete(saved); db.commit()
+    from app.routers.saved_routes import _unsave
+    _unsave(db, user.id, models.SavedItemType.video, video_id)   # collections included
     count = db.query(models.VideoSavedItem).filter_by(video_id=video_id).count()
     video = _video(db, video_id)
     hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
@@ -254,10 +253,7 @@ def list_video_likes_by_uid(
         "items": [
             {
                 "user_id": like.user_id,
-                "username": liker.username,
-                "full_name": liker.full_name or None,
-                "avatar_url": liker.avatar_url or None,
-                "is_following": like.user_id in followed,
+                **engagement.liker_profile(liker, like.user_id in followed),
                 "created_at": like.created_at,
             }
             for like, liker in rows
@@ -365,7 +361,8 @@ def list_video_remixes(video_id: int, limit: int = Query(20, ge=1, le=100), offs
 
 
 class VideoInsightIn(BaseModel):
-    event_type: Literal["view", "progress", "skip"]
+    # same event types as reels: share = sent outside the app, share_view = opened from a shared link
+    event_type: Literal["view", "progress", "skip", "share", "share_view"]
     source: Literal["profile", "feed", "videos_tab", "explore", "search", "suggested_content", "other"] | None = None
     watched_seconds: float | None = Field(default=None, ge=0, le=86400)
     progress_percent: float | None = Field(default=None, ge=0, le=100)
@@ -388,8 +385,11 @@ def record_video_insight(video_id: int, payload: VideoInsightIn, db: Session = D
     # cannot access (private videos and unpublished uploads remain hidden).
     remix_rules.require_author_visible(db, video.user, user.id)
     _visible_or_404(video, user, db)
-    if video.user_id == user.id:
-        raise HTTPException(400, "Creator playback is not counted in insights")
+    problem = engagement.share_event_error(payload.event_type, payload.client_event_id, video.user_id == user.id)
+    if problem:
+        raise HTTPException(*problem)
+    if payload.event_type == "share" and video.user_id != user.id and not video.allow_sharing:
+        raise HTTPException(403, "Sharing is disabled for this video")
     row = models.VideoInsightEvent(video_id=video_id, viewer_id=user.id, event_type=payload.event_type, source=payload.source,
                                    watched_seconds=payload.watched_seconds, progress_percent=payload.progress_percent,
                                    client_event_id=payload.client_event_id)
@@ -448,11 +448,7 @@ def _insight_data(db, video_id, period):
     likes = _in_period(models.VideoLike, models.VideoLike.video_id == video_id)
     comments = _in_period(models.VideoComment, models.VideoComment.video_id == video_id)
     saves = _in_period(models.VideoSavedItem, models.VideoSavedItem.video_id == video_id)
-    shares = (
-        _in_period(models.Share, models.Share.content_type == models.ShareContentType.video,
-                   models.Share.content_id == video_id)
-        if start else shares_count(db, models.ShareContentType.video, video_id)
-    )
+    shares = engagement.share_stats(db, "video", video_id, start)["total_shares"]
 
     total_interactions = likes + comments + shares + saves
 
@@ -462,7 +458,10 @@ def _insight_data(db, video_id, period):
         "period_start": start.isoformat() if start else None,
 
         "views": len(views),
+        "total_views": len(views),
         "reach": reach,
+        "unique_viewers": reach,
+        **_share_and_save_totals(db, "video", video_id, start, saves),
 
         "total_watch_time_seconds": round(
             sum(watch), 2
@@ -510,23 +509,24 @@ def video_insight_engagement(
         "lifetime"
     )
 
-    engagement = data["engagement"]
+    counts = data["engagement"]
 
     total_interactions = (
-        engagement["likes"]
-        + engagement["comments"]
-        + engagement["shares"]
-        + engagement["saves"]
+        counts["likes"]
+        + counts["comments"]
+        + counts["shares"]
+        + counts["saves"]
     )
 
     return {
         "video_id": video_id,
         "video_uid": video.video_uid,
         "total_interactions": total_interactions,
-        "likes": engagement["likes"],
-        "comments": engagement["comments"],
-        "shares": engagement["shares"],
-        "saves": engagement["saves"],
+        "likes": counts["likes"],
+        "comments": counts["comments"],
+        "shares": counts["shares"],
+        "saves": counts["saves"],
+        "share_views": data["total_share_views"],
         "reposts": None
     }
 
@@ -542,7 +542,7 @@ def video_insight_views(video_id: int, db: Session = Depends(get_db), user=Depen
 
 def video_insight_interactions(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
-    return {"video_id": video_id, "video_uid": video.video_uid, "engagement": d["engagement"], "availability": d["availability"]}
+    return {"video_id": video_id, "video_uid": video.video_uid, "engagement": d["engagement"], "share_views": d["total_share_views"], "availability": d["availability"]}
 
 
 def video_insight_timeline(video_id: int, period: Literal["12h","24h","7d","30d","6m","1y","lifetime"] = "30d",
@@ -587,9 +587,20 @@ def video_insight_sources(video_id: int, db: Session = Depends(get_db), user=Dep
 
 def video_audience(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user)
-    return {"video_id": video_id, "video_uid": video.video_uid, "unique_viewers": _events(db, video_id).filter_by(event_type="view").with_entities(func.count(func.distinct(models.VideoInsightEvent.viewer_id))).scalar() or 0,
-            "demographics": {"age": None, "gender": None, "countries": None},
-            "availability": {"age": "not_collected", "gender": "not_collected", "countries": "not_collected"}}
+    viewers = _unique_viewers(db, video_id)
+    age, gender = age_breakdown(viewers), gender_breakdown(viewers)
+    status = lambda part: "available" if part["available"] else "no_viewer_has_shared_it"  # noqa: E731
+    return {"video_id": video_id, "video_uid": video.video_uid, "unique_viewers": len(viewers),
+            "total_views": _events(db, video_id).filter_by(event_type="view").count(),
+            "audience": engagement.viewer_split(db, video.user_id, {v.id for v in viewers}),
+            "demographics": {"age": age["data"] or None, "gender": gender["data"] or None, "countries": None},
+            "availability": {"age": status(age), "gender": status(gender), "countries": "not_collected"}}
+
+
+def _unique_viewers(db: Session, video_id: int) -> list[models.User]:
+    """Accounts with at least one recorded view of this video."""
+    ids = _events(db, video_id).filter_by(event_type="view").with_entities(models.VideoInsightEvent.viewer_id).distinct()
+    return db.query(models.User).filter(models.User.id.in_(ids)).all()
 
 
 def video_audience_viewers(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
@@ -626,7 +637,7 @@ def video_audience_viewers(video_id: int, limit: int = Query(20, ge=1, le=100), 
 
 
 def video_audience_age(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, "available": False, "reason": "Viewer age demographics are not collected"}
+    video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, **age_breakdown(_unique_viewers(db, video_id))}
 
 
 def video_audience_countries(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
@@ -634,7 +645,7 @@ def video_audience_countries(video_id: int, db: Session = Depends(get_db), user=
 
 
 def video_audience_gender(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, "available": False, "reason": "Viewer gender analytics are not collected"}
+    video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, **gender_breakdown(_unique_viewers(db, video_id))}
 
 
 # UID analytics aliases delegate to the numeric handlers so response formats,

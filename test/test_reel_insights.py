@@ -67,7 +67,7 @@ def test_retention_unavailable_until_progress_events(client, db, make_user, make
     client.login(owner)
     response = client.get(f"/api/reels/uid/{reel.video_uid}/insights/retention")
     assert response.status_code == 200
-    assert response.json() == {"reel_id": reel.id, "available": False, "data": []}
+    assert response.json() == {"reel_uid": reel.video_uid, "available": False, "data": []}
 
 
 def test_reel_audience_aggregates_age_gender_and_hides_viewer_identities(
@@ -220,3 +220,111 @@ def test_retention_includes_progress_percent_on_view_events(
         "retained_viewers": 1,
         "retention_percent": 100.0,
     }]
+
+
+# ---------------------------------------------------------------- 24 Dec: Watch time by reel_uid (used to be 404), private / blocked creators (could log watch time), and a retention curve that never rises plus completion.
+
+from datetime import timedelta  # noqa: E402
+
+import pytest  # noqa: E402
+
+from app.routers import watch_routes  # noqa: E402
+
+@pytest.fixture()
+def ff_scene(db, make_user, make_reel, follow):
+    owner, fan, other = make_user("ff_owner"), make_user("ff_fan"), make_user("ff_other")
+    follow(fan, owner)
+    reel = make_reel(owner, duration_seconds=10)
+    return owner, fan, other, reel
+
+@pytest.fixture()
+def ff_clock(monkeypatch):
+    now = {"t": datetime(2026, 12, 23, 10, 0, tzinfo=timezone.utc)}
+    monkeypatch.setattr(watch_routes, "_now", lambda: now["t"])
+
+    def advance(seconds):
+        now["t"] += timedelta(seconds=seconds)
+    return advance
+
+def test_watch_session_by_reel_uid(client, db, ff_scene, ff_clock):
+    owner, fan, _, reel = ff_scene
+    client.login(fan)
+    s = client.post("/api/watch/start", json={"reel_uid": reel.video_uid})
+    assert s.status_code == 201, s.text
+    assert s.json()["reel_uid"] == reel.video_uid and "reel_id" not in s.json()
+    ff_clock(7)
+    e = client.post("/api/watch/end", json={"session_id": s.json()["session_id"]})
+    assert e.status_code == 200
+    assert e.json() == {"session_id": s.json()["session_id"], "reel_uid": reel.video_uid,
+                        "watch_seconds": 7, "counted": True}
+    row = db.get(models.WatchSession, s.json()["session_id"])
+    assert row.watch_seconds == 7 and row.is_valid is True and row.ended_at is not None
+
+    # longer than the reel: capped at its duration (10 s)
+    s2 = client.post("/api/watch/start", json={"reel_uid": reel.video_uid}).json()
+    ff_clock(25)
+    assert client.post("/api/watch/end", json={"session_id": s2["session_id"]}).json()["watch_seconds"] == 10
+    # shorter than 2 s: kept but not counted
+    s3 = client.post("/api/watch/start", json={"reel_uid": reel.video_uid}).json()
+    ff_clock(1)
+    assert client.post("/api/watch/end", json={"session_id": s3["session_id"]}).json()["counted"] is False
+    history = client.get("/api/watch/history").json()
+    # valid sessions only: the 1-second one is left out
+    assert sorted(i["session_id"] for i in history["items"]) == sorted([s.json()["session_id"], s2["session_id"]])
+    assert {i["reel_uid"] for i in history["items"]} == {reel.video_uid}
+    # a numeric reel id is refused
+    assert client.post("/api/watch/start", json={"reel_id": reel.id}).status_code == 422
+    assert client.post("/api/watch/start", json={"target_type": "reel", "target_id": reel.video_uid}).status_code == 201
+
+def test_watch_start_validation(client, ff_scene):
+    _, fan, _, reel = ff_scene
+    client.login(fan)
+    assert client.post("/api/watch/start", json={}).status_code == 422
+    assert client.post("/api/watch/start", json={"reel_uid": reel.video_uid, "reel_id": reel.id}).status_code == 422
+    assert client.post("/api/watch/start", json={"reel_uid": "no-such-reel"}).status_code == 404
+    client.login(None)
+    assert client.post("/api/watch/start", json={"reel_uid": reel.video_uid}).status_code == 401
+
+def test_watch_start_respects_private_accounts_and_blocks(client, db, make_user, make_reel, follow):
+    creator = make_user("ff_private", is_private=True)
+    stranger, follower, blocked = make_user(), make_user(), make_user()
+    follow(follower, creator)
+    db.add(models.UserBlock(blocker_id=creator.id, blocked_id=blocked.id)); db.commit()
+    reel = make_reel(creator)
+    client.login(stranger)
+    r = client.post("/api/watch/start", json={"reel_uid": reel.video_uid})
+    assert r.status_code == 403 and r.json()["message"] == "This account is private"
+    client.login(blocked)
+    assert client.post("/api/watch/start", json={"reel_uid": reel.video_uid}).status_code == 404
+    assert db.query(models.WatchSession).count() == 0
+    client.login(follower)
+    assert client.post("/api/watch/start", json={"reel_uid": reel.video_uid}).status_code == 201
+
+def _ff_event(client, reel, **body):
+    return client.post(f"/api/reels/uid/{reel.video_uid}/insights/events", json=body)
+
+def test_progress_completion_skip_and_retention(client, db, ff_scene, make_user):
+    owner, fan, other, reel = ff_scene
+    late = make_user("ff_late")
+    client.login(fan)
+    assert _ff_event(client, reel, event_type="view", watched_seconds=4, progress_percent=40).status_code == 201
+    assert _ff_event(client, reel, event_type="progress", watched_seconds=7, progress_percent=70).status_code == 201
+    assert _ff_event(client, reel, event_type="progress", watched_seconds=10, progress_percent=100).status_code == 201
+    client.login(late)  # reports only the end
+    assert _ff_event(client, reel, event_type="progress", watched_seconds=10, progress_percent=100).status_code == 201
+    client.login(other)
+    assert _ff_event(client, reel, event_type="view", watched_seconds=1, progress_percent=10).status_code == 201
+    assert _ff_event(client, reel, event_type="skip", watched_seconds=1, progress_percent=10).status_code == 201
+    assert _ff_event(client, reel, event_type="progress", progress_percent=120).status_code == 400
+
+    client.login(owner)
+    ret = client.get(f"/api/reels/uid/{reel.video_uid}/insights/retention").json()
+    by_point = {p["progress_percent"]: p["retained_viewers"] for p in ret["data"]}
+    assert by_point == {10: 3, 40: 2, 70: 2, 100: 2}          # late viewer counted at 40 % and 70 %
+    counts = [p["retained_viewers"] for p in ret["data"]]
+    assert counts == sorted(counts, reverse=True)              # never rises
+    assert ret["completion"] == {"completed_viewers": 2, "viewers": 3, "completion_rate_percent": 66.67}
+    overview = client.get(f"/api/reels/uid/{reel.video_uid}/insights").json()
+    assert (overview["views"], overview["reach"], overview["total_watch_time_seconds"]) == (2, 2, 5.0)
+    rates = client.get(f"/api/reels/uid/{reel.video_uid}/insights/impact-rates").json()
+    assert rates["rates_percent"]["skip"] == 50.0

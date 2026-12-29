@@ -7,14 +7,15 @@ from typing import Annotated, Any, Literal
 
 import phonenumbers
 from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_serializer, model_validator
+from pydantic_core import PydanticCustomError
 
 from app.services import admob_service, chat_option_service
+from app.services.engagement import UID_MODELS, check_public_id
 from app.services.video_settings_service import normalize_age_restriction, normalize_language
 
 from app.models import (
     DevicePlatform,
     Gender,
-    LikeTargetType,
     MediaType,
     ReelAudience,
     ReelAgeRestriction,
@@ -53,6 +54,68 @@ _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
 # letter or number (no leading/trailing punctuation) — same shape as
 # Instagram's own username rules.
 _USERNAME_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9._]{1,28}[A-Za-z0-9])?$")
+
+
+# ---- Which post / reel / video a request is about ------------------------
+# CLAUDE.md "ID and Save Rules": `target_type` + `target_id`, where target_id
+# is a UID string for a reel / video and a numeric id for everything else.
+# Field names from before that rule are still read, but never a numeric reel
+# or video id.
+_OLD_ID_NAMES = {   # old field -> the target_type it implies (None: none)
+    "target_uid": None, "content_uid": None, "content_id": None,
+    "reel_uid": "reel", "reel_id": "reel", "video_uid": "video",
+    "shared_post_id": "post", "shared_reel_id": "reel", "shared_reel_uid": "reel", "shared_video_uid": "video",
+}
+
+
+def _target_from_old_names(data):
+    """Rename the old id fields of a request body to target_type / target_id."""
+    if not isinstance(data, dict):
+        return data
+    data = dict(data)
+    types = {n: data.pop(n) for n in ("target_type", "content_type") if n in data}
+    ids = {n: data.pop(n) for n in ("target_id", *_OLD_ID_NAMES) if n in data}
+    type_values = {str(getattr(v, "value", v)): v for v in types.values() if v is not None}
+    for name, value in ids.items():
+        if value is not None and _OLD_ID_NAMES.get(name):
+            type_values.setdefault(_OLD_ID_NAMES[name], _OLD_ID_NAMES[name])
+    id_values = {str(v): v for v in ids.values() if v is not None}
+    if len(type_values) > 1 or len(id_values) > 1:
+        raise PydanticCustomError("content_ref", "Send one target_type and one target_id")
+    if types or type_values:
+        data["target_type"] = next(iter(type_values.values()), None)
+    if ids:
+        data["target_id"] = next(iter(id_values.values()), None)
+    return data
+
+
+class _TargetRef(BaseModel):
+    """Shared checks for every body with target_type / target_id."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _read_old_names(cls, data):
+        return _target_from_old_names(data)
+
+    @field_validator("target_id", mode="before", check_fields=False)
+    @classmethod
+    def _check_target_id(cls, v, info):
+        kind = info.data.get("target_type")
+        return check_public_id(kind, v) if kind is not None and v is not None else v
+
+
+class ContentTarget(_TargetRef):
+    target_type: str
+    target_id: int | str = Field(
+        ..., description="Reel / video: its UID (string). Post and anything else: its numeric id.")
+
+
+def _public_ref_only(data: dict, kind, prefix: str) -> dict:
+    """Keep `<prefix>_uid` for a reel / video and `<prefix>_id` for anything
+    else, so a response never carries a numeric reel / video id."""
+    kind = str(getattr(kind, "value", kind))
+    data.pop(f"{prefix}_id" if kind in UID_MODELS else f"{prefix}_uid", None)
+    return data
 
 
 def _normalize_phone(value: str) -> str:
@@ -578,7 +641,9 @@ class PostOut(BaseModel):
 
 
 class ReelOut(BaseModel):
-    id: int
+    # Numeric id: internal only, never serialized. Reels are identified by
+    # `video_uid` in every response.
+    id: int | None = Field(default=None, exclude=True)
     video_uid: str | None = None
     upload_status: str = "PUBLISHED"
     upload_progress: int = 100
@@ -610,22 +675,14 @@ class PaginatedReelsResponse(BaseModel):
 
 # ---- Watch tracking (reel watch-time) ----
 
-class WatchStartRequest(BaseModel):
-    # Reels are addressed by their video_uid; the numeric reel_id is still
-    # accepted for older app builds. Exactly one of the two is required.
-    reel_uid: str | None = Field(default=None, min_length=1, max_length=36)
-    reel_id: int | None = Field(default=None, gt=0)
-
-    @model_validator(mode="after")
-    def _one_reel(self) -> "WatchStartRequest":
-        if (self.reel_uid is None) == (self.reel_id is None):
-            raise ValueError("Send reel_uid (or the legacy reel_id)")
-        return self
+class WatchStartRequest(ContentTarget):
+    """The reel being watched: `target_type` "reel" + `target_id` (its UID).
+    The older `reel_uid` field is still read."""
+    target_type: Literal["reel"] = "reel"
 
 
 class WatchStartResponse(BaseModel):
     session_id: int
-    reel_id: int
     reel_uid: str | None = None
     started_at: datetime
 
@@ -640,7 +697,6 @@ class WatchEndRequest(BaseModel):
 
 class WatchEndResponse(BaseModel):
     session_id: int
-    reel_id: int
     reel_uid: str | None = None
     watch_seconds: int
     counted: bool  # False when under the "ignore short sessions" floor
@@ -648,7 +704,7 @@ class WatchEndResponse(BaseModel):
 
 class WatchHistoryItem(BaseModel):
     session_id: int
-    reel_id: int
+    reel_uid: str | None = None
     started_at: datetime
     ended_at: datetime
     watch_seconds: int
@@ -1323,8 +1379,7 @@ class AudioOwnerOut(UserSummaryOut):
 
 
 class AudioOriginalReelOut(BaseModel):
-    """The reel an original audio came from (the ORIGINAL tile)."""
-    id: int
+    """The reel an original audio came from (the ORIGINAL tile), by UID."""
     video_uid: str | None = None
     thumbnail_url: str | None = None
     user_id: int
@@ -1392,7 +1447,6 @@ class CollaboratorOut(BaseModel):
 
 
 class RemixOriginalOut(BaseModel):
-    id: int
     video_uid: str | None = None
     title: str | None = None
     caption: str | None = None
@@ -1410,7 +1464,10 @@ class ReelDetailOut(ReelOut):
         # Reels created before the hashtags column (or by paths that never set
         # it) hold NULL; that used to make every list endpoint return 500.
         return [] if value is None else value
-    remixed_from_id: int | None = None
+    remixed_from_id: int | None = Field(default=None, exclude=True)  # internal only
+    # UID of the reel this one was remixed from; null when it is not a remix
+    # or the original was deleted.
+    remixed_from_uid: str | None = None
     # Remix attribution: the original reel and its creator. The remix itself
     # belongs to `user` (who made it); the original stays its creator's.
     # null when the original was deleted or you can't see it.
@@ -1490,22 +1547,11 @@ class PaginatedReelDetailResponse(BaseModel):
     items: list[ReelDetailOut]
 
 
-class UserReelRemixOriginalOut(RemixOriginalOut):
-    """`remix_of` inside GET /api/users/{user_id}/reels: the original reel is
-    identified by its `video_uid` only (no numeric reel id)."""
-    id: int | None = Field(default=None, exclude=True)
-
-
 class UserReelOut(ReelDetailOut):
     """Item of GET /api/users/{user_id}/reels: the reel detail with its UID
-    returned as `reel_uid` (same value) instead of `video_uid`, and without
-    the numeric reel ids (`id`, `remixed_from_id`, `remix_of.id`). Every other
-    field is unchanged (user / audio ids included), and other reel / remix /
-    long-video endpoints keep `video_uid` and their ids."""
-    id: int | None = Field(default=None, exclude=True)
+    returned as `reel_uid` (same value) instead of `video_uid`. Every other
+    field is unchanged (user / audio ids included)."""
     video_uid: str | None = Field(default=None, exclude=True)
-    remixed_from_id: int | None = Field(default=None, exclude=True)
-    remix_of: UserReelRemixOriginalOut | None = None
     reel_uid: str | None = None
 
 
@@ -1587,12 +1633,18 @@ class PaginatedTaggedResponse(BaseModel):
 
 class PendingTagOut(BaseModel):
     """A tag waiting on the caller's approval. `owner` is who tagged them
-    (tags are owner-made)."""
+    (tags are owner-made). `content_uid` for a reel / video, `content_id`
+    for a post / story."""
     content_type: str
-    content_id: int
+    content_id: int | None = None
+    content_uid: str | None = None
     owner: UserSummaryOut
     preview_url: str | None = None
     tagged_at: datetime
+
+    @model_serializer(mode="wrap")
+    def _one_content_ref(self, handler):
+        return _public_ref_only(handler(self), self.content_type, "content")
 
 
 class PaginatedPendingTagsResponse(BaseModel):
@@ -1712,7 +1764,7 @@ class VideoScheduleUpdate(BaseModel):
 class VideoSettingResponse(BaseModel):
     """Common envelope: what was saved plus the full, updated video."""
     message: str
-    video_id: int
+    reel_uid: str | None = None
     video: ReelDetailOut
 
 
@@ -1832,7 +1884,7 @@ class CommentCreate(BaseModel):
 class CommentOut(BaseModel):
     id: int
     post_id: int | None = None
-    reel_id: int | None = None
+    reel_uid: str | None = None      # the reel's UID when the comment is on a reel
     user_id: int
     user: UserSummaryOut | None = None
     parent_id: int | None
@@ -1859,17 +1911,21 @@ class PaginatedCommentsResponse(BaseModel):
 
 # ---- Likes ----
 
-class LikeCreate(BaseModel):
-    target_type: LikeTargetType
-    target_id: int = Field(..., gt=0)
+LikeTarget = Literal["post", "reel", "video", "comment"]
+
+
+class LikeCreate(ContentTarget):
+    target_type: LikeTarget
 
 
 class LikeOut(BaseModel):
     id: int
     user_id: int
     user: UserSummaryOut | None = None
-    target_type: LikeTargetType
-    target_id: int
+    target_type: LikeTarget
+    # Same id the like was made with: a reel's / video's UID, a post's or
+    # comment's numeric id.
+    target_id: int | str | None
     created_at: datetime
 
     class Config:
@@ -1883,6 +1939,18 @@ class LikeActionResponse(BaseModel):
         default=None,
         description="`null` when liking a reel whose owner hid its like count (and you're not the owner).",
     )
+
+
+class LikerOut(UserSummaryOut):
+    # False: a deactivated or suspended account; its name and picture are hidden
+    is_available: bool = True
+
+
+class PaginatedReelLikesResponse(BaseModel):
+    total: int
+    limit: int
+    offset: int
+    items: list[LikerOut]
 
 
 class PaginatedLikesResponse(BaseModel):
@@ -2017,7 +2085,7 @@ class SavedPreviewOut(BaseModel):
     the playable/viewable file, `thumbnail_url` the still to show in the
     grid (for an image post it is the image itself)."""
     content_type: str  # post | reel | video
-    id: int | None = None      # posts / reels only: long videos are identified by `uid`
+    id: int | None = None      # posts only: reels and videos are identified by `uid`
     uid: str | None = None
     title: str | None = None
     caption: str | None = None
@@ -2032,17 +2100,21 @@ class SavedPreviewOut(BaseModel):
     creator: SavedCreatorOut | None = None
 
     @model_serializer(mode="wrap")
-    def _no_numeric_video_id(self, handler):
+    def _no_numeric_id(self, handler):
         data = handler(self)
-        if self.content_type == "video":
+        if self.content_type != "post":
             data.pop("id", None)
         return data
 
 
 class SavedItemOut(BaseModel):
     """One row in the Saved tab — exactly one of post/reel/video/audio/series
-    is set, matching `type`. Post, reel and video rows also carry `preview`."""
+    is set, matching `type`. Post, reel and video rows also carry `preview`.
+    `target_type` + `target_id` are what the save / unsave / collection
+    requests take for this item (UID for reels and videos)."""
     type: SavedItemType
+    target_type: SavedItemType | None = None
+    target_id: int | str | None = None
     saved_at: datetime
     post: PostDetailOut | None = None
     reel: ReelDetailOut | None = None
@@ -2061,25 +2133,15 @@ class PaginatedSavedResponse(BaseModel):
     has_more: bool = False
 
 
-class SaveItemRequest(BaseModel):
-    """Posts / reels / audio / series: numeric `target_id`. Long videos:
-    `target_uid` (their video_uid) only."""
-    target_type: SavedItemType
-    target_id: int | None = Field(default=None, gt=0)
-    target_uid: str | None = Field(default=None, min_length=1, max_length=36)
+class SavedCollectionItemsResponse(PaginatedSavedResponse):
+    """GET /api/saved/collections/{id}: the collection and a page of its items."""
+    collection: "SavedCollectionOut"
 
-    @model_validator(mode="after")
-    def one_reference(self):
-        if self.target_type == SavedItemType.video:
-            if self.target_id is not None:
-                raise ValueError("videos are saved by target_uid (their video_uid), not target_id")
-            if self.target_uid is None:
-                raise ValueError("target_uid is required for videos")
-        elif self.target_id is None:
-            raise ValueError("target_id is required")
-        elif self.target_uid is not None:
-            raise ValueError("target_uid is only used for videos")
-        return self
+
+class SaveItemRequest(ContentTarget):
+    """Save to "All Saved". Reels / videos: UID in `target_id`; posts / audio
+    / series: numeric id."""
+    target_type: SavedItemType
 
 
 class SavedCollectionOut(BaseModel):
@@ -2107,34 +2169,57 @@ class SavedCollectionCreate(BaseModel):
         return v
 
 
+class SavedCollectionUpdate(BaseModel):
+    """PATCH: only the fields sent change. `cover_url: null` removes the cover."""
+    name: str | None = Field(default=None, max_length=100)
+    cover_url: str | None = Field(default=None, max_length=500)
+
+    @model_validator(mode="after")
+    def something_to_change(self):
+        if not self.model_fields_set:
+            raise ValueError("Send name and/or cover_url")
+        if "name" in self.model_fields_set:
+            self.name = (self.name or "").strip()
+            if not self.name:
+                raise ValueError("Collection name can't be empty")
+        return self
+
+
+SavedCollectionItemsResponse.model_rebuild()
+
+
+class AllSavedOut(BaseModel):
+    """The default "All Saved" collection: everything the user saved, whether
+    or not it is also in a collection. Its items are GET /api/saved."""
+    name: str = "All Saved"
+    is_default: bool = True
+    items_count: int = 0
+    items_url: str = "/api/saved"
+
+
 class SavedCollectionsResponse(BaseModel):
+    all_saved: AllSavedOut = Field(default_factory=AllSavedOut)
     items: list[SavedCollectionOut]
 
 
-class AddToCollectionRequest(BaseModel):
+class AddToCollectionRequest(ContentTarget):
     target_type: SavedItemType
-    target_id: int = Field(..., gt=0)
 
 
 # ==========================================================================
 # Share
 # ==========================================================================
 
-class InternalShareRequest(BaseModel):
-    """Instagram-style Share sheet: send a post or reel into chat as a rich
-    preview card (never a raw link). `recipient_ids` are people — a direct
+class InternalShareRequest(ContentTarget):
+    """Instagram-style Share sheet: send a post, reel or long video into chat
+    as a rich preview card (never a raw link). `recipient_ids` are people — a direct
     (1:1) conversation is reused if one already exists, or started fresh
     otherwise, same as tapping a person's name in the Share sheet.
     `conversation_ids` are existing threads (including group chats) to send
     the same share into directly, for picking a group from the sheet.
     At least one of the two is required; a single request can target both
     at once (Instagram lets you multi-select people and groups together)."""
-    content_type: ShareContentType
-    # Posts: numeric `content_id`. Reels: `content_id` or `content_uid`.
-    # Long videos: `content_uid` (their video_uid) only; a numeric
-    # content_id is refused for videos.
-    content_id: int | None = Field(default=None, gt=0)
-    content_uid: str | None = Field(default=None, min_length=1, max_length=36)
+    target_type: ShareContentType
     recipient_ids: list[int] = Field(
         default_factory=list, description="User ids to send a 1:1 share to"
     )
@@ -2163,14 +2248,6 @@ class InternalShareRequest(BaseModel):
     def require_a_target(self):
         if not self.recipient_ids and not self.conversation_ids:
             raise ValueError("At least one recipient or conversation is required")
-        if self.content_id is None and self.content_uid is None:
-            raise ValueError("content_id or content_uid is required")
-        if self.content_id is not None and self.content_uid is not None:
-            raise ValueError("Send either content_id or content_uid, not both")
-        if self.content_uid is not None and self.content_type == ShareContentType.post:
-            raise ValueError("content_uid is only supported for reels and videos")
-        if self.content_type == ShareContentType.video and self.content_id is not None:
-            raise ValueError("videos are shared by content_uid (their video_uid), not content_id")
         return self
 
 
@@ -2179,8 +2256,8 @@ class ShareOut(BaseModel):
     sender_id: int
     recipient_id: int
     content_type: ShareContentType
-    # Posts / reels: content_id. Long videos: content_uid instead (the
-    # numeric video id is never returned).
+    # Posts: content_id. Reels / long videos: content_uid instead (their
+    # numeric id is never returned).
     content_id: int | None = None
     content_uid: str | None = None
     message: str | None
@@ -2191,9 +2268,7 @@ class ShareOut(BaseModel):
 
     @model_serializer(mode="wrap")
     def _one_content_ref(self, handler):
-        data = handler(self)
-        data.pop("content_uid" if self.content_type != ShareContentType.video else "content_id", None)
-        return data
+        return _public_ref_only(handler(self), self.content_type, "content")
 
 
 class InternalShareResponse(BaseModel):
@@ -2211,7 +2286,7 @@ class ShareLinkResponse(BaseModel):
 
 
 class ReelShareLinkResponse(BaseModel):
-    reel_id: int
+    reel_uid: str
     url: str
 
 
@@ -2507,22 +2582,23 @@ class ChatOptionAnalyticsOut(BaseModel):
     selection_count: int = Field(..., description="Distinct users who selected this option")
 
 
-class MessageCreate(BaseModel):
-    """Text message, or a shared reel/post. With `shared_reel_id` or
-    `shared_post_id`, `content` is an optional note sent alongside the
-    share; without either, `content` is required. Only one of the two
-    share ids may be set on a given message."""
+class MessageCreate(_TargetRef):
+    """Text message, or a shared post / reel / video. To share, send
+    `target_type` + `target_id` (UID for a reel / video, numeric id for a
+    post); `content` is then an optional note. Without a share, `content` is
+    required. The older `shared_post_id` / `shared_reel_id` fields are still
+    read, but a reel's must hold its UID."""
     content: str | None = Field(default=None, min_length=1, max_length=2200)
     message_type: str = Field(default="text", pattern="^(text|sticker)$")
     sticker_id: int | None = Field(default=None, gt=0)
     reply_to_message_id: int | None = Field(
         default=None, gt=0, description="Reply to another message in this conversation"
     )
-    shared_reel_id: int | None = Field(
-        default=None, gt=0, description="Share this reel into the conversation"
+    target_type: Literal["post", "reel", "video"] | None = Field(
+        default=None, description="Share this kind of content into the conversation"
     )
-    shared_post_id: int | None = Field(
-        default=None, gt=0, description="Share this post into the conversation"
+    target_id: int | str | None = Field(
+        default=None, description="Reel / video: its UID. Post: its numeric id."
     )
     options: list[ChatOptionIn] | None = Field(
         default=None,
@@ -2540,25 +2616,26 @@ class MessageCreate(BaseModel):
 
     @model_validator(mode="after")
     def require_content_or_share(self):
+        shared = self.target_type is not None
+        if shared != (self.target_id is not None):
+            raise PydanticCustomError("content_ref", "target_type and target_id must be sent together")
         if self.message_type == "sticker":
             if self.sticker_id is None:
                 raise ValueError("sticker_id is required for sticker messages")
-            if self.content is not None or self.shared_reel_id is not None or self.shared_post_id is not None:
+            if self.content is not None or shared:
                 raise ValueError("Sticker messages cannot include text or shared content")
             if self.options:
                 raise ValueError("Sticker messages cannot include options")
         elif self.sticker_id is not None:
             raise ValueError("sticker_id is only valid when message_type is 'sticker'")
-        elif self.content is None and self.shared_reel_id is None and self.shared_post_id is None:
+        elif self.content is None and not shared:
             raise ValueError("Message can't be empty")
         if self.options:
             if self.content is None:
                 raise ValueError("A message with options needs text in `content`")
-            if self.shared_reel_id is not None or self.shared_post_id is not None:
+            if shared:
                 raise ValueError("Options can't be attached to a shared reel or post")
             _reject_duplicate_options(self.options)
-        if self.shared_reel_id is not None and self.shared_post_id is not None:
-            raise ValueError("A message can only share one reel or post, not both")
         return self
 
 
@@ -2597,9 +2674,9 @@ class MessageReactionOut(BaseModel):
 class SharedReelOut(BaseModel):
     """Preview card for a reel shared in chat, resolved per viewer: if the
     reel was deleted, or the viewer can't see it (private account they don't
-    follow, or a block), `is_available` is False and only `reel_id` is set.
-    Full detail is GET /api/reels/{reel_id}."""
-    reel_id: int
+    follow, or a block), `is_available` is False and only `reel_uid` is set
+    (null once deleted). Full detail is GET /api/reels/uid/{reel_uid}."""
+    reel_uid: str | None = None
     is_available: bool = True
     video_url: str | None = None
     thumbnail_url: str | None = None
@@ -2660,11 +2737,11 @@ class MessageOut(BaseModel):
     # Non-null `shared_reel`/`shared_post` means this message is a shared
     # reel/post (mutually exclusive); `content` is then just the optional
     # note.
-    shared_reel_id: int | None = None
+    shared_reel_uid: str | None = None
     shared_reel: SharedReelOut | None = None
     shared_post_id: int | None = None
     shared_post: SharedPostOut | None = None
-    # Long videos are identified by UID only (no shared_video_id).
+    # Reels and long videos are identified by UID only.
     shared_video_uid: str | None = None
     shared_video: SharedVideoOut | None = None
     # Chat attachments (additive; null on ordinary messages). message_type
@@ -3110,8 +3187,8 @@ class NotificationOut(BaseModel):
     actor_id: int | None
     message: str
     target_type: str | None
-    # Long videos (target_type "video") are referenced by `target_uid`, never
-    # by their numeric id; every other target keeps `target_id`.
+    # Reels and long videos are referenced by `target_uid`, never by their
+    # numeric id; every other target keeps `target_id`.
     target_id: int | None
     target_uid: str | None = None
     is_read: bool
@@ -3121,10 +3198,8 @@ class NotificationOut(BaseModel):
         from_attributes = True
 
     @model_serializer(mode="wrap")
-    def _video_by_uid(self, handler):
-        data = handler(self)
-        data.pop("target_id" if self.target_type == "video" else "target_uid", None)
-        return data
+    def _one_target_ref(self, handler):
+        return _public_ref_only(handler(self), self.target_type, "target")
 
 
 class PaginatedNotificationsResponse(BaseModel):
@@ -3346,14 +3421,13 @@ class CreatorEarningsSummaryOut(BaseModel):
 # Creator-to-creator collaboration requests
 # ==========================================================================
 
-class CreatorCollaborationCreate(BaseModel):
+class CreatorCollaborationCreate(_TargetRef):
     partner_user_id: int = Field(..., gt=0)
     # Optional: propose collaborating on a reel you already own. If set, the
-    # reel must belong to the requester. Reels are addressed by their
-    # video_uid (`reel_uid`); the numeric `reel_id` is still accepted for
-    # older app builds. Send at most one of the two.
-    reel_uid: str | None = Field(default=None, min_length=1, max_length=36)
-    reel_id: int | None = Field(default=None, gt=0)
+    # reel must belong to the requester: `target_type` "reel" + `target_id`
+    # (its UID). The older `reel_uid` field is still read.
+    target_type: Literal["reel"] | None = None
+    target_id: str | None = None
     message: str | None = Field(default=None, max_length=500)
     proposed_revenue_share_percentage: int | None = Field(default=None, ge=0, le=100)
     proposed_amount_cents: int | None = Field(default=None, ge=0)
@@ -3366,9 +3440,9 @@ class CreatorCollaborationCreate(BaseModel):
         return v.strip() if v is not None else v
 
     @model_validator(mode="after")
-    def _one_reel(self) -> "CreatorCollaborationCreate":
-        if self.reel_uid is not None and self.reel_id is not None:
-            raise ValueError("Send reel_uid or reel_id, not both")
+    def _type_and_id(self) -> "CreatorCollaborationCreate":
+        if (self.target_type is None) != (self.target_id is None):
+            raise PydanticCustomError("content_ref", "target_type and target_id must be sent together")
         return self
 
 
@@ -3376,7 +3450,6 @@ class CreatorCollaborationOut(BaseModel):
     id: int
     requester: UserSummaryOut
     partner: UserSummaryOut
-    reel_id: int | None
     reel_uid: str | None = None
     message: str | None
     proposed_revenue_share_percentage: int | None
@@ -3815,9 +3888,8 @@ class PaginatedSavedAudioResponse(BaseModel):
 # Reports / Moderation
 # ==========================================================================
 
-class ReportCreate(BaseModel):
+class ReportCreate(ContentTarget):
     target_type: ReportTargetType
-    target_id: int = Field(..., gt=0)
     reason: ReportReason
     description: str | None = Field(default=None, max_length=1000)
 
@@ -3825,7 +3897,8 @@ class ReportCreate(BaseModel):
 class ReportOut(BaseModel):
     id: int
     target_type: ReportTargetType
-    target_id: int
+    # A reel's UID (null once the reel is deleted); numeric for everything else.
+    target_id: int | str | None
     reason: ReportReason
     description: str | None
     status: ReportStatus
@@ -4034,7 +4107,7 @@ class FollowStatusOut(BaseModel):
 # ---- Krizil video upload page: captions, drafts, and comment-to-DM configuration ----
 class ReelCaptionTrackOut(BaseModel):
     id: int
-    reel_id: int
+    reel_uid: str | None = None
     language: str
     format: str
     file_url: str
@@ -4183,7 +4256,7 @@ class CommentDMAutomationUpdate(BaseModel):
 
 class CommentDMAutomationOut(CommentDMAutomationUpdate):
     id: int
-    reel_id: int
+    reel_uid: str | None = None
     created_at: datetime | None = None
     updated_at: datetime | None = None
 
@@ -4347,9 +4420,8 @@ class _CommentDMFlowFields(BaseModel):
     name: str | None = Field(default=None, max_length=100)
     content_type: Literal["post", "reel", "video"] | None = Field(
         default=None, description="Scope to one post/reel/video; omit both for all your content")
-    content_id: int | None = Field(default=None, gt=0, description="post: the numeric post id")
-    content_uid: str | None = Field(default=None, min_length=1, max_length=36,
-                                    description="reel / video: the video_uid (reels are addressed by UID)")
+    content_id: int | str | None = Field(
+        default=None, description="post: its numeric id; reel / video: its UID")
     reply_enabled: bool | None = Field(default=None, description="Step 1: post a public reply under the comment")
     reply_message: str | None = Field(default=None, max_length=140, examples=["Check your DMs!"])
     keywords: list[str] | None = Field(default=None, examples=[["LINK", "GUIDE"]])
@@ -4396,21 +4468,29 @@ class _CommentDMFlowFields(BaseModel):
             raise ValueError("CTA button labels must be unique")
         return v
 
+    @model_validator(mode="before")
+    @classmethod
+    def _read_target_names(cls, data):
+        # target_type + target_id is accepted too, like every other request.
+        data = _target_from_old_names(data)
+        if isinstance(data, dict):
+            data = dict(data)
+            for name in ("type", "id"):
+                if f"target_{name}" in data:
+                    data[f"content_{name}"] = data.pop(f"target_{name}")
+        return data
+
+    @field_validator("content_id", mode="before")
+    @classmethod
+    def _check_content_id(cls, v, info):
+        kind = info.data.get("content_type")
+        return check_public_id(kind, v) if kind is not None and v is not None else v
+
     @model_validator(mode="after")
     def _scope(self):
-        sent = {"content_type", "content_id", "content_uid"} & self.model_fields_set
-        if not sent:
-            return self
-        if "content_type" not in sent:
-            raise ValueError("content_type and content_id must be sent together")
-        given = [v for v in (self.content_id, self.content_uid) if v is not None]
-        if self.content_type is None:
-            if given:
-                raise ValueError("content_type and content_id must be sent together")
-        elif len(given) != 1:
-            raise ValueError("Send content_type with content_id (post) or content_uid (reel / video)")
-        elif self.content_uid is not None and self.content_type == "post":
-            raise ValueError("Posts are addressed by their numeric content_id, not content_uid")
+        sent = {"content_type", "content_id"} & self.model_fields_set
+        if sent and (self.content_type is None) != (self.content_id is None):
+            raise PydanticCustomError("content_ref", "content_type and content_id must be sent together")
         return self
 
 
@@ -4430,8 +4510,8 @@ class CommentDMFlowAutomationOut(BaseModel):
     status: str
     is_live: bool
     content_type: str | None
-    content_id: int | None
-    content_uid: str | None = None  # reel / video: its video_uid
+    content_id: int | None = None   # post only
+    content_uid: str | None = None  # reel / video: its UID
     reply_enabled: bool
     reply_message: str | None
     keywords: list[str]
@@ -4467,7 +4547,8 @@ class CommentDMFlowExecutionOut(BaseModel):
     error: str | None
     commenter_id: int | None
     content_type: str | None
-    content_id: int | None
+    content_id: int | None = None   # post only
+    content_uid: str | None = None  # reel / video: its UID
     comment_id: int | None
     comment_text: str | None
     matched_keyword: str | None
@@ -4515,7 +4596,8 @@ class ExploreAudioOut(BaseModel):
 
 class ExploreReelOut(BaseModel):
     content_type: str = "reel"
-    id: int
+    # Used internally to break ties when ranking; never serialized.
+    id: int = Field(exclude=True)
     video_uid: str | None = None
     thumbnail_url: str | None = None
     video_url: str | None = None

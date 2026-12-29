@@ -134,15 +134,17 @@ def test_analytics_metrics_sort_and_filters(client, db, make_user, make_reel, ma
     client.login(me)
     body = client.get("/api/analytics/content").json()
     assert body["pagination"]["total"] == 4 and body["filters"]["sort"] == "latest"
-    by = {(i["content_type"], i["id"]): i for i in body["items"]}
-    assert by[("reel", reel.id)]["title"] == "Sunset timelapse" and by[("reel", reel.id)]["likes_count"] == 1
-    assert by[("reel", reel2.id)]["views_count"] == 2
+    # reels and long videos carry their uid only (no numeric id)
+    assert all("id" not in i for i in body["items"] if i["content_type"] != "post")
+    by = {(i["content_type"], i.get("id", i.get("uid"))): i for i in body["items"]}
+    assert by[("reel", reel.video_uid)]["title"] == "Sunset timelapse" and by[("reel", reel.video_uid)]["likes_count"] == 1
+    assert by[("reel", reel2.video_uid)]["views_count"] == 2
     assert by[("post", post.id)]["comments_count"] == 1 and by[("post", post.id)]["views_count"] is None
-    assert by[("video", video.id)]["likes_count"] == 1 and by[("video", video.id)]["uid"] == video.video_uid
+    assert by[("video", video.video_uid)]["likes_count"] == 1
     top = client.get("/api/analytics/content", params={"sort": "most_viewed"}).json()["items"][0]
-    assert (top["content_type"], top["id"]) == ("reel", reel2.id)
+    assert (top["content_type"], top["uid"]) == ("reel", reel2.video_uid)
     reels = client.get("/api/analytics/content", params={"content_type": "reel", "sort": "most_liked"}).json()
-    assert [i["id"] for i in reels["items"]] == [reel.id, reel2.id]
+    assert [i["uid"] for i in reels["items"]] == [reel.video_uid, reel2.video_uid]
     assert client.get("/api/analytics/content", params={"q": "%"}).json()["pagination"]["total"] == 0
     assert client.get("/api/analytics/content", params={"sort": "popular"}).status_code == 400
     assert client.get("/api/analytics/content", params={"content_type": "story"}).status_code == 400

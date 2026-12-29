@@ -72,7 +72,7 @@ def test_publish_remix_with_camera_settings(client, make_user, original, db):
     body = r.json()
     assert (body["remix_speed"], body["remix_filter"], body["audio_start_seconds"]) == (0.5, "neon", 0.2)
     assert "remix_layout" not in body                          # remix layouts were removed
-    assert body["remixed_from_id"] == original.id and body["video_uid"] and body["thumbnail_url"]
+    assert body["remixed_from_uid"] == original.video_uid and body["video_uid"] and body["thumbnail_url"]
     assert body["audio"]["id"] == db.get(models.Reel, original.id).audio_id
 
 
@@ -169,7 +169,7 @@ def test_audio_details_for_the_hub_header(client, make_user, original, db, follo
 
 def _remix_reel(client, original, db, **form):
     body = _remix(client, original, **form).json()
-    return db.get(models.Reel, body["id"])
+    return db.query(models.Reel).filter_by(video_uid=body["video_uid"]).one()
 
 
 def test_audio_details_anonymous_and_disabled_states(client, make_user, original, db):
@@ -238,8 +238,8 @@ def test_remix_grid_original_first_then_by_plays(client, make_user, original, db
     client.login(make_user("browser"))
     body = client.get(f"/api/audio/{audio_id}/reels", params={"sort": "popular", "include_original": "true"}).json()
     assert body["total"] == 5
-    ids = [i["id"] for i in body["items"]]
-    assert ids == [original.id, remixes[1].id, remixes[3].id, remixes[0].id, remixes[2].id]
+    ids = [i["video_uid"] for i in body["items"]]
+    assert ids == [r.video_uid for r in (original, remixes[1], remixes[3], remixes[0], remixes[2])]
     first = body["items"][0]
     assert first["is_original_audio"] is True and first["plays_count"] == 1
     assert all("remix_layout" not in i for i in body["items"])
@@ -250,11 +250,11 @@ def test_remix_grid_original_first_then_by_plays(client, make_user, original, db
                     params={"sort": "popular", "include_original": "true", "limit": 2}).json()
     p2 = client.get(f"/api/audio/{audio_id}/reels",
                     params={"sort": "popular", "include_original": "true", "limit": 2, "offset": 2}).json()
-    assert [i["id"] for i in p1["items"] + p2["items"]] == ids[:4]
+    assert [i["video_uid"] for i in p1["items"] + p2["items"]] == ids[:4]
 
     # default call is unchanged: newest first, no original pinning
     plain = client.get(f"/api/audio/{audio_id}/reels").json()
-    assert plain["total"] == 5 and plain["items"][0]["id"] == remixes[-1].id
+    assert plain["total"] == 5 and plain["items"][0]["video_uid"] == remixes[-1].video_uid
     assert client.get(f"/api/audio/{audio_id}/reels", params={"sort": "views"}).status_code == 400
 
 
@@ -340,7 +340,7 @@ def test_any_layout_is_rejected_on_every_remix_route(client, make_user, original
     ok = client.post(url, files=_clip(), data={"title": "Test title", "speed": "2", "filter": "raw"})
     assert ok.status_code == 201 and "remix_layout" not in ok.json()
     assert (ok.json()["remix_speed"], ok.json()["remix_filter"]) == (2.0, "raw")
-    assert db.get(models.Reel, ok.json()["id"]).remix_layout is None
+    assert db.query(models.Reel).filter_by(video_uid=ok.json()["video_uid"]).one().remix_layout is None
 
 
 def test_existing_rows_with_a_layout_are_kept_but_not_returned(client, make_user, original, db):
@@ -352,7 +352,7 @@ def test_existing_rows_with_a_layout_are_kept_but_not_returned(client, make_user
     db.commit()
     audio_id = db.get(models.Reel, original.id).audio_id
     items = client.get(f"/api/audio/{audio_id}/reels").json()["items"]
-    item = next(i for i in items if i["id"] == legacy.id)
+    item = next(i for i in items if i["video_uid"] == legacy.video_uid)
     assert "remix_layout" not in item
     assert db.get(models.Reel, legacy.id).remix_layout == "side_by_side"
 
@@ -383,7 +383,7 @@ def test_remix_publish_with_all_caption_screen_fields(client, make_user, origina
     assert body["editor_state"]["text"][0]["value"] == "hi"
     assert "remix_layout" not in body
 
-    remix = db.get(models.Reel, body["id"])
+    remix = db.query(models.Reel).filter_by(video_uid=body["video_uid"]).one()
     assert remix.remixing_enabled is False
     mention = db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention).first()
     assert mention is not None and mention.target_id == remix.id
@@ -506,10 +506,10 @@ def test_removing_collaborator_with_revenue_share_is_409(client, make_user, orig
     me, c1 = make_user("ed_rev"), make_user("ed_rev_c")
     client.login(me)
     remix = _remix(client, original, collaborator_user_ids=str(c1.id)).json()
-    db.add(models.ReelRevenueShare(reel_id=remix["id"], user_id=c1.id, percentage=30)); db.commit()
+    db.add(models.ReelRevenueShare(reel_id=db.query(models.Reel).filter_by(video_uid=remix["video_uid"]).one().id, user_id=c1.id, percentage=30)); db.commit()
     r = client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"collaborator_user_ids": []})
     assert r.status_code == 409
-    assert db.query(models.ReelCollaborator).filter_by(reel_id=remix["id"]).count() == 1
+    assert db.query(models.ReelCollaborator).filter_by(reel_id=db.query(models.Reel).filter_by(video_uid=remix["video_uid"]).one().id).count() == 1
 
 
 def test_editing_caption_records_and_notifies_mentions(client, make_user, original, db, follow):
@@ -520,11 +520,11 @@ def test_editing_caption_records_and_notifies_mentions(client, make_user, origin
     r = client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"caption": "now with @ed_men_f"})
     assert r.status_code == 200
     n = db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention,
-                                                target_id=remix["id"]).count()
+                                                target_id=db.query(models.Reel).filter_by(video_uid=remix["video_uid"]).one().id).count()
     assert n == 1
     client.put(f"/api/reels/uid/{remix['video_uid']}/metadata", json={"caption": "still @ed_men_f"})   # not notified twice
     assert db.query(models.Notification).filter_by(user_id=friend.id, type=models.NotificationType.mention,
-                                                   target_id=remix["id"]).count() == 1
+                                                   target_id=db.query(models.Reel).filter_by(video_uid=remix["video_uid"]).one().id).count() == 1
 
 
 # ------------------------------------------------------------------ mandatory titles + remix ownership
@@ -565,8 +565,8 @@ def test_remix_ownership_and_attribution(client, make_user, original, db):
     b = make_user("own_b")
     client.login(b)
     remix = _remix(client, original, title="B's take").json()
-    assert remix["user"]["id"] == b.id and remix["remixed_from_id"] == original.id
-    assert remix["remix_of"]["id"] == original.id and remix["remix_of"]["user"]["id"] == a.id
+    assert remix["user"]["id"] == b.id and remix["remixed_from_uid"] == original.video_uid
+    assert remix["remix_of"]["video_uid"] == original.video_uid and remix["remix_of"]["user"]["id"] == a.id
     db.refresh(original)
     assert original.user_id == a.id and original.remixed_from_id is None
     client.login(a)
@@ -621,7 +621,7 @@ def test_remix_keeps_zoom_position_and_cool_from_editor_state(client, make_user,
     state = {"zoom": 1.5, "position": {"x": 0.3, "y": 0.6}, "filters": [{"name": "cool"}]}
     r = _remix(client, original, title="Remix", editor_state=json.dumps(state))
     assert r.status_code == 201, r.text
-    remix = db.get(models.Reel, r.json()["id"])
+    remix = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one()
     assert remix.editor_state == state and remix.remix_layout is None and remix.remixed_from_id == original.id
     job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=remix.id, kind="render").one()
     assert {"filter cool", "zoom x1.5 at (0.3, 0.6)"} <= set(job.result["applied"]) and job.result["skipped"] == []
@@ -639,7 +639,8 @@ def test_owner_deletes_a_published_remix_and_everything_attached(client, db, mak
     r = _remix(client, original, tag_user_ids=tagged.id, collaborator_user_ids=tagged.id)
     assert r.status_code == 201, r.text
     remix = r.json()
-    rid, ruid = remix["id"], remix["video_uid"]
+    ruid = remix["video_uid"]
+    rid = db.query(models.Reel).filter_by(video_uid=ruid).one().id
     files = [_static_file(static_dir, remix["video_url"])]
     assert all(p.exists() for p in files)
     assert db.query(models.ReelTag).filter_by(reel_id=rid).count() == 1
@@ -677,7 +678,7 @@ def test_owner_deletes_a_published_remix_and_everything_attached(client, db, mak
     # only the requested remix: the original and the remix of the remix stay
     assert db.get(models.Reel, original.id) is not None
     assert _static_file(static_dir, original.video_url).exists()
-    assert db.get(models.Reel, child["id"]) is not None
+    assert db.query(models.Reel).filter_by(video_uid=child["video_uid"]).one() is not None
 
     client.login(other)
     assert client.get(f"/api/reels/uid/{ruid}").status_code == 404

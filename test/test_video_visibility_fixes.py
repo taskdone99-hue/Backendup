@@ -46,13 +46,13 @@ def test_unpublished_video_hidden_from_other_users(client, db, make_user, follow
         seen = _uids(client, path)
         assert draft.video_uid not in seen, path
         assert live.video_uid in seen, path
-    assert client.get(f"/api/videos/{draft.id}").status_code == 404
     assert client.get(f"/api/videos/uid/{draft.video_uid}").status_code == 404
-    assert client.post(f"/api/videos/{draft.id}/like").status_code == 404
+    assert client.get(f"/api/videos/uid/{draft.video_uid}").status_code == 404
     assert client.post(f"/api/videos/uid/{draft.video_uid}/like").status_code == 404
-    assert client.get(f"/api/videos/{draft.id}/likes").status_code == 404
+    assert client.post(f"/api/videos/uid/{draft.video_uid}/like").status_code == 404
     assert client.get(f"/api/videos/uid/{draft.video_uid}/likes").status_code == 404
-    assert client.post(f"/api/videos/{draft.id}/save").status_code == 404
+    assert client.get(f"/api/videos/uid/{draft.video_uid}/likes").status_code == 404
+    assert client.post(f"/api/videos/uid/{draft.video_uid}/save").status_code == 404
     assert client.post(f"/api/videos/uid/{draft.video_uid}/save").status_code == 404
     assert db.query(models.VideoLike).filter_by(video_id=draft.id).count() == 0
     assert db.query(models.VideoSavedItem).filter_by(video_id=draft.id).count() == 0
@@ -61,7 +61,7 @@ def test_unpublished_video_hidden_from_other_users(client, db, make_user, follow
     client.login(owner)
     assert draft.video_uid in _uids(client, "/api/videos")
     assert draft.video_uid in _uids(client, "/api/videos/mine")
-    assert client.get(f"/api/videos/{draft.id}").status_code == 200
+    assert client.get(f"/api/videos/uid/{draft.video_uid}").status_code == 200
     assert client.get(f"/api/videos/uid/{draft.video_uid}").status_code == 200
 
 
@@ -83,10 +83,10 @@ def test_private_published_video_still_hidden_and_likes_by_id_respect_it(client,
     client.login(viewer)
     for path in LIST_PATHS:
         assert private.video_uid not in _uids(client, path)
-    assert client.get(f"/api/videos/{private.id}").status_code == 404
+    assert client.get(f"/api/videos/uid/{private.video_uid}").status_code == 404
     # liking by numeric id used to have no visibility check at all
-    assert client.post(f"/api/videos/{private.id}/like").status_code == 404
-    assert client.get(f"/api/videos/{private.id}/likes").status_code == 404
+    assert client.post(f"/api/videos/uid/{private.video_uid}/like").status_code == 404
+    assert client.get(f"/api/videos/uid/{private.video_uid}/likes").status_code == 404
 
 
 def test_unlike_and_unsave_still_work_for_cleanup(client, db, make_user):
@@ -97,7 +97,7 @@ def test_unlike_and_unsave_still_work_for_cleanup(client, db, make_user):
     client.post(f"/api/videos/uid/{video.video_uid}/save")
     video.upload_status = "PROCESSING"  # e.g. owner re-uploads; viewer can still remove their own like/save
     db.commit()
-    assert client.delete(f"/api/videos/{video.id}/like").status_code == 200
+    assert client.delete(f"/api/videos/uid/{video.video_uid}/like").status_code == 200
     assert client.delete(f"/api/videos/uid/{video.video_uid}/save").status_code == 200
 
 
@@ -112,8 +112,8 @@ def test_tagged_videos_exclude_unpublished_drafts(client, db, make_user):
     client.login(other)
     r = client.get(f"/api/users/{tagged.id}/tagged")
     assert r.status_code == 200, r.text
-    ids = [i["video"]["id"] for i in r.json()["items"] if i["content_type"] == "video"]
-    assert ids == [live.id]
+    ids = [i["video"]["video_uid"] for i in r.json()["items"] if i["content_type"] == "video"]
+    assert ids == [live.video_uid]
 
 
 # ---------------------------------------------------------------- re-upload
@@ -363,36 +363,36 @@ def test_long_video_detail_counts_follow_likes_and_comments(client, db, make_use
     owner, fan, other = make_user("lc_owner"), make_user("lc_fan"), make_user("lc_other")
     video = _video(db, owner)
     client.login(fan)
-    d = client.get(f"/api/videos/{video.id}").json()
+    d = client.get(f"/api/videos/uid/{video.video_uid}").json()
     assert (d["likes_count"], d["is_liked"], d["comments_count"]) == (0, False, 0)
-    assert client.post(f"/api/videos/{video.id}/like").json()["likes_count"] == 1
+    assert client.post(f"/api/videos/uid/{video.video_uid}/like").json()["likes_count"] == 1
     client.login(other)
-    client.post(f"/api/videos/{video.id}/like")
+    client.post(f"/api/videos/uid/{video.video_uid}/like")
     c1 = client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "one"}).json()
     client.post(f"/api/videos/uid/{video.video_uid}/comments/{c1['id']}/reply", json={"content": "reply"})
     c2 = client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "two"}).json()
     client.login(fan)
-    d = client.get(f"/api/videos/{video.id}").json()
+    d = client.get(f"/api/videos/uid/{video.video_uid}").json()
     assert (d["likes_count"], d["is_liked"], d["comments_count"]) == (2, True, 3)
     assert client.get(f"/api/videos/uid/{video.video_uid}").json()["comments_count"] == 3   # same by UID
-    assert client.delete(f"/api/videos/{video.id}/like").json()["likes_count"] == 1
+    assert client.delete(f"/api/videos/uid/{video.video_uid}/like").json()["likes_count"] == 1
     client.login(other)
     assert client.delete(f"/api/videos/uid/{video.video_uid}/comments/{c1['id']}").status_code == 200   # + its reply
     client.login(fan)
-    d = client.get(f"/api/videos/{video.id}").json()
+    d = client.get(f"/api/videos/uid/{video.video_uid}").json()
     assert (d["likes_count"], d["is_liked"], d["comments_count"]) == (1, False, 1)
     client.login(other)
     client.delete(f"/api/videos/uid/{video.video_uid}/comments/{c2['id']}")
-    assert client.get(f"/api/videos/{video.id}").json()["comments_count"] == 0
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["comments_count"] == 0
     assert db.query(models.VideoComment).filter_by(video_id=video.id).count() == 0
 
     owner.hide_like_count = True
     owner.hide_comments = True
     db.commit()
-    d = client.get(f"/api/videos/{video.id}").json()
+    d = client.get(f"/api/videos/uid/{video.video_uid}").json()
     assert d["likes_count"] is None and d["comments_count"] is None
     client.login(owner)
-    d = client.get(f"/api/videos/{video.id}").json()
+    d = client.get(f"/api/videos/uid/{video.video_uid}").json()
     assert d["likes_count"] == 1 and d["comments_count"] == 0     # the owner always sees them
 
 
@@ -402,10 +402,10 @@ def test_blocked_user_cannot_like_or_open_a_video_by_id(client, db, make_user):
     db.commit()
     video = _video(db, owner)
     client.login(blocked)
-    assert client.get(f"/api/videos/{video.id}").status_code == 404
     assert client.get(f"/api/videos/uid/{video.video_uid}").status_code == 404
-    assert client.post(f"/api/videos/{video.id}/like").status_code == 404
-    assert client.get(f"/api/videos/{video.id}/likes").status_code == 404
+    assert client.get(f"/api/videos/uid/{video.video_uid}").status_code == 404
+    assert client.post(f"/api/videos/uid/{video.video_uid}/like").status_code == 404
+    assert client.get(f"/api/videos/uid/{video.video_uid}/likes").status_code == 404
     assert db.query(models.VideoLike).filter_by(video_id=video.id).count() == 0
 
 
@@ -421,10 +421,10 @@ def _same(client, db, video, owner, viewer, **want):
     }
     assert {k: got[k] for k in want} == want, got
     client.login(viewer)
-    items = [client.get(f"/api/videos/{video.id}").json()]
-    items += [next(i for i in client.get(p).json()["items"] if i["id"] == video.id) for p in ("/api/videos/feed", "/api/videos")]
+    items = [client.get(f"/api/videos/uid/{video.video_uid}").json()]
+    items += [next(i for i in client.get(p).json()["items"] if i["video_uid"] == video.video_uid) for p in ("/api/videos/feed", "/api/videos")]
     client.login(owner)
-    items.append(next(i for i in client.get("/api/videos/mine").json()["items"] if i["id"] == video.id))
+    items.append(next(i for i in client.get("/api/videos/mine").json()["items"] if i["video_uid"] == video.video_uid))
     for item in items:
         assert {k: item[k] for k in got} == got, item
     client.login(viewer)
@@ -433,10 +433,11 @@ def _same(client, db, video, owner, viewer, **want):
 def test_long_video_views_count_each_play_but_not_retries_or_the_creator(client, db, make_user):
     owner, viewer, other = make_user("lv_view_owner"), make_user("lv_viewer"), make_user("lv_viewer2")
     video = _video(db, owner)
-    path = f"/api/videos/{video.id}/insights/events"
+    path = f"/api/videos/uid/{video.video_uid}/insights/events"
     client.login(viewer)
     r = client.post(path, json={"event_type": "view", "source": "feed"})
-    assert r.status_code == 201 and r.json()["recorded"] is True and r.json()["video_id"] == video.id
+    assert r.status_code == 201 and r.json()["recorded"] is True and r.json()["video_uid"] == video.video_uid
+    assert "video_id" not in r.json()
     _same(client, db, video, owner, viewer, views_count=1)
     assert client.post(path, json={"event_type": "view"}).status_code == 201          # watching again counts
     _same(client, db, video, owner, viewer, views_count=2)
@@ -450,9 +451,9 @@ def test_long_video_views_count_each_play_but_not_retries_or_the_creator(client,
     assert client.post(path, json={"event_type": "view"}).status_code == 400
     client.login(viewer)
     assert client.post(path, json={"event_type": "like"}).status_code == 400
-    assert client.post("/api/videos/999999/insights/events", json={"event_type": "view"}).status_code == 404
+    assert client.post("/api/videos/uid/no-such-video/insights/events", json={"event_type": "view"}).status_code == 404
     draft = _video(db, owner, status="PENDING")
-    assert client.post(f"/api/videos/{draft.id}/insights/events", json={"event_type": "view"}).status_code == 404
+    assert client.post(f"/api/videos/uid/{draft.video_uid}/insights/events", json={"event_type": "view"}).status_code == 404
     db.add(models.UserBlock(blocker_id=owner.id, blocked_id=other.id)); db.commit()
     client.login(other)
     assert client.post(path, json={"event_type": "view"}).status_code == 404
@@ -464,26 +465,26 @@ def test_long_video_views_count_each_play_but_not_retries_or_the_creator(client,
 def test_long_video_like_unlike_counts_and_permissions(client, db, make_user):
     owner, viewer, other = make_user("lv_like_owner"), make_user("lv_liker"), make_user("lv_liker2")
     video = _video(db, owner)
-    path = f"/api/videos/{video.id}/like"
+    path = f"/api/videos/uid/{video.video_uid}/like"
     client.login(viewer)
     for _ in range(2):                                         # liking twice keeps one like
         r = client.post(path)
-        assert r.status_code == 200 and r.json() == {"message": "Video liked", "video_id": video.id, "liked": True, "likes_count": 1}
+        assert r.status_code == 200 and r.json() == {"message": "Video liked", "video_uid": video.video_uid, "liked": True, "likes_count": 1}
     assert db.query(models.VideoLike).filter_by(video_id=video.id, user_id=viewer.id).count() == 1
     client.login(other)
     assert client.post(path).json()["likes_count"] == 2
     _same(client, db, video, owner, viewer, likes_count=2)
-    assert client.get(f"/api/videos/{video.id}").json()["is_liked"] is True
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["is_liked"] is True
     client.login(other)
     for _ in range(2):                                         # unliking twice never goes below
         r = client.delete(path)
         assert r.status_code == 200 and r.json()["liked"] is False and r.json()["likes_count"] == 1
     _same(client, db, video, owner, viewer, likes_count=1)               # (logs in as viewer again)
-    assert client.get(f"/api/videos/{video.id}").json()["is_liked"] is True       # viewer still likes it
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["is_liked"] is True       # viewer still likes it
     client.login(other)
-    assert client.get(f"/api/videos/{video.id}").json()["is_liked"] is False
-    assert client.post("/api/videos/999999/like").status_code == 404
-    assert client.delete("/api/videos/999999/like").status_code == 404
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["is_liked"] is False
+    assert client.post("/api/videos/uid/no-such-video/like").status_code == 404
+    assert client.delete("/api/videos/uid/no-such-video/like").status_code == 404
     db.add(models.UserBlock(blocker_id=owner.id, blocked_id=other.id)); db.commit()
     assert client.post(path).status_code == 404
     client.login(None)
@@ -495,17 +496,27 @@ def test_long_video_shares_count_every_recipient(client, db, make_user):
     owner, viewer, a, b = make_user("lv_share_owner"), make_user("lv_sharer"), make_user("lv_rcpt_a"), make_user("lv_rcpt_b")
     video = _video(db, owner)
     client.login(viewer)
-    body = {"content_type": "video", "content_id": video.id, "recipient_ids": [a.id]}
+    body = {"content_type": "video", "content_uid": video.video_uid, "recipient_ids": [a.id]}
     r = client.post("/api/share/internal", json=body)
     assert r.status_code == 201 and len(r.json()["shares"]) == 1, r.text
+    share = r.json()["shares"][0]
+    assert share["content_uid"] == video.video_uid and "content_id" not in share   # no numeric video id
+    assert r.json()["messages"][0]["shared_video_uid"] == video.video_uid
+    assert "shared_video_id" not in r.json()["messages"][0]
+    assert "video_id" not in r.json()["messages"][0]["shared_video"]
     _same(client, db, video, owner, viewer, share_count=1)
     assert client.post("/api/share/internal", json=body).status_code == 201                 # sharing again counts again
     assert client.post("/api/share/internal", json={**body, "recipient_ids": [a.id, b.id]}).status_code == 201
     _same(client, db, video, owner, viewer, share_count=4)
-    assert client.post("/api/share/internal", json={**body, "content_id": 999999}).status_code == 404
-    assert client.post("/api/share/internal", json={"content_type": "video", "content_id": video.id}).status_code == 400
+    assert client.post("/api/share/internal", json={**body, "content_uid": "no-such-video"}).status_code == 404
+    assert client.post("/api/share/internal", json={"content_type": "video", "content_uid": video.video_uid}).status_code == 400
+    # a numeric content_id is refused for videos, with or without a uid
+    no_ids = {"content_type": "video", "content_id": video.id, "recipient_ids": [a.id]}
+    r = client.post("/api/share/internal", json=no_ids)
+    assert r.status_code == 422 and "UID" in r.json()["message"], r.text
+    assert client.post("/api/share/internal", json={**no_ids, "content_uid": video.video_uid}).status_code == 422
     draft = _video(db, owner, status="PENDING")
-    assert client.post("/api/share/internal", json={**body, "content_id": draft.id}).status_code == 404
+    assert client.post("/api/share/internal", json={**body, "content_uid": draft.video_uid}).status_code == 404
     db.get(models.Video, video.id).allow_sharing = False; db.commit()
     assert client.post("/api/share/internal", json=body).status_code == 403
     client.login(None)
@@ -516,30 +527,30 @@ def test_long_video_shares_count_every_recipient(client, db, make_user):
 def test_long_video_save_unsave_and_is_saved(client, db, make_user):
     owner, viewer, other = make_user("lv_save_owner"), make_user("lv_saver"), make_user("lv_not_saver")
     video = _video(db, owner)
-    path = f"/api/videos/{video.id}/save"
+    path = f"/api/videos/uid/{video.video_uid}/save"
     client.login(viewer)
-    assert client.get(f"/api/videos/{video.id}").json()["is_saved"] is False
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["is_saved"] is False
     for _ in range(2):                                          # saving twice keeps one save
         r = client.post(path)
         assert r.status_code == 201 and r.json()["saved"] is True and r.json()["saves_count"] == 1
     _same(client, db, video, owner, viewer, saved_count=1)
-    assert client.get(f"/api/videos/{video.id}").json()["is_saved"] is True
-    assert next(i for i in client.get("/api/videos/feed").json()["items"] if i["id"] == video.id)["is_saved"] is True
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["is_saved"] is True
+    assert next(i for i in client.get("/api/videos/feed").json()["items"] if i["video_uid"] == video.video_uid)["is_saved"] is True
     saved = client.get("/api/videos/saved").json()["items"]
-    assert [i["id"] for i in saved] == [video.id] and saved[0]["is_saved"] is True
+    assert [i["video_uid"] for i in saved] == [video.video_uid] and saved[0]["is_saved"] is True
     client.login(other)
-    assert client.get(f"/api/videos/{video.id}").json()["is_saved"] is False
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["is_saved"] is False
     client.login(viewer)
     for _ in range(2):
         r = client.delete(path)
         assert r.status_code == 200 and r.json()["saved"] is False and r.json()["saves_count"] == 0
-    assert client.get(f"/api/videos/{video.id}").json()["is_saved"] is False
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["is_saved"] is False
     assert client.get("/api/videos/saved").json()["items"] == []
     _same(client, db, video, owner, viewer, saved_count=0)
-    assert client.post("/api/videos/999999/save").status_code == 404
-    assert client.delete("/api/videos/999999/save").status_code == 404
+    assert client.post("/api/videos/uid/no-such-video/save").status_code == 404
+    assert client.delete("/api/videos/uid/no-such-video/save").status_code == 404
     draft = _video(db, owner, status="PENDING")
-    assert client.post(f"/api/videos/{draft.id}/save").status_code == 404
+    assert client.post(f"/api/videos/uid/{draft.video_uid}/save").status_code == 404
     db.add(models.UserBlock(blocker_id=owner.id, blocked_id=other.id)); db.commit()
     client.login(other)
     assert client.post(path).status_code == 404
@@ -592,7 +603,7 @@ def test_simultaneous_like_or_save_keeps_one_row_and_does_not_500(client, db, ma
         yield _MissFirstLookup(db, model)
     app.dependency_overrides[get_db] = _racing_db
     client.login(viewer)
-    r = client.post(f"/api/videos/{video.id}/{kind}")
+    r = client.post(f"/api/videos/uid/{video.video_uid}/{kind}")
     assert r.status_code == (200 if kind == "like" else 201), r.text       # was 500 (IntegrityError)
     assert r.json()[("likes_count" if kind == "like" else "saves_count")] == 1
     assert db.query(model).filter_by(video_id=video.id).count() == 1
@@ -628,11 +639,11 @@ def test_video_likes_list_by_uid_returns_profile_fields_and_follow_state(client,
     path = f"/api/videos/uid/{video.video_uid}/likes"
     with count_queries() as few:
         body = client.get(path).json()
-    assert (body["video_uid"], body["video_id"], body["total"]) == (video.video_uid, video.id, 2)
+    assert (body["video_uid"], body["total"]) == (video.video_uid, 2) and "video_id" not in body
     by_id = {i["user_id"]: i for i in body["items"]}
     assert by_id[likers[0].id] | {"created_at": None} == {
         "user_id": likers[0].id, "username": "vl_liker0", "full_name": "Asha Rao",
-        "avatar_url": "/static/avatars/a.jpg", "is_following": True, "created_at": None}
+        "avatar_url": "/static/avatars/a.jpg", "is_following": True, "is_available": True, "created_at": None}
     assert by_id[likers[1].id]["full_name"] is None and by_id[likers[1].id]["avatar_url"] is None
     assert by_id[likers[1].id]["is_following"] is False and by_id[likers[1].id]["created_at"]
     for i in range(5):
@@ -664,24 +675,167 @@ def test_video_insights_totals_and_period_use_one_window(client, db, make_user):
                              content_id=video.id, created_at=old)])
     db.commit()
     client.login(b)                                              # recent activity through the API
-    ev = f"/api/videos/{video.id}/insights/events"
+    ev = f"/api/videos/uid/{video.video_uid}/insights/events"
     assert client.post(ev, json={"event_type": "view", "client_event_id": "p1", "watched_seconds": 4}).status_code == 201
     assert client.post(ev, json={"event_type": "view", "client_event_id": "p1"}).json()["duplicate"] is True
-    assert client.post(f"/api/videos/{video.id}/like").status_code == 200
-    assert client.post(f"/api/videos/{video.id}/save").status_code == 201
+    assert client.post(f"/api/videos/uid/{video.video_uid}/like").status_code == 200
+    assert client.post(f"/api/videos/uid/{video.video_uid}/save").status_code == 201
     assert client.post(f"/api/videos/uid/{video.video_uid}/comments", json={"content": "nice"}).status_code == 201
-    assert client.post("/api/share/internal", json={"content_type": "video", "content_id": video.id,
+    assert client.post("/api/share/internal", json={"content_type": "video", "content_uid": video.video_uid,
                                                     "recipient_ids": [a.id]}).status_code == 201
 
     client.login(owner)
-    life = client.get(f"/api/videos/{video.id}/insights").json()
+    life = client.get(f"/api/videos/uid/{video.video_uid}/insights").json()
     assert (life["views"], life["reach"]) == (2, 2)              # the retried play counted once
     assert life["engagement"] | {"reposts": None} == {"likes": 2, "comments": 1, "shares": 2, "saves": 2, "reposts": None}
-    week = client.get(f"/api/videos/{video.id}/insights", params={"period": "7d"}).json()
+    week = client.get(f"/api/videos/uid/{video.video_uid}/insights", params={"period": "7d"}).json()
     assert (week["views"], week["reach"]) == (1, 1)
     # was: likes 2, shares 2, saves 2 (lifetime) next to 7-day views
     assert week["engagement"] | {"reposts": None} == {"likes": 1, "comments": 1, "shares": 1, "saves": 1, "reposts": None}
-    assert client.get(f"/api/videos/{video.id}/insights/views").json()["total_views"] == 2
-    assert client.get(f"/api/videos/{video.id}").json()["views_count"] == 2   # same number on the video
+    assert client.get(f"/api/videos/uid/{video.video_uid}/insights/views").json()["total_views"] == 2
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["views_count"] == 2   # same number on the video
     client.login(a)
-    assert client.get(f"/api/videos/{video.id}/insights").status_code == 403
+    assert client.get(f"/api/videos/uid/{video.video_uid}/insights").status_code == 403
+
+
+# ------------------------------------------------------------------ UID-only long-video APIs (29 Dec)
+
+OLD_NUMERIC = [
+    ("GET", "/api/videos/{id}"), ("PUT", "/api/videos/{id}"), ("PATCH", "/api/videos/{id}"),
+    ("DELETE", "/api/videos/{id}"), ("PUT", "/api/videos/{id}/media"), ("PUT", "/api/videos/{id}/thumbnail"),
+    ("GET", "/api/videos/{id}/audience-options"), ("POST", "/api/videos/{id}/like"),
+    ("DELETE", "/api/videos/{id}/like"), ("GET", "/api/videos/{id}/likes"), ("POST", "/api/videos/{id}/save"),
+    ("DELETE", "/api/videos/{id}/save"), ("GET", "/api/videos/{id}/tags"), ("POST", "/api/videos/{id}/tags"),
+    ("DELETE", "/api/videos/{id}/tags/1"), ("POST", "/api/videos/{id}/insights/events"),
+    ("GET", "/api/videos/{id}/insights"), ("GET", "/api/videos/{id}/insights/views"),
+    ("GET", "/api/videos/{id}/insights/engagement"), ("GET", "/api/videos/{id}/insights/reach"),
+    ("GET", "/api/videos/{id}/insights/interactions"), ("GET", "/api/videos/{id}/insights/timeline"),
+    ("GET", "/api/videos/{id}/insights/impact-rates"), ("GET", "/api/videos/{id}/insights/retention"),
+    ("GET", "/api/videos/{id}/insights/sources"), ("GET", "/api/videos/{id}/audience"),
+    ("GET", "/api/videos/{id}/audience/viewers"), ("GET", "/api/videos/{id}/audience/age"),
+    ("GET", "/api/videos/{id}/audience/countries"), ("GET", "/api/videos/{id}/audience/gender"),
+    ("GET", "/api/videos/{id}/qualities"), ("POST", "/api/videos/{id}/playback/skip"),
+    ("GET", "/api/share/videos/{id}/link"), ("GET", "/v/{id}"),
+]
+
+
+@pytest.mark.parametrize("method, path", OLD_NUMERIC)
+def test_old_numeric_long_video_endpoints_are_not_accepted(client, db, make_user, method, path):
+    owner, fan = make_user("num_owner"), make_user("num_fan")
+    video = _video(db, owner)
+    likes_before = db.query(models.VideoLike).count()
+    for who in (owner, fan, None):
+        client.login(who)
+        r = client.request(method, path.format(id=video.id), json={"event_type": "view", "user_id": fan.id,
+                                                                    "current_position_seconds": 1})
+        assert r.status_code in (404, 405), (who, r.status_code, r.text)
+    db.expire_all()
+    assert db.get(models.Video, video.id) is not None                 # nothing deleted / changed
+    assert db.query(models.VideoLike).count() == likes_before
+
+
+UID_ROUTES = [("GET", ""), ("PATCH", ""), ("DELETE", ""), ("POST", "/like"), ("DELETE", "/like"), ("GET", "/likes"),
+              ("POST", "/save"), ("DELETE", "/save"), ("POST", "/insights/events"), ("GET", "/insights"),
+              ("GET", "/tags"), ("GET", "/qualities"), ("GET", "/comments"), ("GET", "/audience-options")]
+
+
+@pytest.mark.parametrize("method, suffix", UID_ROUTES)
+def test_uid_routes_reject_unknown_numeric_and_missing_uids_and_need_a_token(client, db, make_user, method, suffix):
+    owner, fan = make_user("uidr_owner"), make_user("uidr_fan")
+    video = _video(db, owner)
+    body = {"event_type": "view"}
+    client.login(fan)
+    for bad, expected in (("no-such-video", 404), (str(video.id), 422), ("0", 422)):   # a numeric id is never a UID
+        r = client.request(method, f"/api/videos/uid/{bad}{suffix}", json=body)
+        assert r.status_code == expected, (bad, r.status_code, r.text)
+    r = client.request(method, f"/api/videos/uid/{suffix}", json=body)   # missing uid
+    assert r.status_code in (404, 405)
+    if suffix not in ("/qualities", "/comments"):             # both are public for public videos
+        client.login(None)
+        assert client.request(method, f"/api/videos/uid/{video.video_uid}{suffix}", json=body).status_code == 401
+
+
+def _numeric_refs(obj, video_id, path="$"):
+    """Every place a response still names the long video by its numeric id."""
+    found = []
+    if isinstance(obj, dict):
+        ctype = obj.get("content_type") or obj.get("target_type") or obj.get("type")
+        for k, v in obj.items():
+            here = f"{path}.{k}"
+            if k in ("video_id", "shared_video_id", "source_video_id") and v is not None:
+                found.append(here)
+            elif k in ("id", "record_id", "content_id", "target_id") and v == video_id and (
+                    "video_uid" in obj or str(ctype).endswith("video")):
+                found.append(here)
+            found += _numeric_refs(v, video_id, here)
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            found += _numeric_refs(v, video_id, f"{path}[{i}]")
+    return found
+
+
+def test_long_video_responses_never_expose_the_numeric_id(client, db, make_user, follow):
+    owner, fan, friend = make_user("leak_owner"), make_user("leak_fan"), make_user("leak_friend")
+    for _ in range(3):                      # make the id differ from every other id in the test
+        _video(db, make_user(f"pad{_}"))
+    video = _video(db, owner)
+    uid = video.video_uid
+    follow(fan, owner)
+    client.login(fan)
+    responses = [
+        client.post(f"/api/videos/uid/{uid}/like"), client.post(f"/api/videos/uid/{uid}/save"),
+        client.post(f"/api/videos/uid/{uid}/comments", json={"content": f"hi @{owner.username}"}),
+        client.post(f"/api/videos/uid/{uid}/insights/events", json={"event_type": "view"}),
+        client.post("/api/share/internal", json={"content_type": "video", "content_uid": uid, "recipient_ids": [friend.id]}),
+        client.get(f"/api/share/videos/uid/{uid}/link"),
+        client.post("/api/saved", json={"target_type": "video", "target_uid": uid}),
+        client.post(f"/api/analytics/content/video/{uid}/interactions", json={"event_type": "view"}),
+    ]
+    for path in (f"/api/videos/uid/{uid}", "/api/videos/feed", "/api/videos", "/api/videos/home",
+                 "/api/videos/trending", "/api/videos/saved", f"/api/videos/uid/{uid}/likes",
+                 f"/api/videos/uid/{uid}/comments", f"/api/videos/uid/{uid}/qualities", f"/api/videos/uid/{uid}/tags",
+                 "/api/saved", "/api/saved?category=videos", "/api/users/me/interactions"):
+        responses.append(client.get(path))
+    client.login(owner)
+    responses.append(client.post(f"/api/videos/uid/{uid}/tags", json={"user_id": fan.id}))
+    for path in ("/api/videos/mine", f"/api/videos/uid/{uid}/insights", f"/api/videos/uid/{uid}/insights/views",
+                 f"/api/videos/uid/{uid}/audience/viewers", "/api/notifications", "/api/analytics/content",
+                 f"/api/analytics/content/video/{uid}/interactions", f"/api/videos/uid/{uid}/audience-options"):
+        responses.append(client.get(path))
+    client.login(fan)                                          # tagged by the owner: a video notification
+    responses.append(client.get("/api/notifications"))
+    conv_id = responses[4].json()["messages"][0]["conversation_id"]    # the chat card the share created
+    responses.append(client.get(f"/api/chat/conversations/{conv_id}/messages"))
+    assert "shared_video_uid" in responses[-1].text
+    for r in responses:
+        assert r.status_code < 400, (r.request.url, r.status_code, r.text)
+        assert _numeric_refs(r.json(), video.id) == [], (str(r.request.url), _numeric_refs(r.json(), video.id))
+    notes = responses[-2].json()["items"]
+    video_notes = [n for n in notes if n["target_type"] == "video"]
+    assert video_notes and all(n["target_uid"] == uid and "target_id" not in n for n in video_notes)
+
+
+def test_uid_counts_for_views_likes_saves_and_shares(client, db, make_user):
+    owner, a, b = make_user("cnt_owner"), make_user("cnt_a"), make_user("cnt_b")
+    video = _video(db, owner)
+    uid = video.video_uid
+    detail = lambda: client.get(f"/api/videos/uid/{uid}").json()  # noqa: E731
+    for who in (a, b, a):
+        client.login(who)
+        assert client.post(f"/api/videos/uid/{uid}/insights/events", json={"event_type": "view"}).status_code == 201
+        assert client.post(f"/api/videos/uid/{uid}/like").json()["video_uid"] == uid
+        assert client.post(f"/api/videos/uid/{uid}/save").json()["video_uid"] == uid
+    client.login(b)
+    d = detail()
+    assert (d["views_count"], d["likes_count"], d["saved_count"]) == (3, 2, 2)
+    assert db.query(models.VideoLike).filter_by(video_id=video.id).count() == 2
+    for _ in range(2):
+        r = client.delete(f"/api/videos/uid/{uid}/like")
+        assert r.json() == {"message": "Video unliked", "video_uid": uid, "liked": False, "likes_count": 1}
+        r = client.delete(f"/api/videos/uid/{uid}/save")
+        assert r.json()["saves_count"] == 1 and r.json()["video_uid"] == uid and "video_id" not in r.json()
+    assert client.post("/api/share/internal", json={"content_type": "video", "content_uid": uid,
+                                                    "recipient_ids": [a.id]}).status_code == 201
+    d = detail()
+    assert (d["views_count"], d["likes_count"], d["saved_count"], d["share_count"]) == (3, 1, 1, 1)
+    assert d["is_liked"] is False and d["is_saved"] is False and "id" not in d

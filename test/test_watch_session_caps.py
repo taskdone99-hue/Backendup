@@ -18,6 +18,7 @@ mounts the real watch_routes/monetization_routes routers on a private
 app + private in-memory SQLite database.
 """
 
+import uuid
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -115,13 +116,22 @@ def _make_user(username: str) -> int:
 
 def _make_reel(user_id: int) -> int:
     db = TestSessionLocal()
-    r = models.Reel(user_id=user_id, video_url="/static/reels/x.mp4")
+    r = models.Reel(user_id=user_id, video_url="/static/reels/x.mp4", video_uid=str(uuid.uuid4()))
     db.add(r)
     db.commit()
     db.refresh(r)
     rid = r.id
     db.close()
     return rid
+
+
+def _reel_uid(reel_id: int) -> str:
+    """Reels are watched by UID."""
+    db = TestSessionLocal()
+    try:
+        return db.get(models.Reel, reel_id).video_uid
+    finally:
+        db.close()
 
 
 def _backdate_active_session(user_id: int, hours_ago: float) -> None:
@@ -154,12 +164,12 @@ def test_stale_abandoned_session_does_not_inflate_watch_time():
     # User starts watching reel_a, then the app is killed — no /watch/end
     # ever arrives. Backdate it to simulate that session having been open
     # for ~26 hours (matches the reported ~92,985-second bug exactly).
-    client.post("/api/watch/start", headers=_auth_headers(uid), json={"reel_id": reel_a})
+    client.post("/api/watch/start", headers=_auth_headers(uid), json={"reel_uid": _reel_uid(reel_a)})
     _backdate_active_session(uid, hours_ago=25.83)
 
     # Next time the user opens the app, they start watching reel_b — this
     # auto-closes the stale reel_a session using "now".
-    resp = client.post("/api/watch/start", headers=_auth_headers(uid), json={"reel_id": reel_b})
+    resp = client.post("/api/watch/start", headers=_auth_headers(uid), json={"reel_uid": _reel_uid(reel_b)})
     assert resp.status_code == 201
 
     db = TestSessionLocal()
@@ -185,7 +195,7 @@ def test_normal_session_within_range_still_counts():
     viewer = _make_user("watchcap_u2_viewer")
     reel = _make_reel(owner)
 
-    start = client.post("/api/watch/start", headers=_auth_headers(viewer), json={"reel_id": reel}).json()
+    start = client.post("/api/watch/start", headers=_auth_headers(viewer), json={"reel_uid": _reel_uid(reel)}).json()
     _backdate_active_session(viewer, hours_ago=30 / 3600)  # 30 seconds ago — a real, brief watch
     end = client.post(
         "/api/watch/end", headers=_auth_headers(viewer), json={"session_id": start["session_id"]}
@@ -209,7 +219,7 @@ def test_normal_session_within_range_still_counts():
 def test_session_right_at_the_cap_boundary_is_valid():
     uid = _make_user("watchcap_u3")
     reel = _make_reel(uid)
-    start = client.post("/api/watch/start", headers=_auth_headers(uid), json={"reel_id": reel}).json()
+    start = client.post("/api/watch/start", headers=_auth_headers(uid), json={"reel_uid": _reel_uid(reel)}).json()
     _backdate_active_session(uid, hours_ago=MAX_VALID_WATCH_SECONDS / 3600)
     client.post("/api/watch/end", headers=_auth_headers(uid), json={"session_id": start["session_id"]})
 
@@ -222,7 +232,7 @@ def test_session_right_at_the_cap_boundary_is_valid():
 def test_session_one_second_past_the_cap_is_invalid():
     uid = _make_user("watchcap_u4")
     reel = _make_reel(uid)
-    start = client.post("/api/watch/start", headers=_auth_headers(uid), json={"reel_id": reel}).json()
+    start = client.post("/api/watch/start", headers=_auth_headers(uid), json={"reel_uid": _reel_uid(reel)}).json()
     _backdate_active_session(uid, hours_ago=(MAX_VALID_WATCH_SECONDS + 1) / 3600)
     client.post("/api/watch/end", headers=_auth_headers(uid), json={"session_id": start["session_id"]})
 

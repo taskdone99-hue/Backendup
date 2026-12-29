@@ -40,7 +40,7 @@ def test_reel_detail_includes_collaborator_after_accept(client, db, make_user, m
     client.login(owner)
     request_id = client.post(
         "/api/creator-collaborations",
-        json={"partner_user_id": collaborator.id, "reel_id": reel.id},
+        json={"partner_user_id": collaborator.id, "reel_uid": reel.video_uid},
     ).json()["id"]
 
     client.login(collaborator)
@@ -94,7 +94,7 @@ def test_reel_share_link(client, make_user, make_reel):
     response = client.get(f"/api/share/reels/uid/{reel.video_uid}/link")
     assert response.status_code == 200, response.text
     body = response.json()
-    assert body["reel_id"] == reel.id
+    assert body["reel_uid"] == reel.video_uid
     # the link opens the public page by UID (reels are UID-only since 23 Dec)
     assert body["url"].endswith(f"/r/{reel.video_uid}")
 
@@ -108,7 +108,7 @@ def test_user_reels_endpoint_includes_accepted_collab_reels(client, db, make_use
     client.login(owner)
     request_id = client.post(
         "/api/creator-collaborations",
-        json={"partner_user_id": collaborator.id, "reel_id": reel.id},
+        json={"partner_user_id": collaborator.id, "reel_uid": reel.video_uid},
     ).json()["id"]
 
     client.login(collaborator)

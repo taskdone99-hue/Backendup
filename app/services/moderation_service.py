@@ -38,7 +38,7 @@ def validate_report_target(db: Session, target_type: models.ReportTargetType, ta
     if get_report_target(db, target_type, target_id) is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"{target_type.value.capitalize()} {target_id} not found",
+            detail=f"{target_type.value.capitalize()} not found",
         )
 
 

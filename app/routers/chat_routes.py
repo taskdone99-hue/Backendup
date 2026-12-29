@@ -21,7 +21,7 @@ from app.services.privacy_service import is_blocked, is_conversation_muted, is_r
 from app.services.media_service import save_upload_file
 from app.routers.content_routes import _require_author_visible
 from app.services.video_settings_service import require_reel_viewable, viewer_can_view
-from app.services import chat_attachment_service, chat_option_service
+from app.services import chat_attachment_service, chat_option_service, engagement
 from app.services import chat_read_service, chat_streak_service, privacy_service
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -153,9 +153,10 @@ def _build_shared_reel_out(
     viewer (public accounts only)."""
     reel = db.query(models.Reel).filter(models.Reel.id == reel_id).first()
     if reel is None or not _reel_visible_to(db, reel, viewer_id):
-        return schemas.SharedReelOut(reel_id=reel_id, is_available=False)
+        # Deleted -> no reference at all; hidden -> the UID only, no details.
+        return schemas.SharedReelOut(reel_uid=reel.video_uid if reel else None, is_available=False)
     return schemas.SharedReelOut(
-        reel_id=reel.id,
+        reel_uid=reel.video_uid,
         is_available=True,
         video_url=reel.video_url,
         thumbnail_url=reel.thumbnail_url,
@@ -300,7 +301,7 @@ def _to_message_out(
         out.shared_story = None
         out.shared_story_id = None
         out.shared_reel = None
-        out.shared_reel_id = None
+        out.shared_reel_uid = None
         out.shared_post = None
         out.shared_post_id = None
         out.shared_video = None
@@ -310,6 +311,7 @@ def _to_message_out(
         out.poll = None
     elif message.shared_reel_id is not None:
         out.shared_reel = _build_shared_reel_out(db, message.shared_reel_id, viewer_id)
+        out.shared_reel_uid = out.shared_reel.reel_uid
     elif message.shared_post_id is not None:
         out.shared_post = _build_shared_post_out(db, message.shared_post_id, viewer_id)
     elif getattr(message, "shared_video_id", None) is not None:
@@ -2062,12 +2064,20 @@ async def send_message(
         )
         if not can_use:
             raise HTTPException(status_code=404, detail="Sticker not found")
-    if payload.shared_reel_id is not None:
-        # Share a reel as a card (optionally with a note in `content`).
-        _get_shareable_reel_or_404(db, payload.shared_reel_id, current_user.id)
-    elif payload.shared_post_id is not None:
-        # Share a post as a card (optionally with a note in `content`).
-        _get_shareable_post_or_404(db, payload.shared_post_id, current_user.id)
+    shared_id = None
+    if payload.target_type is not None:
+        # Share a post / reel / long video as a card (optionally with a note
+        # in `content`).
+        shared_id = engagement.resolve_public_id(db, payload.target_type, payload.target_id)
+        if payload.target_type == "reel":
+            _get_shareable_reel_or_404(db, shared_id, current_user.id)
+        elif payload.target_type == "post":
+            _get_shareable_post_or_404(db, shared_id, current_user.id)
+        else:
+            from app.routers.share_routes import _require_video_shareable
+            video = db.get(models.Video, shared_id)
+            _require_author_visible(db, video.user, current_user.id)
+            _require_video_shareable(db, video, current_user.id)
 
     message = models.Message(
         conversation_id=conversation_id,
@@ -2076,15 +2086,12 @@ async def send_message(
         message_type=payload.message_type,
         sticker_id=payload.sticker_id if payload.message_type == "sticker" else None,
         reply_to_message_id=reply_to_id,
-        shared_reel_id=payload.shared_reel_id,
-        shared_post_id=payload.shared_post_id,
+        shared_reel_id=shared_id if payload.target_type == "reel" else None,
+        shared_post_id=shared_id if payload.target_type == "post" else None,
+        shared_video_id=shared_id if payload.target_type == "video" else None,
         expires_at=_message_expiry(db, conversation_id),
     )
-    default_preview = (
-        "Sent a reel" if payload.shared_reel_id is not None
-        else "Sent a post" if payload.shared_post_id is not None
-        else ""
-    )
+    default_preview = f"Sent a {payload.target_type}" if payload.target_type is not None else ""
     text = payload.content or ("Sent a sticker" if payload.message_type == "sticker" else default_preview)
     preview = text if len(text) <= 80 else text[:77] + "..."
     message_out = await _create_and_dispatch_message(

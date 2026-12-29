@@ -31,6 +31,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import models
+from app.services import engagement
 from app.services.media_service import (
     STATIC_ROOT,
     _local_path_from_url,
@@ -270,7 +271,10 @@ def generate_variants(
             ).first()
             if row is None or row.status != "processing" or row.source_url != source_url:
                 continue
-            rel_dir = f"variants/{content_type}s/{content_id}"
+            # The folder is part of the public media URL, so it is named by
+            # the reel's / video's UID, never its numeric id.
+            uid = engagement.public_id(db, content_type, content_id) or "deleted"
+            rel_dir = f"variants/{content_type}s/{uid}"
             out_dir = STATIC_ROOT / rel_dir
             out_dir.mkdir(parents=True, exist_ok=True)
             filename = f"{quality}_{uuid.uuid4().hex[:12]}.mp4"

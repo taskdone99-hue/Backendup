@@ -374,10 +374,10 @@ def test_decline_pending_tag_removes_it(client, db, make_user, make_reel, set_ta
     client.post(f"/api/reels/uid/{reel.video_uid}/tags", json=tag_body(friend))
 
     client.login(friend)
-    assert client.post(f"/api/tags/reel/{reel.id}/decline").status_code == 200
+    assert client.post(f"/api/tags/reel/{reel.video_uid}/decline").status_code == 200
     assert tag_count(db, models.ReelTag) == 0
     assert client.get("/api/tags/pending").json()["total"] == 0
-    assert client.post(f"/api/tags/reel/{reel.id}/decline").status_code == 404
+    assert client.post(f"/api/tags/reel/{reel.video_uid}/decline").status_code == 404
 
 
 def test_owner_tagging_themselves_skips_approval(client, make_user, make_post, set_tag_settings):
@@ -486,7 +486,7 @@ def test_tagged_feed_mixes_posts_and_reels_newest_first(
     assert body["total"] == 3
     assert [i["content_type"] for i in body["items"]] == ["post", "reel", "post"]
     assert body["items"][0]["post"]["caption"] == "new" and body["items"][0]["reel"] is None
-    assert body["items"][1]["reel"]["id"] == r1.id
+    assert body["items"][1]["reel"]["video_uid"] == r1.video_uid
 
     page = client.get(f"/api/users/{me.id}/tagged", params={"limit": 1, "offset": 1}).json()
     assert page["total"] == 3 and [i["content_type"] for i in page["items"]] == ["reel"]
@@ -698,7 +698,7 @@ def test_create_reel_with_tags_tags_and_notifies(client, db, make_user, upload_r
     assert body["tags_count"] == 2
     assert {t["username"] for t in body["tags"]} == {"a", "b"}
     assert len(notifs(db, a, models.NotificationType.tag)) == 1
-    assert notifs(db, b, models.NotificationType.tag)[0].target_id == body["id"]
+    assert notifs(db, b, models.NotificationType.tag)[0].target_id == db.query(models.Reel).filter_by(video_uid=body["video_uid"]).one().id
 
 
 def test_create_reel_without_tags_unchanged(client, make_user, upload_reel):
@@ -754,12 +754,12 @@ def test_pending_video_tag_listed_once_and_review_actions(client, db, make_user)
     db.add(models.VideoTag(video_id=video.id, user_id=me.id, is_approved=False)); db.commit()
     pending = client.get("/api/tags/pending").json()
     assert pending["total"] == 1 and [i["content_type"] for i in pending["items"]] == ["video"]   # was listed twice
-    assert client.post(f"/api/tags/video/{video.id}/approve").status_code == 200
+    assert client.post(f"/api/tags/video/{video.video_uid}/approve").status_code == 200
     assert client.get("/api/tags/pending").json()["total"] == 0
-    assert client.post(f"/api/tags/video/{video.id}/hide").status_code == 200
-    assert client.delete(f"/api/tags/video/{video.id}/hide").status_code == 200
-    assert client.post(f"/api/tags/video/{video.id}/decline").status_code == 200
-    assert client.post(f"/api/tags/video/{video.id}/approve").status_code == 404
+    assert client.post(f"/api/tags/video/{video.video_uid}/hide").status_code == 200
+    assert client.delete(f"/api/tags/video/{video.video_uid}/hide").status_code == 200
+    assert client.post(f"/api/tags/video/{video.video_uid}/decline").status_code == 200
+    assert client.post(f"/api/tags/video/{video.video_uid}/approve").status_code == 404
     assert client.post(f"/api/tags/podcast/{video.id}/approve").status_code == 400
 
 
@@ -861,15 +861,15 @@ def test_long_video_update_tags_following_pending_and_hidden(client, db, strict)
     assert r.status_code == 200 and r.json()["tag_user_ids"] == [friend.id]      # owner sees the pending tag
     assert db.query(models.VideoTag).filter_by(video_id=video.id, user_id=friend.id).one().is_approved is False
     client.login(strict["viewer"])
-    assert client.get(f"/api/videos/{video.id}").json()["tag_user_ids"] == []      # hidden from the public
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["tag_user_ids"] == []      # hidden from the public
     client.login(friend)
-    assert client.get(f"/api/videos/{video.id}").json()["tag_user_ids"] == [friend.id]   # tagged user sees it
-    assert client.post(f"/api/tags/video/{video.id}/approve").status_code == 200
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["tag_user_ids"] == [friend.id]   # tagged user sees it
+    assert client.post(f"/api/tags/video/{video.video_uid}/approve").status_code == 200
     client.login(strict["viewer"])
-    assert client.get(f"/api/videos/{video.id}").json()["tag_user_ids"] == [friend.id]
+    assert client.get(f"/api/videos/uid/{video.video_uid}").json()["tag_user_ids"] == [friend.id]
     client.login(strict["ok"])                                                   # numeric route, full replace
-    assert client.put(f"/api/videos/{video.id}", json={"tag_user_ids": []}).json()["tag_user_ids"] == []
-    assert client.put(f"/api/videos/{video.id}", json={"tag_user_ids": [999999]}).status_code == 404
+    assert client.put(f"/api/videos/uid/{video.video_uid}", json={"tag_user_ids": []}).json()["tag_user_ids"] == []
+    assert client.put(f"/api/videos/uid/{video.video_uid}", json={"tag_user_ids": [999999]}).status_code == 404
 
 
 def test_long_video_create_rejects_unauthorized_tags_before_saving(client, db, strict, tmp_path, monkeypatch):
@@ -889,7 +889,7 @@ def test_long_video_create_rejects_unauthorized_tags_before_saving(client, db, s
     r = client.post("/api/videos", headers=ASYNC, data={"title": "t", "tag_user_ids": f"[{strict['friend'].id}]"},
                     files={"file": ("v.mp4", clip, "video/mp4")})
     assert r.status_code == 202, r.text
-    vid = r.json()["record_id"]
+    vid = db.query(models.Video.id).filter_by(video_uid=r.json()["content_uid"]).scalar()   # UID-only API
     assert db.query(models.VideoTag).filter_by(video_id=vid, user_id=strict["friend"].id).one().is_approved is False
     assert len(notifs(db, strict["friend"], models.NotificationType.tag_request)) == 1
 

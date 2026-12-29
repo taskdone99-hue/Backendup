@@ -32,14 +32,14 @@ def test_location_reels_public_and_respects_visibility(client, db, make_user, ma
     db.add(models.UserBlock(blocker_id=public_owner.id, blocked_id=blocked.id))
     db.commit()
 
-    ids = lambda: [i["id"] for i in client.get(f"/api/locations/{place.id}/reels").json()["items"]]  # noqa: E731
+    ids = lambda: [i["video_uid"] for i in client.get(f"/api/locations/{place.id}/reels").json()["items"]]  # noqa: E731
 
     client.login(None)  # logged out: public accounts' public reels only
-    assert ids() == [shown.id]
+    assert ids() == [shown.video_uid]
     client.login(fan)  # follower of the private account
-    assert sorted(ids()) == sorted([shown.id, private_account_reel.id])
+    assert sorted(ids()) == sorted([shown.video_uid, private_account_reel.video_uid])
     client.login(public_owner)  # owner sees own private reel
-    assert sorted(ids()) == sorted([shown.id, hidden_visibility.id])
+    assert sorted(ids()) == sorted([shown.video_uid, hidden_visibility.video_uid])
     client.login(blocked)  # blocked by the author
     assert ids() == []
 

@@ -12,7 +12,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.routers.comment_routes import _enforce_owner_comment_settings
 from app.services.media_service import delete_media_file, save_upload_file
-from app.services import comment_automation_service
+from app.services import comment_automation_service, engagement
 from app.services.privacy_service import filter_visible_comments, is_blocked
 
 router = APIRouter(tags=["Video Engagement", "Content Interactions"])
@@ -364,23 +364,35 @@ def unlike_video(video_id: int, db: Session, user: models.User):
     return {"message": "Video unliked", "video_uid": video.video_uid, "liked": False, "likes_count": count}
 
 def _content(db: Session, content_type: str, content_id: str):
-    """Posts and reels here take their numeric id; a long video takes its
-    video_uid (long videos never expose numeric ids)."""
-    if content_type == "video":
-        row = db.query(models.Video).filter_by(video_uid=content_id).first()
-    else:
-        row = db.query({"post": models.Post, "reel": models.Reel}[content_type]).filter_by(
-            id=int(content_id)).first() if content_id.isdigit() else None
+    """A post by its numeric id, a reel or long video by its UID."""
+    model = {"post": models.Post, "reel": models.Reel, "video": models.Video}[content_type]
+    row = db.get(model, engagement.resolve_public_id(db, content_type, content_id))
     if row is None: raise HTTPException(404, f"{content_type.title()} not found")
     return row
 
 
+def _require_openable(db: Session, content_type: str, row, viewer_id: int) -> None:
+    """Events are only taken for content the viewer can open (they were
+    accepted for private and blocked content too)."""
+    from app.routers.chat_routes import _video_visible_to
+    from app.services.remix_rules import require_author_visible
+    from app.services.video_settings_service import require_reel_viewable
+    if content_type == "video":
+        if not _video_visible_to(db, row, viewer_id):
+            raise HTTPException(404, "Video not found")
+        return
+    require_author_visible(db, row.user, viewer_id)
+    if content_type == "reel":
+        require_reel_viewable(db, row, viewer_id)
+
+
 def _content_ref(content_type: str, row) -> dict:
-    return {"content_uid": row.video_uid} if content_type == "video" else {"content_id": row.id}
+    return {"content_id": row.id} if content_type == "post" else {"content_uid": row.video_uid}
 
 @router.post("/api/analytics/content/{content_type}/{content_id}/interactions", status_code=201)
 def record_interaction(content_type: Literal["post", "reel", "video"], content_id: str, payload: InteractionIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     content = _content(db, content_type, content_id)
+    _require_openable(db, content_type, content, user.id)
     row = models.ContentInteractionEvent(content_type=content_type, content_id=content.id, owner_id=content.user_id, actor_id=user.id, event_type=payload.event_type, watched_seconds=payload.watched_seconds)
     db.add(row); db.commit(); db.refresh(row)
     return {"id": row.id, "content_type": content_type, **_content_ref(content_type, content), "event_type": row.event_type, "watched_seconds": row.watched_seconds, "created_at": row.created_at}

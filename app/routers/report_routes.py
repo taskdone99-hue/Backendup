@@ -16,7 +16,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app import models, schemas
 from app.auth import get_current_user, get_current_admin_user
-from app.services import moderation_service
+from app.services import engagement, moderation_service
 
 router = APIRouter(prefix="/api/reports", tags=["reports"])
 admin_router = APIRouter(prefix="/api/admin/reports", tags=["admin"])
@@ -147,15 +147,27 @@ def get_report_reasons(
     }
 
 
+def _report_outs(db: Session, rows, schema=schemas.ReportOut) -> list:
+    """Reports with a reel named by its UID (one query for the page)."""
+    refs = engagement.public_ids(db, [(r.target_type, r.target_id) for r in rows])
+    outs = []
+    for row in rows:
+        out = schema.model_validate(row)
+        out.target_id = refs[(row.target_type.value, row.target_id)]
+        outs.append(out)
+    return outs
+
+
 @router.post("", response_model=schemas.ReportOut, status_code=status.HTTP_201_CREATED)
 def create_report(
     payload: schemas.ReportCreate,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    moderation_service.validate_report_target(db, payload.target_type, payload.target_id)
+    target_id = engagement.resolve_public_id(db, payload.target_type, payload.target_id)
+    moderation_service.validate_report_target(db, payload.target_type, target_id)
 
-    if payload.target_type == models.ReportTargetType.user and payload.target_id == current_user.id:
+    if payload.target_type == models.ReportTargetType.user and target_id == current_user.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="You can't report yourself")
 
     # Not unique-constrained: the same person reporting the same target
@@ -168,26 +180,26 @@ def create_report(
         .filter(
             models.Report.reporter_id == current_user.id,
             models.Report.target_type == payload.target_type,
-            models.Report.target_id == payload.target_id,
+            models.Report.target_id == target_id,
             models.Report.reason == payload.reason,
             models.Report.status.in_([models.ReportStatus.pending, models.ReportStatus.reviewing]),
         )
         .first()
     )
     if existing is not None:
-        return schemas.ReportOut.model_validate(existing)
+        return _report_outs(db, [existing], schemas.ReportOut)[0]
 
     report = models.Report(
         reporter_id=current_user.id,
         target_type=payload.target_type,
-        target_id=payload.target_id,
+        target_id=target_id,
         reason=payload.reason,
         description=payload.description,
     )
     db.add(report)
     db.commit()
     db.refresh(report)
-    return schemas.ReportOut.model_validate(report)
+    return _report_outs(db, [report], schemas.ReportOut)[0]
 
 
 @router.get("/mine", response_model=schemas.PaginatedReportsResponse)
@@ -204,7 +216,7 @@ def get_my_reports(
 
     total = query.count()
     reports = query.order_by(models.Report.created_at.desc()).offset(offset).limit(limit).all()
-    items = [schemas.ReportOut.model_validate(r) for r in reports]
+    items = _report_outs(db, reports, schemas.ReportOut)
     return schemas.PaginatedReportsResponse(total=total, limit=limit, offset=offset, items=items)
 
 
@@ -215,7 +227,7 @@ def get_my_report(
     current_user: models.User = Depends(get_current_user),
 ):
     report = _get_own_report_or_404(db, report_id, current_user)
-    return schemas.ReportOut.model_validate(report)
+    return _report_outs(db, [report], schemas.ReportOut)[0]
 
 
 # ==========================================================================
@@ -242,7 +254,7 @@ def admin_list_reports(
 
     total = query.count()
     reports = query.order_by(models.Report.created_at.desc()).offset(offset).limit(limit).all()
-    items = [schemas.AdminReportOut.model_validate(r) for r in reports]
+    items = _report_outs(db, reports, schemas.AdminReportOut)
     return schemas.PaginatedAdminReportsResponse(total=total, limit=limit, offset=offset, items=items)
 
 
@@ -255,7 +267,7 @@ def admin_get_report(
     report = db.query(models.Report).filter(models.Report.id == report_id).first()
     if report is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Report not found")
-    return schemas.AdminReportOut.model_validate(report)
+    return _report_outs(db, [report], schemas.AdminReportOut)[0]
 
 
 @admin_router.put("/{report_id}", response_model=schemas.AdminReportOut)
@@ -277,4 +289,4 @@ async def admin_update_report(
 
     db.commit()
     db.refresh(report)
-    return schemas.AdminReportOut.model_validate(report)
+    return _report_outs(db, [report], schemas.AdminReportOut)[0]

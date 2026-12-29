@@ -224,6 +224,9 @@ def _to_reel_detail(
     if reel.audio_id and reel.audio is not None:
         detail.audio = schemas.AudioOut.model_validate(reel.audio)
         detail.audio_source = reel.audio.audio_source
+    if reel.remixed_from_id is not None:
+        original = db.get(models.Reel, reel.remixed_from_id)
+        detail.remixed_from_uid = original.video_uid if original is not None else None
     detail.remix_of = _remix_original_out(db, reel, viewer_id)
     return detail
 
@@ -242,7 +245,7 @@ def _remix_original_out(db: Session, reel: models.Reel, viewer_id: int | None):
     except HTTPException:
         return None
     return schemas.RemixOriginalOut(
-        id=original.id, video_uid=original.video_uid, title=original.title, caption=original.caption,
+        video_uid=original.video_uid, title=original.title, caption=original.caption,
         thumbnail_url=original.thumbnail_url, user=schemas.UserSummaryOut.model_validate(original.user))
 
 
@@ -919,6 +922,8 @@ def delete_post(
         models.Like.target_type == models.LikeTargetType.post,
         models.Like.target_id == post_id,
     ).delete(synchronize_session=False)
+    # Out of everyone's saved lists and collections, as for a deleted reel.
+    engagement.drop_saved_rows(db, models.SavedItemType.post, post_id)
     # Audio.source_post_id is a nullable FK to posts (no cascade): keep the
     # sound, drop the reference — same as Audio.source_reel_id in delete_reel.
     db.query(models.Audio).filter(models.Audio.source_post_id == post_id).update(
@@ -936,37 +941,15 @@ def delete_post(
 def _save_target(
     db: Session, user_id: int, target_type: models.SavedItemType, target_id: int
 ) -> None:
-    existing = (
-        db.query(models.SavedItem)
-        .filter(
-            models.SavedItem.user_id == user_id,
-            models.SavedItem.target_type == target_type,
-            models.SavedItem.target_id == target_id,
-        )
-        .first()
-    )
-    if existing is None:
-        db.add(
-            models.SavedItem(user_id=user_id, target_type=target_type, target_id=target_id)
-        )
-        db.commit()
+    from app.routers.saved_routes import _save
+    _save(db, user_id, target_type, target_id)
 
 
 def _unsave_target(
     db: Session, user_id: int, target_type: models.SavedItemType, target_id: int
 ) -> None:
-    existing = (
-        db.query(models.SavedItem)
-        .filter(
-            models.SavedItem.user_id == user_id,
-            models.SavedItem.target_type == target_type,
-            models.SavedItem.target_id == target_id,
-        )
-        .first()
-    )
-    if existing is not None:
-        db.delete(existing)
-        db.commit()
+    from app.routers.saved_routes import _unsave
+    _unsave(db, user_id, target_type, target_id)
 
 
 @router.post("/{post_id}/save", response_model=schemas.MessageResponse)
@@ -975,7 +958,9 @@ def save_post(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    _get_post_or_404(db, post_id)
+    post = _get_post_or_404(db, post_id)
+    # Same rule as opening / liking it: blocked 404, private not followed 403.
+    _require_author_visible(db, post.user, current_user.id)
     _save_target(db, current_user.id, models.SavedItemType.post, post_id)
     return schemas.MessageResponse(message="Post saved")
 
@@ -1171,7 +1156,7 @@ async def create_reel(
         # Multi-clip editor: join the clips into one source file; from here on
         # it is handled exactly like a single uploaded `file`.
         joined = await run_in_threadpool(
-            lambda: clip_service.store_and_join(clip_files, clip_specs, "reels",
+            lambda: clip_service.store_and_join(clip_files, clip_specs, "reels", editor_state=parsed_editor_state,
                                                 max_total_seconds=clip_service.REEL_MAX_SECONDS))
         url = joined["video_url"]
         parsed_editor_state = editor_state_service.check_object(
@@ -1571,7 +1556,8 @@ def _apply_reel_updates(
             setattr(reel, field, updates[field])
 
     if "editor_state" in updates:
-        reel.editor_state = editor_state_service.check_object(updates["editor_state"])
+        reel.editor_state = clip_service.keep_clips(
+            reel.editor_state, editor_state_service.check_object(updates["editor_state"]))
         video_render_service.require_supported_filters(reel.editor_state)  # 400 before the commit
 
     if updates.get("location_id") is not None:
@@ -1786,22 +1772,7 @@ def delete_reel(
     # render as blanks in GET /api/saved. Drop the SavedItem rows and their
     # collection memberships. Shares are deliberately left alone: a share is
     # a historical record of "I sent you this", not a live pointer.
-    saved_item_ids = [
-        row[0]
-        for row in db.query(models.SavedItem.id)
-        .filter(
-            models.SavedItem.target_type == models.SavedItemType.reel,
-            models.SavedItem.target_id == reel_id,
-        )
-        .all()
-    ]
-    if saved_item_ids:
-        db.query(models.SavedCollectionItem).filter(
-            models.SavedCollectionItem.saved_item_id.in_(saved_item_ids)
-        ).delete(synchronize_session=False)
-        db.query(models.SavedItem).filter(
-            models.SavedItem.id.in_(saved_item_ids)
-        ).delete(synchronize_session=False)
+    engagement.drop_saved_rows(db, models.SavedItemType.reel, reel_id)
 
     video_url, thumbnail_url = reel.video_url, reel.thumbnail_url
     try:
@@ -2363,7 +2334,6 @@ def get_reel_remix_info_by_uid(
     )
     detail = _to_reel_detail(db, reel, viewer_id)
     return {
-        "reel_id": reel.id,
         "reel_uid": reel.video_uid,
         "remixing_enabled": bool(reel.remixing_enabled),
         "can_remix": can_remix,
@@ -2814,6 +2784,7 @@ def save_reel_by_uid(
     current_user: models.User = Depends(get_current_user),
 ):
     reel = _get_reel_by_video_uid_or_404(db, reel_uid)
+    _require_author_visible(db, reel.user, current_user.id)
     require_reel_viewable(db, reel, current_user.id)
     _save_target(db, current_user.id, models.SavedItemType.reel, reel.id)
     return schemas.MessageResponse(message="Reel saved")

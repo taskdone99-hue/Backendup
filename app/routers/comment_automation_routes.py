@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from app import models, schemas
 from app.auth import get_current_user
 from app.database import get_db
-from app.services import comment_automation_service as svc
+from app.services import comment_automation_service as svc, engagement
 
 router = APIRouter(
     prefix="/api/comment-dm-automations",
@@ -78,10 +78,9 @@ def _apply(
     )
 
     if "content_type" in data:
-        content_uid = data.pop("content_uid", None)
-        if content_uid is not None:
-            # Reels / long videos are addressed by their video_uid.
-            data["content_id"] = svc.content_id_for_uid(db, data["content_type"], content_uid)
+        if data.get("content_id") is not None:
+            # Reels / long videos are addressed by their UID.
+            data["content_id"] = engagement.resolve_public_id(db, data["content_type"], data["content_id"])
         svc.require_owned_content(
             db,
             user,
@@ -91,7 +90,6 @@ def _apply(
 
         a.content_type = data.pop("content_type")
         a.content_id = data.pop("content_id", None)
-    data.pop("content_uid", None)
 
     if "keywords" in data:
         keywords = _normalize_keywords(data.pop("keywords"))
@@ -216,7 +214,8 @@ def list_automations(
         None,
         pattern="^(post|reel|video)$",
     ),
-    content_id: int | None = Query(None, gt=0),
+    content_id: str | None = Query(
+        None, description="With content_type: a reel's / video's UID, a post's numeric id"),
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -236,9 +235,12 @@ def list_automations(
             models.CommentDMAutomation.content_type == content_type
         )
 
-    if content_id:
+    if content_id is not None:
+        if content_type is None:
+            raise HTTPException(status_code=422, detail="content_type is required with content_id")
         q = q.filter(
-            models.CommentDMAutomation.content_id == content_id
+            models.CommentDMAutomation.content_id
+            == engagement.resolve_public_id(db, content_type, content_id)
         )
 
     total = q.count()
@@ -254,7 +256,7 @@ def list_automations(
         total=total,
         limit=limit,
         offset=offset,
-        items=[svc.to_out(db, a) for a in rows],
+        items=svc.outs(db, rows),
     )
 
 
@@ -544,8 +546,5 @@ def automation_logs(
         total=total,
         limit=limit,
         offset=offset,
-        items=[
-            schemas.CommentDMFlowExecutionOut.model_validate(r)
-            for r in rows
-        ],
+        items=svc.execution_outs(db, rows),
     )

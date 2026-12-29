@@ -465,7 +465,7 @@ def update_video_language(
     db.commit()
     return schemas.VideoLanguageResponse(
         message="Language updated",
-        video_id=video.id,
+        reel_uid=video.video_uid,
         language=video.language,
         video=_detail(db, video, current_user),
     )
@@ -485,7 +485,7 @@ def update_video_ai_content(
     db.commit()
     return schemas.VideoAIContentResponse(
         message="AI-generated content setting updated",
-        video_id=video.id,
+        reel_uid=video.video_uid,
         ai_generated=video.ai_generated,
         video=_detail(db, video, current_user),
     )
@@ -519,7 +519,7 @@ def update_video_engagement_settings(
     db.commit()
     return schemas.VideoEngagementSettingsResponse(
         message="Engagement settings updated",
-        video_id=video.id,
+        reel_uid=video.video_uid,
         comments_enabled=video.comments_enabled,
         hide_like_count=video.hide_like_count,
         hide_comments=video.hide_comments,
@@ -544,7 +544,7 @@ def update_video_audience(
     db.commit()
     return schemas.VideoAudienceResponse(
         message="Audience updated",
-        video_id=video.id,
+        reel_uid=video.video_uid,
         audience=video.audience,
         video=_detail(db, video, current_user),
     )
@@ -570,7 +570,7 @@ def update_video_age_restriction(
 
     return schemas.VideoAgeRestrictionResponse(
         message="Age restriction updated",
-        video_id=video.id,
+        reel_uid=video.video_uid,
         age_restriction=video.age_restriction,
         video=_detail(db, video, current_user),
     )
@@ -599,7 +599,7 @@ def update_video_visibility(
     db.commit()
     return schemas.VideoVisibilityResponse(
         message="Visibility updated",
-        video_id=video.id,
+        reel_uid=video.video_uid,
         visibility=video.visibility,
         video=_detail(db, video, current_user),
     )
@@ -653,7 +653,7 @@ def update_video_schedule(
     db.commit()
     return schemas.VideoScheduleResponse(
         message="Schedule updated" if video.schedule_enabled else "Schedule cleared",
-        video_id=video.id,
+        reel_uid=video.video_uid,
         schedule_enabled=video.schedule_enabled,
         scheduled_at=vss.as_utc(video.scheduled_at),
         video=_detail(db, video, current_user),
@@ -676,7 +676,7 @@ def delete_video_schedule(
     db.commit()
     return schemas.VideoScheduleResponse(
         message="Schedule cleared",
-        video_id=video.id,
+        reel_uid=video.video_uid,
         schedule_enabled=False,
         scheduled_at=None,
         video=_detail(db, video, current_user),
@@ -1194,6 +1194,12 @@ def _reel_id_for_uid(db: Session, reel_uid: str, current_user: models.User) -> i
     return _get_owned_video_by_uid_or_404(db, reel_uid, current_user).id
 
 
+def _with_reel_uid(schema, row, reel_uid: str):
+    out = schema.model_validate(row)
+    out.reel_uid = reel_uid
+    return out
+
+
 @router.post("/uid/{reel_uid}/thumbnail", response_model=schemas.ThumbnailUploadResponse)
 def upload_thumbnail_by_uid(
     reel_uid: str, file: UploadFile,
@@ -1257,7 +1263,8 @@ def upload_reel_captions_by_uid(
     db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
     """Upload an SRT or VTT subtitle track. One track per language; re-upload replaces it."""
-    return upload_reel_captions(_reel_id_for_uid(db, reel_uid, current_user), file, language, db, current_user)
+    track = upload_reel_captions(_reel_id_for_uid(db, reel_uid, current_user), file, language, db, current_user)
+    return _with_reel_uid(schemas.ReelCaptionTrackOut, track, reel_uid)
 
 
 @router.get("/uid/{reel_uid}/captions", response_model=schemas.ReelCaptionTracksResponse)
@@ -1286,7 +1293,8 @@ def list_reel_captions_by_uid(
         .order_by(models.ReelCaptionTrack.language.asc())
         .all()
     )
-    return schemas.ReelCaptionTracksResponse(items=items)
+    return schemas.ReelCaptionTracksResponse(
+        items=[_with_reel_uid(schemas.ReelCaptionTrackOut, t, reel_uid) for t in items])
 
 
 @router.delete("/uid/{reel_uid}/captions/{caption_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1302,11 +1310,13 @@ def upsert_comment_dm_automation_by_uid(
     reel_uid: str, payload: schemas.CommentDMAutomationUpdate,
     db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
-    return upsert_comment_dm_automation(_reel_id_for_uid(db, reel_uid, current_user), payload, db, current_user)
+    row = upsert_comment_dm_automation(_reel_id_for_uid(db, reel_uid, current_user), payload, db, current_user)
+    return _with_reel_uid(schemas.CommentDMAutomationOut, row, reel_uid)
 
 
 @router.get("/uid/{reel_uid}/comment-dm-automation", response_model=schemas.CommentDMAutomationOut | None)
 def get_comment_dm_automation_by_uid(
     reel_uid: str, db: Session = Depends(get_db), current_user: models.User = Depends(get_current_user),
 ):
-    return get_comment_dm_automation(_reel_id_for_uid(db, reel_uid, current_user), db, current_user)
+    row = get_comment_dm_automation(_reel_id_for_uid(db, reel_uid, current_user), db, current_user)
+    return _with_reel_uid(schemas.CommentDMAutomationOut, row, reel_uid) if row is not None else None

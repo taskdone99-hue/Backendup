@@ -43,11 +43,6 @@ def _get(db, model, uid, user):
     return row
 
 
-def _record_id(model, row) -> dict:
-    """Reels keep their numeric record_id; long videos are UID-only."""
-    return {} if model is models.Video else {"record_id": row.id}
-
-
 def _uid_response(model, uid):
     return {_uid_key(model): uid}
 
@@ -168,7 +163,6 @@ def _init(
     response = {
         "message": "Upload initiated",
         **_uid_response(model, uid),
-        **_record_id(model, row),
         "content_type": "reel" if model is models.Reel else "video",
         "upload_status": row.upload_status,
         "upload_progress": 0,
@@ -216,17 +210,17 @@ def initiate_video(
     )
 
 
-def _store_upload(file, clip_files, clip_specs, folder):
+def _store_upload(file, clip_files, clip_specs, folder, editor_state=None):
     """Save the single file, or join the multi-clip upload (clip_service:
     order kept, per-clip trim / filter / keep_audio) into one file.
     Returns (url, kind, joined); joined is None for a single file."""
     if clip_files:
         if folder == "videos":   # same limits as POST /api/videos with clips
             from app.routers.long_video_routes import VIDEO_MAX_BYTES, VIDEO_MAX_SECONDS
-            joined = clip_service.store_and_join(clip_files, clip_specs, folder,
+            joined = clip_service.store_and_join(clip_files, clip_specs, folder, editor_state=editor_state,
                                                  max_total_seconds=VIDEO_MAX_SECONDS, max_video_bytes=VIDEO_MAX_BYTES)
         else:
-            joined = clip_service.store_and_join(clip_files, clip_specs, folder,
+            joined = clip_service.store_and_join(clip_files, clip_specs, folder, editor_state=editor_state,
                                                  max_total_seconds=clip_service.REEL_MAX_SECONDS)
         return joined["video_url"], "video", joined
     url, kind = save_upload_file(file, folder, allow_video=True)
@@ -258,7 +252,7 @@ def _upload(db, model, uid, file, user, folder, request=None, clip_files=None, c
 
     url = None
     try:
-        url, kind, joined = _store_upload(file, clip_files, clip_specs, folder)
+        url, kind, joined = _store_upload(file, clip_files, clip_specs, folder, row.editor_state)
 
         if kind != "video":
             raise HTTPException(400, "File must be a video")
@@ -313,7 +307,6 @@ def _upload(db, model, uid, file, user, folder, request=None, clip_files=None, c
     return {
         "message": "Upload received",
         **_uid_response(model, uid),
-        **_record_id(model, row),
         "upload_status": row.upload_status,
         "upload_progress": row.upload_progress,
         "video_url": row.video_url,
@@ -329,7 +322,7 @@ def _upload_async(db, model, uid, row, file, user, folder, clip_files=None, clip
     row.upload_progress = 0
     db.commit()
     try:
-        url, kind, joined = _store_upload(file, clip_files, clip_specs, folder)
+        url, kind, joined = _store_upload(file, clip_files, clip_specs, folder, row.editor_state)
     except HTTPException:
         row.upload_status, row.upload_progress = previous_status, previous_progress
         db.commit()
@@ -415,7 +408,6 @@ def _status(db, model, uid, user):
 
     body = {
         **_uid_response(model, row.video_uid),
-        **_record_id(model, row),
         "upload_status": row.upload_status,
         "upload_progress": row.upload_progress,
         "video_url": row.video_url,

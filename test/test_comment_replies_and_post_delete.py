@@ -190,7 +190,7 @@ def test_delete_parent_comment_removes_replies_and_their_likes(client, db, make_
 def test_reply_create_list_and_counts(client, db, make_user, make_post):
     owner, fan, other, post, c1, c2, r1, r2 = _thread(client, db, make_user, make_post)
     assert set(r1) == set(c1)                                                  # same CommentOut shape
-    assert (r1["parent_id"], r1["post_id"], r1["reel_id"]) == (c1["id"], post.id, None)
+    assert (r1["parent_id"], r1["post_id"], r1["reel_uid"]) == (c1["id"], post.id, None)
     assert r1["content"] == "reply one" and r1["replies_count"] == 0
     client.login(None)
     listing = client.get(f"/api/comments/{c1['id']}/replies")

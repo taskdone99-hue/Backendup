@@ -46,6 +46,7 @@ from sqlalchemy.orm import Session
 from app import models, schemas
 from app.auth import get_current_user
 from app.database import get_db
+from app.services import engagement
 from app.services.remix_rules import require_author_visible
 from app.services.video_settings_service import require_reel_viewable
 
@@ -205,11 +206,7 @@ def start_watch(
     first using the current server time.
     """
 
-    reel_filter = (
-        models.Reel.video_uid == body.reel_uid if body.reel_uid is not None
-        else models.Reel.id == body.reel_id
-    )
-    reel = db.query(models.Reel).filter(reel_filter).first()
+    reel = db.get(models.Reel, engagement.resolve_public_id(db, "reel", body.target_id))
 
     if reel is None:
         raise HTTPException(
@@ -273,7 +270,6 @@ def start_watch(
 
     return schemas.WatchStartResponse(
         session_id=session.id,
-        reel_id=session.reel_id,
         reel_uid=reel.video_uid,
         started_at=session.started_at,
     )
@@ -327,8 +323,7 @@ def end_watch(
 
     return schemas.WatchEndResponse(
         session_id=session.id,
-        reel_id=session.reel_id,
-        reel_uid=db.query(models.Reel.video_uid).filter(models.Reel.id == session.reel_id).scalar(),
+        reel_uid=engagement.public_id(db, "reel", session.reel_id),
         watch_seconds=session.watch_seconds,
         counted=session.is_valid,
     )
@@ -376,10 +371,11 @@ def get_watch_history(
         .all()
     )
 
+    uids = engagement.public_ids(db, [("reel", row.reel_id) for row in rows])
     items = [
         schemas.WatchHistoryItem(
             session_id=row.id,
-            reel_id=row.reel_id,
+            reel_uid=uids[("reel", row.reel_id)],
             started_at=row.started_at,
             ended_at=row.ended_at,
             watch_seconds=row.watch_seconds,

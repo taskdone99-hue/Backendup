@@ -33,7 +33,7 @@ from app.routers.content_routes import (
 )
 from app.routers.story_routes import _active_story_query, _get_active_story_or_404
 from app.routers.user_routes import _get_user_or_404, _require_content_visible
-from app.services import tag_service
+from app.services import engagement, tag_service
 from app.services.video_settings_service import visible_reels_clause
 from app.services.privacy_service import blocked_user_ids, is_blocked
 
@@ -96,7 +96,7 @@ def search_taggable_users(
         default=None,
         description="With content_id: also drop people who couldn't see that content of yours",
     ),
-    content_id: int | None = Query(default=None, gt=0),
+    content_id: str | None = Query(default=None, description="Reel / video: its UID. Post / story: numeric id."),
     limit: int = Query(10, ge=1, le=50),
     offset: int = Query(0, ge=0),
     db: Session = Depends(get_db),
@@ -143,6 +143,7 @@ def search_taggable_users(
         query = query.filter(models.User.id.notin_(blocked))
 
     if content_type is not None:
+        content_id = engagement.resolve_public_id(db, content_type, content_id)
         content = db.query(tag_service.CONTENT_MODEL[content_type]).filter(
             tag_service.CONTENT_MODEL[content_type].id == content_id
         ).first()
@@ -372,10 +373,14 @@ def get_pending_tags(
     ]
     entries.sort(key=lambda e: (e[0].tagged_at, e[0].id), reverse=True)
     total = len(entries)
+
+    def ref(ctype, content):
+        return {"content_uid": content.video_uid} if ctype in engagement.UID_MODELS else {"content_id": content.id}
+
     items = [
         schemas.PendingTagOut(
             content_type=ctype,
-            content_id=content.id,
+            **ref(ctype, content),
             owner=schemas.UserSummaryOut.model_validate(content.user),
             preview_url=_preview_url(ctype, content),
             tagged_at=tag.tagged_at,
@@ -385,7 +390,9 @@ def get_pending_tags(
     return schemas.PaginatedPendingTagsResponse(total=total, limit=limit, offset=offset, items=items)
 
 
-def _get_my_tag_or_404(db: Session, content_type: str, content_id: int, user_id: int):
+def _get_my_tag_or_404(db: Session, content_type: str, content_id: str, user_id: int):
+    """`content_id`: a reel's / video's UID, a post's / story's numeric id."""
+    content_id = engagement.resolve_public_id(db, content_type, content_id)
     Tag = tag_service.TAG_MODEL[content_type]
     tag = (
         db.query(Tag)
@@ -400,7 +407,7 @@ def _get_my_tag_or_404(db: Session, content_type: str, content_id: int, user_id:
 @router.post("/api/tags/{content_type}/{content_id}/approve", response_model=schemas.MessageResponse)
 def approve_tag(
     content_type: ContentType,
-    content_id: int,
+    content_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -416,7 +423,7 @@ def approve_tag(
 @router.post("/api/tags/{content_type}/{content_id}/decline", response_model=schemas.MessageResponse)
 def decline_tag(
     content_type: ContentType,
-    content_id: int,
+    content_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -431,7 +438,7 @@ def decline_tag(
 @router.post("/api/tags/{content_type}/{content_id}/hide", response_model=schemas.MessageResponse)
 def hide_tag_from_profile(
     content_type: ContentType,
-    content_id: int,
+    content_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
@@ -447,7 +454,7 @@ def hide_tag_from_profile(
 @router.delete("/api/tags/{content_type}/{content_id}/hide", response_model=schemas.MessageResponse)
 def unhide_tag_from_profile(
     content_type: ContentType,
-    content_id: int,
+    content_id: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):

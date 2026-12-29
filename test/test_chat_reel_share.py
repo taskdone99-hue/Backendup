@@ -40,13 +40,13 @@ def test_share_reel_with_note(client, make_user, make_reel, convo):
     reel = make_reel(creator, thumbnail_url="/static/t.jpg", caption="sunset", duration_seconds=12.5)
     cid = convo(alice, bob)
 
-    r = _send(client, cid, shared_reel_id=reel.id, content="  you'll love this  ")
+    r = _send(client, cid, target_type="reel", target_id=reel.video_uid, content="  you'll love this  ")
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["content"] == "you'll love this"
-    assert body["shared_reel_id"] == reel.id
+    assert body["shared_reel_uid"] == reel.video_uid
     card = body["shared_reel"]
-    assert card["is_available"] is True and card["reel_id"] == reel.id
+    assert card["is_available"] is True and card["reel_uid"] == reel.video_uid
     assert card["video_url"] == reel.video_url and card["thumbnail_url"] == "/static/t.jpg"
     assert card["caption"] == "sunset" and card["duration_seconds"] == 12.5
     assert card["user"]["username"] == "creator"
@@ -65,14 +65,14 @@ def test_share_reel_without_note_shows_in_history_and_inbox(client, make_user, m
     )
     db.commit()
 
-    r = _send(client, cid, shared_reel_id=reel.id)
+    r = _send(client, cid, target_type="reel", target_id=reel.video_uid)
     assert r.status_code == 201 and r.json()["content"] is None
 
     shared = [m for m in _messages(client, cid) if m["shared_reel"]]
     assert len(shared) == 1 and shared[0]["shared_reel"]["is_available"]
 
     last = client.get("/api/chat/conversations").json()["items"][0]["last_message"]
-    assert last["shared_reel"] is not None and last["shared_reel"]["reel_id"] == reel.id
+    assert last["shared_reel"] is not None and last["shared_reel"]["reel_uid"] == reel.video_uid
 
     # not a media message: keeps out of the media gallery
     assert client.get(f"/api/chat/conversations/{cid}/media").json()["total"] == 0
@@ -84,7 +84,7 @@ def test_plain_text_still_works_and_empty_still_rejected(client, make_user, conv
 
     ok = _send(client, cid, content="hi")
     assert ok.status_code == 201 and ok.json()["shared_reel"] is None
-    assert ok.json()["shared_reel_id"] is None
+    assert ok.json()["shared_reel_uid"] is None
 
     for body in ({}, {"content": "   "}, {"content": ""}, {"shared_reel_id": 0}):
         assert _send(client, cid, **body).status_code in (400, 422), body
@@ -93,7 +93,7 @@ def test_plain_text_still_works_and_empty_still_rejected(client, make_user, conv
 def test_unknown_reel_is_404(client, make_user, convo):
     alice, bob = make_user("alice"), make_user("bob")
     cid = convo(alice, bob)
-    assert _send(client, cid, shared_reel_id=9999).status_code == 404
+    assert _send(client, cid, target_type="reel", target_id="no-such-reel").status_code == 404
 
 
 def test_cannot_share_reel_you_cant_view(client, make_user, make_reel, convo, db):
@@ -106,8 +106,8 @@ def test_cannot_share_reel_you_cant_view(client, make_user, make_reel, convo, db
     db.commit()
     cid = convo(alice, bob)
 
-    assert _send(client, cid, shared_reel_id=private_reel.id).status_code == 403
-    assert _send(client, cid, shared_reel_id=blocked_reel.id).status_code == 404
+    assert _send(client, cid, target_type="reel", target_id=private_reel.video_uid).status_code == 403
+    assert _send(client, cid, target_type="reel", target_id=blocked_reel.video_uid).status_code == 404
     assert _messages(client, cid) == []  # neither attempt left a message behind
 
 
@@ -116,7 +116,7 @@ def test_non_participant_cannot_share(client, make_user, make_reel, convo):
     reel = make_reel(bob)
     cid = convo(alice, bob)
     client.login(eve)
-    assert _send(client, cid, shared_reel_id=reel.id).status_code == 403
+    assert _send(client, cid, target_type="reel", target_id=reel.video_uid).status_code == 403
 
 
 def test_private_reel_preview_is_hidden_from_recipient_who_cant_view_it(
@@ -128,13 +128,13 @@ def test_private_reel_preview_is_hidden_from_recipient_who_cant_view_it(
     reel = make_reel(private_owner, caption="secret")
     cid = convo(sender, recipient)
 
-    sent = _send(client, cid, shared_reel_id=reel.id).json()
+    sent = _send(client, cid, target_type="reel", target_id=reel.video_uid).json()
     assert sent["shared_reel"]["is_available"] is True
 
     client.login(recipient)
     card = _messages(client, cid)[0]["shared_reel"]
     assert card == {
-        "reel_id": reel.id, "is_available": False, "video_url": None,
+        "reel_uid": reel.video_uid, "is_available": False, "video_url": None,
         "thumbnail_url": None, "caption": None, "duration_seconds": None, "user": None,
     }
 
@@ -148,14 +148,14 @@ def test_deleted_reel_leaves_message_as_unavailable_card(client, make_user, make
     alice, bob, owner = make_user("alice"), make_user("bob"), make_user("owner")
     reel = make_reel(owner)
     cid = convo(alice, bob)
-    _send(client, cid, shared_reel_id=reel.id, content="look")
+    _send(client, cid, target_type="reel", target_id=reel.video_uid, content="look")
 
     client.login(owner)
     assert client.delete(f"/api/reels/uid/{reel.video_uid}").status_code == 200
 
     client.login(bob)
     msg = _messages(client, cid)[0]
-    assert msg["content"] == "look" and msg["shared_reel_id"] == reel.id
+    assert msg["content"] == "look" and msg["shared_reel_uid"] is None and "shared_reel_id" not in msg
     assert msg["shared_reel"]["is_available"] is False
 
 
@@ -163,11 +163,11 @@ def test_unsent_share_hides_the_reel(client, make_user, make_reel, convo):
     alice, bob = make_user("alice"), make_user("bob")
     reel = make_reel(bob)
     cid = convo(alice, bob)
-    mid = _send(client, cid, shared_reel_id=reel.id).json()["id"]
+    mid = _send(client, cid, target_type="reel", target_id=reel.video_uid).json()["id"]
 
     assert client.delete(f"/api/chat/messages/{mid}").status_code == 200
     msg = next(m for m in _messages(client, cid) if m["id"] == mid)
-    assert msg["shared_reel"] is None and msg["shared_reel_id"] is None
+    assert msg["shared_reel"] is None and msg["shared_reel_uid"] is None
     assert msg["is_deleted"] is True
 
 
@@ -175,7 +175,7 @@ def test_reply_quote_flags_reel_share_and_note_can_be_edited(client, make_user, 
     alice, bob = make_user("alice"), make_user("bob")
     reel = make_reel(bob)
     cid = convo(alice, bob)
-    mid = _send(client, cid, shared_reel_id=reel.id).json()["id"]
+    mid = _send(client, cid, target_type="reel", target_id=reel.video_uid).json()["id"]
 
     edited = client.put(f"/api/chat/messages/{mid}", json={"content": "watch till the end"})
     assert edited.status_code == 200
@@ -212,7 +212,7 @@ def test_socket_payloads_and_notification_preview(client, make_user, make_reel, 
 
     monkeypatch.setattr(chat_routes, "notify_user", fake_notify)
 
-    assert _send(client, cid, shared_reel_id=reel.id).status_code == 201
+    assert _send(client, cid, target_type="reel", target_id=reel.video_uid).status_code == 201
 
     by_user = {ids[0]: p["message"]["shared_reel"] for ids, p in sent if p["type"] == "message"}
     assert set(by_user) == {can_see.id, cannot_see.id}

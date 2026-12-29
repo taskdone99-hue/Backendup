@@ -1,12 +1,13 @@
 import os
 
-from fastapi import APIRouter, Depends, HTTPException, Path, status
+from fastapi import APIRouter, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app import models, schemas
 from app.services.long_video_visibility import can_view_video
 from app.auth import get_current_user, get_current_user_optional
+from app.services import engagement
 from app.services.privacy_service import is_blocked
 from app.routers.content_routes import _require_author_visible
 from app.services.video_settings_service import require_reel_viewable
@@ -36,18 +37,10 @@ DEFAULT_PREVIEWS = {
 }
 
 
-def _get_content_or_404(
-    db: Session,
-    content_type: models.ShareContentType,
-    content_id: int | None,
-    content_uid: str | None = None,
-):
-    model = CONTENT_MODELS[content_type]
-    query = db.query(model)
-    if content_uid is not None:
-        obj = query.filter(model.video_uid == content_uid).first()
-    else:
-        obj = query.filter(model.id == content_id).first()
+def _get_content_or_404(db: Session, content_type: models.ShareContentType, target_id: int | str):
+    """The post (numeric id), reel or video (UID)."""
+    numeric_id = engagement.resolve_public_id(db, content_type, target_id)
+    obj = db.get(CONTENT_MODELS[content_type], numeric_id)
     if obj is None:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -83,7 +76,7 @@ async def share_internal(
     and/or group(s) -> Send. This is the single place that turns a share
     into an actual chat message — the same delivery path as sharing a reel
     from inside a thread (POST /api/chat/conversations/{id}/messages with
-    `shared_reel_id`), just reachable from the content itself and able to
+    `target_type` + `target_id`), just reachable from the content itself and able to
     fan out to several targets at once. Every recipient gets a rich
     preview card they can tap to open the original post/reel, never a
     raw URL, and gets it over the live chat socket (or a push/notification
@@ -101,18 +94,16 @@ async def share_internal(
     a targeted conversation) is raised before anything is sent, so a
     request either shares to every target or shares to none of them.
     """
-    content = _get_content_or_404(
-        db, payload.content_type, payload.content_id, payload.content_uid
-    )
+    content = _get_content_or_404(db, payload.target_type, payload.target_id)
     content_id = content.id
     # You can only share what you could open yourself — 404 if the author
     # blocked you (either direction), 403 if it's a private account you
     # don't follow. Also doubles as the "deleted content" check: a
     # deleted post/reel is simply gone from the table, so this 404s too.
     _require_author_visible(db, content.user, current_user.id)
-    if payload.content_type == models.ShareContentType.reel:
+    if payload.target_type == models.ShareContentType.reel:
         require_reel_viewable(db, content, current_user.id)
-    elif payload.content_type == models.ShareContentType.video:
+    elif payload.target_type == models.ShareContentType.video:
         _require_video_shareable(db, content, current_user.id)
 
     # ---- resolve + validate every target before sending anything ----
@@ -161,7 +152,7 @@ async def share_internal(
         target_conversations.append(conversation)
     target_conversations.extend(existing_conversations)
 
-    ctype = payload.content_type
+    ctype = payload.target_type
     text = payload.message or DEFAULT_PREVIEWS[ctype]
     preview = text if len(text) <= 80 else text[:77] + "..."
 
@@ -204,8 +195,8 @@ async def share_internal(
         db.refresh(share)
 
     share_outs = [schemas.ShareOut.model_validate(share) for share in shares]
-    if ctype == models.ShareContentType.video:
-        for out in share_outs:            # long videos: UID only, never the numeric id
+    if ctype != models.ShareContentType.post:
+        for out in share_outs:            # reels / long videos: UID only, never the numeric id
             out.content_uid, out.content_id = content.video_uid, None
     return schemas.InternalShareResponse(message="Shared", shares=share_outs, messages=message_outs)
 
@@ -240,9 +231,7 @@ def get_video_share_link(
     Same rules as sharing it in chat: blocked either way 404, private account
     not followed 403, draft / private / scheduled 404 for everyone but the
     owner, and the owner's "allow sharing" switch off 403 for everyone else."""
-    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
-    if video is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    video = _get_content_or_404(db, models.ShareContentType.video, video_uid)
     _require_author_visible(db, video.user, current_user.id)
     _require_video_shareable(db, video, current_user.id)
 
@@ -252,19 +241,17 @@ def get_video_share_link(
 
 @router.get("/reels/uid/{reel_uid}/link", response_model=schemas.ReelShareLinkResponse)
 def get_reel_share_link(
-    reel_uid: str = Path(..., min_length=1, max_length=64),
+    reel_uid: str,
     db: Session = Depends(get_db),
     current_user: models.User | None = Depends(get_current_user_optional),
 ):
     """Generate a shareable deep-link URL for a reel, by its video_uid (the
     numeric /api/share/reels/{reel_id}/link was removed: reels are addressed
     by UID only). Same visibility rule as the post version; the link opens
-    GET /r/{reel_uid}. Response format unchanged: {reel_id, url}."""
-    reel = db.query(models.Reel).filter(models.Reel.video_uid == reel_uid).first()
-    if reel is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reel not found")
+    GET /r/{reel_uid}. Response: {reel_uid, url}, like the video one."""
+    reel = _get_content_or_404(db, models.ShareContentType.reel, reel_uid)
     _require_author_visible(db, reel.user, current_user.id if current_user else None)
     require_reel_viewable(db, reel, current_user.id if current_user else None)
 
     base = PUBLIC_BASE_URL or "https://app.example.com"
-    return schemas.ReelShareLinkResponse(reel_id=reel.id, url=f"{base}/r/{reel.video_uid}")
+    return schemas.ReelShareLinkResponse(reel_uid=reel.video_uid, url=f"{base}/r/{reel.video_uid}")

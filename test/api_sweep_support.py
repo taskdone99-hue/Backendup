@@ -149,10 +149,12 @@ BAD_TOKEN = {"Authorization": "Bearer not-a-real-jwt"}
 FRIEND_PARAMS = {"user_id"}
 STRING_PARAMS = {
     "video_uid": SHARED_UID, "reel_uid": SHARED_UID, "upload_id": SHARED_UID,
+    "content_uid": SHARED_UID, "content_id": SHARED_UID,   # content_type below is a reel: named by UID
     "name": "travel", "platform": "instagram", "content_type": "reel",
 }
 MISSING_STRINGS = {
     "video_uid": MISSING_UID, "reel_uid": MISSING_UID, "upload_id": MISSING_UID,
+    "content_uid": MISSING_UID, "content_id": MISSING_UID,
     "name": "zzmissingtag", "platform": "myspace", "content_type": "reel",
 }
 

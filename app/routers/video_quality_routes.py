@@ -40,12 +40,7 @@ def _respond(
         )
     body = {
         "content_type": content_type,
-        "content_id": row.id,
         "content_uid": row.video_uid,
-    }
-    if content_type == "video":
-        del body["content_id"]           # long videos: video_uid only
-    body |= {
         "thumbnail_url": row.thumbnail_url,
         "duration_seconds": row.duration_seconds,
         **payload,
@@ -61,7 +56,7 @@ def _respond(
         else:
             detail = f"{quality} is not available"
         raise HTTPException(404, detail)
-    return {**{k: body[k] for k in ("content_type", "content_id", "content_uid", "thumbnail_url",
+    return {**{k: body[k] for k in ("content_type", "content_uid", "thumbnail_url",
                                      "duration_seconds", "source", "status") if k in body}, **match}
 
 

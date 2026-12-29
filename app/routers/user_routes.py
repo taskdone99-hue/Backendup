@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app import models, schemas
 from app.auth import get_current_user, get_current_user_optional
+from app.services import engagement
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.notification_service import notify_user
 from app.routers.content_routes import _to_post_detail
@@ -204,11 +205,8 @@ def get_my_interactions(
         .limit(limit)
         .all()
     )
-    # Long videos are referenced by video_uid (one query for the page).
-    video_ids = {r.content_id for r in rows if r.content_type == "video"}
-    video_uids = dict(
-        db.query(models.Video.id, models.Video.video_uid).filter(models.Video.id.in_(video_ids)).all()
-    ) if video_ids else {}
+    # Reels and long videos are referenced by UID (one query each for the page).
+    refs = engagement.public_ids(db, [(r.content_type, r.content_id) for r in rows])
     return {
         "total": total,
         "limit": limit,
@@ -217,8 +215,8 @@ def get_my_interactions(
             {
                 "id": row.id,
                 "content_type": row.content_type,
-                **({"content_uid": video_uids.get(row.content_id)} if row.content_type == "video"
-                   else {"content_id": row.content_id}),
+                ("content_id" if row.content_type == "post" else "content_uid"):
+                    refs[(row.content_type, row.content_id)],
                 "event_type": row.event_type,
                 "watched_seconds": row.watched_seconds,
                 "created_at": row.created_at,
@@ -480,19 +478,11 @@ def get_user_reels(
     for r in reels:
         detail = _to_reel_detail(db, r, viewer_id)
         # This list returns the reel's UID as `reel_uid` (same value), not
-        # `video_uid`, and no numeric reel ids (`id`, `remixed_from_id`,
-        # `remix_of.id`). Built from the detail's own (already validated)
+        # `video_uid`. Built from the detail's own (already validated)
         # values: a dump-and-revalidate round trip fails on nested objects
         # that hide fields when serialized (e.g. audio.created_at).
-        skip = {"id", "video_uid", "remixed_from_id", "remix_of"}
-        fields = {k: getattr(detail, k) for k in type(detail).model_fields if k not in skip}
-        remix_of = None
-        if detail.remix_of is not None:
-            src = detail.remix_of
-            remix_of = schemas.UserReelRemixOriginalOut.model_construct(
-                **{k: getattr(src, k) for k in type(src).model_fields if k != "id"}
-            )
-        items.append(schemas.UserReelOut.model_construct(**fields, remix_of=remix_of, reel_uid=detail.video_uid))
+        fields = {k: getattr(detail, k) for k in type(detail).model_fields}
+        items.append(schemas.UserReelOut.model_construct(**fields, reel_uid=detail.video_uid))
     return schemas.PaginatedUserReelResponse(total=total, limit=limit, offset=offset, items=items)
 
 

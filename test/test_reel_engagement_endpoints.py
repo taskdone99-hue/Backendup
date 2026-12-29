@@ -72,7 +72,7 @@ def test_blocked_and_private_rules_apply_to_reel_and_post_likes(client, db, make
 
     client.login(blocked)
     assert client.post(f"/api/reels/uid/{reel.video_uid}/like").status_code == 404
-    assert client.post("/api/likes", json={"target_type": "reel", "target_id": reel.id}).status_code == 404
+    assert client.post("/api/likes", json={"target_type": "reel", "target_id": reel.video_uid}).status_code == 404
     assert client.post("/api/likes", json={"target_type": "post", "target_id": post.id}).status_code == 404
     assert likes(models.LikeTargetType.reel, reel.id) == 0 and likes(models.LikeTargetType.post, post.id) == 0
 

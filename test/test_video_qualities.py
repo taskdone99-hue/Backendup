@@ -56,6 +56,7 @@ def test_reel_qualities_generated_without_upscaling(client, make_user, make_reel
     assert ready["max_quality"] == "360p"
     for q in ready["qualities"]:
         target = int(q["quality"][:-1])
+        assert f"/variants/reels/{reel.video_uid}/" in q["url"]      # the URL never shows the numeric id
         file = static_root / q["url"].split("/static/", 1)[1]
         assert file.is_file() and file.stat().st_size == q["file_size"] > 0
         w, h = _probe(file)
@@ -78,7 +79,7 @@ def test_video_qualities_landscape(client, db, make_user, static_root):
     db.add(video)
     db.commit()
     client.login(owner)
-    assert client.get(f"/api/videos/{video.id}/qualities").json()["processing_qualities"] == [
+    assert client.get(f"/api/videos/uid/{video.video_uid}/qualities").json()["processing_qualities"] == [
         "144p", "240p", "360p", "480p"]
     body = client.get("/api/videos/uid/vid-q-1/qualities").json()
     assert body["available_qualities"] == ["144p", "240p", "360p", "480p"]
@@ -243,7 +244,7 @@ def test_skip_access_and_unknown_duration(client, db, make_user):
     assert _skip(client, public, current_position_seconds=0, direction="forward").status_code == 200
     r = client.post("/api/videos/uid/no-such-video/playback/skip", json={"current_position_seconds": 0, "direction": "forward"})
     assert r.status_code == 404
-    r = client.post(f"/api/videos/{public.id}/playback/skip", json={"current_position_seconds": 50, "side": "left"})
+    r = client.post(f"/api/videos/uid/{public.video_uid}/playback/skip", json={"current_position_seconds": 50, "side": "left"})
     assert r.status_code == 200 and r.json()["position_seconds"] == 40              # numeric id route
     unknown = _long_video(db, owner, duration=None)
     r = _skip(client, unknown, current_position_seconds=0, direction="forward")

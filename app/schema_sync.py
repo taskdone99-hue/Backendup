@@ -169,6 +169,8 @@ _REQUIRED_UNIQUE_INDEXES: list[tuple[str, str, str]] = [
 # MySQL native ENUM columns whose value set grew in models.py.
 _REQUIRED_ENUMS: dict[tuple[str, str], tuple[list[str], bool]] = {
     ("shares", "content_type"): (["post", "reel", "video"], False),
+    # Long videos in saved collections (a collection row points at saved_items).
+    ("saved_items", "target_type"): (["post", "reel", "audio", "series", "video"], False),
     # Report screen: "Pretending to be someone else".
     ("reports", "reason"): ([
         "spam", "nudity_or_sexual_content", "hate_speech_or_symbols", "harassment_or_bullying",
@@ -238,9 +240,11 @@ def sync_schema(engine: Engine) -> list[str]:
             col = next((c for c in inspector.get_columns(table) if c["name"] == column), None)
             if col is None:
                 continue
-            current = set(getattr(col["type"], "enums", []) or [])
-            if current and not set(values) <= current:
-                merged = list(dict.fromkeys([*sorted(current), *values]))
+            current = list(getattr(col["type"], "enums", []) or [])
+            if current and not set(values) <= set(current):
+                # Keep the existing order and only append: MySQL then changes
+                # the definition alone instead of rewriting every row.
+                merged = list(dict.fromkeys([*current, *values]))
                 enum_sql = ",".join(f"'{v}'" for v in merged)
                 null_sql = "NULL" if nullable else "NOT NULL"
                 run(f"ALTER TABLE {table} MODIFY COLUMN {column} ENUM({enum_sql}) {null_sql}")

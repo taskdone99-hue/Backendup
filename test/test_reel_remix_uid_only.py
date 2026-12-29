@@ -157,7 +157,7 @@ def test_share_link_and_public_page_use_the_uid(client, db, make_user, make_reel
     client.login(None)
     r = client.get(f"/api/share/reels/uid/{reel.video_uid}/link")
     assert r.status_code == 200
-    assert r.json() == {"reel_id": reel.id, "url": f"https://app.test/r/{reel.video_uid}"}  # format unchanged
+    assert r.json() == {"reel_uid": reel.video_uid, "url": f"https://app.test/r/{reel.video_uid}"}
     assert client.get("/api/share/reels/uid/nope/link").status_code == 404
 
     page = client.get(f"/r/{reel.video_uid}")
@@ -192,7 +192,7 @@ def test_published_reel_settings_by_uid(client, db, make_user, published):
     client.login(owner)
     r = client.put(f"{base}/audience", json={"audience": "followers"})
     assert r.status_code == 200, r.text
-    assert r.json()["audience"] == "followers" and r.json()["video_id"] == reel.id
+    assert r.json()["audience"] == "followers" and r.json()["reel_uid"] == reel.video_uid and "video_id" not in r.json()
     r = client.put(f"{base}/language", json={"language": "en"})
     assert r.status_code == 200 and r.json()["language"] == "English"
     r = client.put(f"{base}/engagement-settings", json={"hide_like_count": True, "remixing_enabled": False})
@@ -292,7 +292,7 @@ def test_core_reel_uid_routes(client, db, make_user, make_reel):
     uid = reel.video_uid
     client.login(fan)
     got = client.get(f"/api/reels/uid/{uid}")
-    assert got.status_code == 200 and got.json()["video_uid"] == uid and got.json()["id"] == reel.id
+    assert got.status_code == 200 and got.json()["video_uid"] == uid and "id" not in got.json()
     assert client.post(f"/api/reels/uid/{uid}/save").json() == {"message": "Reel saved"}
     assert client.delete(f"/api/reels/uid/{uid}/save").json() == {"message": "Reel unsaved"}
     assert client.post(f"/api/reels/uid/{uid}/like").status_code == 201
@@ -337,13 +337,13 @@ def test_user_reels_list_returns_reel_uid_instead_of_video_uid(client, db, make_
         assert "video_uid" not in item
         assert "id" not in item and "remixed_from_id" not in item      # no numeric reel ids
         detail = client.get(f"/api/reels/uid/{reel.video_uid}").json()
-        assert detail["id"] == reel.id                                  # the detail API keeps its id
+        assert "id" not in detail and "remixed_from_id" not in detail    # nor in the detail API
         assert set(item) == (set(detail) - numeric_reel_ids) | {"reel_uid"}   # every other field kept
         for key, value in detail.items():
             if key in numeric_reel_ids:
                 continue
             if key == "remix_of" and value is not None:
-                assert item[key] == {k: v for k, v in value.items() if k != "id"}
+                assert item[key] == value and "id" not in value
             else:
                 assert item[key] == value, key
     assert items[with_sound.video_uid]["audio"]["id"] == sound.id       # audio / user ids are not reel ids
@@ -367,7 +367,7 @@ def test_other_reel_endpoints_keep_video_uid(client, make_user, make_reel):
     for path in ("/api/reels/feed", f"/api/users/{viewer.id}/saved/reels", "/api/reels/trending"):
         for item in client.get(path).json()["items"]:
             assert "video_uid" in item and "reel_uid" not in item, path
-            assert isinstance(item["id"], int), path   # only the user-reels list drops the numeric id
+            assert "id" not in item, path   # no list returns the numeric id
 
 
 # ---------------------------------------------------------------- subtitle tracks are listed for viewers (23 Dec)

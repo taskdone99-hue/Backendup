@@ -14,6 +14,7 @@ from app import models
 from app.auth import get_current_user
 from app.database import get_db
 from app.routers.watch_routes import _owner_period_stats
+from app.services import engagement
 
 router = APIRouter(tags=["KPP Partner Program", "Creator Analytics"])
 
@@ -206,10 +207,42 @@ def update_kpp_application_status(application_id: int, payload: KPPApplicationSt
 PERIODS = {"7d": 7, "30d": 30, "90d": 90, "365d": 365}
 
 
-def _views(db, user_id, start, end):
-    return db.query(models.ReelInsightEvent).join(models.Reel, models.Reel.id == models.ReelInsightEvent.reel_id).filter(
-        models.Reel.user_id == user_id, models.ReelInsightEvent.event_type == "view",
-        models.ReelInsightEvent.created_at >= start, models.ReelInsightEvent.created_at < end)
+def _views(db, user_id, start, end, kind="reel"):
+    Content, Event, column = {
+        "reel": (models.Reel, models.ReelInsightEvent, models.ReelInsightEvent.reel_id),
+        "video": (models.Video, models.VideoInsightEvent, models.VideoInsightEvent.video_id),
+    }[kind]
+    return db.query(Event).join(Content, Content.id == column).filter(
+        Content.user_id == user_id, Event.event_type == "view",
+        Event.created_at >= start, Event.created_at < end)
+
+
+def _view_rows(db, user_id, start, end, kind):
+    """[(viewer_id, created_at)] of the creator's reels or long videos."""
+    Event = models.ReelInsightEvent if kind == "reel" else models.VideoInsightEvent
+    return _views(db, user_id, start, end, kind).with_entities(Event.viewer_id, Event.created_at).all()
+
+
+def _content_totals(db, user_id, start, end) -> dict:
+    """Views, shares, share views and saves per content type, from the same
+    records and helpers as the reel / long-video insights pages."""
+    result = {}
+    for kind, Content in (("reel", models.Reel), ("video", models.Video)):
+        ids = db.query(Content.id).filter(Content.user_id == user_id)
+        rows = _view_rows(db, user_id, start, end, kind)
+        shares = engagement.share_stats(db, kind, ids, start, end)
+        if kind == "reel":
+            saves = db.query(func.count(models.SavedItem.id)).filter(
+                models.SavedItem.target_type == models.SavedItemType.reel, models.SavedItem.target_id.in_(ids),
+                models.SavedItem.created_at >= start, models.SavedItem.created_at < end)
+        else:
+            saves = db.query(func.count(models.VideoSavedItem.id)).filter(
+                models.VideoSavedItem.video_id.in_(ids),
+                models.VideoSavedItem.created_at >= start, models.VideoSavedItem.created_at < end)
+        result[kind] = {"rows": rows, "total_views": len(rows), "viewers": {viewer for viewer, _ in rows},
+                        "total_shares": shares["total_shares"], "total_share_views": shares["total_share_views"],
+                        "total_saves": int(saves.scalar() or 0)}
+    return result
 
 
 def _change(current, previous):
@@ -236,13 +269,18 @@ def analytics_dashboard(period: str = Query("30d", pattern="^(7d|30d|90d|365d)$"
     now = _now()
     days = PERIODS[period]
     start, previous_start = now - timedelta(days=days), now - timedelta(days=days * 2)
-    current, previous = _views(db, user.id, start, now), _views(db, user.id, previous_start, start)
-    views = int(current.count())
-    unique = int(current.with_entities(func.count(func.distinct(models.ReelInsightEvent.viewer_id))).scalar() or 0)
+    current, previous = _content_totals(db, user.id, start, now), _content_totals(db, user.id, previous_start, start)
+
+    def both(totals, key):
+        return sum(part[key] for part in totals.values())
+
+    def unique_viewers(totals):              # someone who watched a reel and a video is one person
+        return len(set().union(*(part["viewers"] for part in totals.values())))
+
+    views, unique = both(current, "total_views"), unique_viewers(current)
     # Watch time uses server-validated completed WatchSession rows, not client-reported durations.
     watch = _owner_watch_seconds(db, user.id, start, now)
-    prev_views = int(previous.count())
-    prev_unique = int(previous.with_entities(func.count(func.distinct(models.ReelInsightEvent.viewer_id))).scalar() or 0)
+    prev_views, prev_unique = both(previous, "total_views"), unique_viewers(previous)
     prev_watch = _owner_watch_seconds(db, user.id, previous_start, start)
     followers = int(db.query(func.count(models.Follow.id)).filter(models.Follow.following_id == user.id).scalar() or 0)
     new_followers = int(db.query(func.count(models.Follow.id)).filter(models.Follow.following_id == user.id,
@@ -257,9 +295,9 @@ def analytics_dashboard(period: str = Query("30d", pattern="^(7d|30d|90d|365d)$"
 
     # Last 48 hours, bucketed hourly (zero buckets are included for chart stability).
     rt_start = now - timedelta(hours=48)
-    rt_rows = _views(db, user.id, rt_start, now).with_entities(models.ReelInsightEvent.created_at).all()
+    rt_rows = [row for kind in ("reel", "video") for row in _view_rows(db, user.id, rt_start, now, kind)]
     hourly = Counter()
-    for (created_at,) in rt_rows:
+    for _, created_at in rt_rows:
         dt = _utc(created_at)
         if dt:
             bucket = dt.replace(minute=0, second=0, microsecond=0)
@@ -270,9 +308,8 @@ def analytics_dashboard(period: str = Query("30d", pattern="^(7d|30d|90d|365d)$"
         rt_timeline.append({"timestamp": bucket.isoformat(), "views": hourly[bucket.isoformat()]})
         bucket += timedelta(hours=1)
 
-    daily_rows = current.with_entities(models.ReelInsightEvent.created_at).all()
     daily = Counter()
-    for (created_at,) in daily_rows:
+    for _, created_at in [row for part in current.values() for row in part["rows"]]:
         dt = _utc(created_at)
         if dt:
             daily[dt.date().isoformat()] += 1
@@ -284,18 +321,26 @@ def analytics_dashboard(period: str = Query("30d", pattern="^(7d|30d|90d|365d)$"
         "period": period, "period_start": start.isoformat(), "generated_at": now.isoformat(),
         "profile": {"user_id": user.id, "username": user.username, "display_name": user.full_name},
         "metrics": {
-            "total_views": {"value": views, "change_percent": _change(views, prev_views), "source": "reel_insight_events"},
-            "unique_views": {"value": unique, "change_percent": _change(unique, prev_unique), "source": "distinct_reel_viewers"},
+            "total_views": {"value": views, "change_percent": _change(views, prev_views), "source": "reel_and_video_insight_events"},
+            "unique_views": {"value": unique, "change_percent": _change(unique, prev_unique), "source": "distinct_reel_and_video_viewers"},
+            **{key: {"value": both(current, key), "change_percent": _change(both(current, key), both(previous, key)), "source": source}
+               for key, source in (("total_shares", "in_app_shares_and_share_events"), ("total_share_views", "share_view_events"),
+                                   ("total_saves", "saved_items"))},
             "watch_time_hours": {"value": watch_hours, "change_percent": _change(watch_hours, previous_hours), "source": "validated_watch_sessions"},
             "followers": {"value": followers, "new_in_period": new_followers, "change_percent": _change(new_followers, prev_followers), "source": "follows"},
             "estimated_revenue": {"value": None, "currency": None, "change_percent": None,
                                   "availability": "unavailable_admob_does_not_send_revenue_to_backend"},
             "creator_earnings": {"items": earnings_items, "source": "creator_earnings_ledger"},
         },
+        "by_content_type": {
+            name: {"total_views": part["total_views"], "unique_viewers": len(part["viewers"]), "total_shares": part["total_shares"],
+                   "total_share_views": part["total_share_views"], "total_saves": part["total_saves"]}
+            for name, part in (("reels", current["reel"]), ("long_videos", current["video"]))
+        },
         "realtime_views": {"window_hours": 48, "total": sum(hourly.values()), "timeline": rt_timeline},
         "views_timeline": timeline,
-        "data_scope": {"views": "Reel playback insight events only; standard post views are not currently tracked in a unified event source",
-                       "unique_views": "Distinct viewer accounts across the creator's Reels in the selected period",
+        "data_scope": {"views": "Reel and long-video playback insight events; standard post views are not currently tracked in a unified event source",
+                       "unique_views": "Distinct viewer accounts across the creator's Reels and long videos in the selected period",
                        "watch_time": "Sum of valid, completed watch sessions attributed to the creator's Reels; self-views excluded",
                        "revenue": "AdMob revenue is unavailable because the backend stores impressions and clicks only"},
     }

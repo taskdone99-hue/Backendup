@@ -244,7 +244,7 @@ def test_reel_scoped_request_requires_owning_the_reel(client, db, make_user, mak
     bobs_reel = make_reel(bob)
     client.login(alice)
 
-    response = _create(client, bob.id, reel_id=bobs_reel.id)
+    response = _create(client, bob.id, reel_uid=bobs_reel.video_uid)
 
     assert response.status_code == 403
     assert "own" in _error(response).lower()
@@ -254,7 +254,7 @@ def test_missing_reel_returns_404(client, db, make_user):
     alice, bob = make_user("alice"), make_user("bob")
     client.login(alice)
 
-    assert _create(client, bob.id, reel_id=999_999).status_code == 404
+    assert _create(client, bob.id, reel_uid="no-such-reel").status_code == 404
 
 
 def test_general_and_reel_scoped_requests_coexist(client, db, make_user, make_reel):
@@ -262,10 +262,10 @@ def test_general_and_reel_scoped_requests_coexist(client, db, make_user, make_re
     reel = make_reel(alice)
     client.login(alice)
 
-    assert _create(client, bob.id, reel_id=reel.id).status_code == 201
+    assert _create(client, bob.id, reel_uid=reel.video_uid).status_code == 201
     assert _create(client, bob.id).status_code == 201
     # ...but a second request at the same scope is still a duplicate.
-    assert _create(client, bob.id, reel_id=reel.id).status_code == 409
+    assert _create(client, bob.id, reel_uid=reel.video_uid).status_code == 409
 
 
 def test_cannot_re_invite_an_existing_reel_collaborator(client, db, make_user, make_reel):
@@ -275,7 +275,7 @@ def test_cannot_re_invite_an_existing_reel_collaborator(client, db, make_user, m
     db.commit()
     client.login(alice)
 
-    response = _create(client, bob.id, reel_id=reel.id)
+    response = _create(client, bob.id, reel_uid=reel.video_uid)
 
     assert response.status_code == 409
     assert "already a collaborator" in _error(response).lower()
@@ -318,7 +318,7 @@ def test_accept_tags_the_partner_on_the_reel(client, db, make_user, make_reel):
     alice, bob = make_user("alice"), make_user("bob")
     reel = make_reel(alice)
     client.login(alice)
-    request_id = _create(client, bob.id, reel_id=reel.id).json()["id"]
+    request_id = _create(client, bob.id, reel_uid=reel.video_uid).json()["id"]
 
     client.login(bob)
     client.post(f"{ENDPOINT}/{request_id}/accept")
@@ -423,7 +423,7 @@ def test_reject_does_not_tag_a_collaborator(client, db, make_user, make_reel):
     alice, bob = make_user("alice"), make_user("bob")
     reel = make_reel(alice)
     client.login(alice)
-    request_id = _create(client, bob.id, reel_id=reel.id).json()["id"]
+    request_id = _create(client, bob.id, reel_uid=reel.video_uid).json()["id"]
 
     client.login(bob)
     client.post(f"{ENDPOINT}/{request_id}/reject")
@@ -474,3 +474,85 @@ def test_outsider_cannot_read_a_request(client, db, make_user):
 
     client.login(carol)
     assert client.get(f"{ENDPOINT}/{request_id}").status_code == 403
+
+
+# ---------------------------------------------------------------- 24 Dec: Revenue split rules and collaboration invites by reel_uid (reel_uid used to be ignored: the invite became a general one).
+
+import pytest  # noqa: E402
+
+@pytest.fixture()
+def ff_scene(db, make_user, make_reel, follow):
+    owner, fan, other = make_user("ff_owner"), make_user("ff_fan"), make_user("ff_other")
+    follow(fan, owner)
+    reel = make_reel(owner, duration_seconds=10)
+    return owner, fan, other, reel
+
+def test_revenue_split_rules(client, db, ff_scene, make_user):
+    owner, fan, other, reel = ff_scene
+    collab = make_user("ff_collab")
+    db.add(models.ReelCollaborator(reel_id=reel.id, user_id=collab.id)); db.commit()
+    url = f"/api/reels/{reel.video_uid}/revenue-split"
+    ok = {"splits": [{"user_id": owner.id, "percentage": 70}, {"user_id": collab.id, "percentage": 30}]}
+    client.login(owner)
+    r = client.put(url, json=ok)
+    assert r.status_code == 200 and r.json()["splits"] == ok["splits"]
+    for bad in ([(owner.id, 60), (collab.id, 30)], [(owner.id, 80), (collab.id, 30)], [(owner.id, 101)],
+                [(owner.id, 110), (collab.id, -10)], [(owner.id, 50), (owner.id, 50)], [(owner.id, 50), (other.id, 50)]):
+        assert client.put(url, json={"splits": [{"user_id": u, "percentage": p} for u, p in bad]}).status_code == 400, bad
+    assert client.put(url, json={"splits": [{"user_id": owner.id, "percentage": 66.5},
+                                            {"user_id": collab.id, "percentage": 33.5}]}).status_code == 400
+    assert client.put(url, json={"splits": []}).status_code == 400
+    rows = sorted(r.percentage for r in db.query(models.ReelRevenueShare).filter_by(reel_id=reel.id))
+    assert rows == [30, 70]  # rejected requests changed nothing
+    client.login(other)
+    assert client.put(url, json=ok).status_code == 403 and client.get(url).status_code == 403
+    client.login(collab)
+    assert client.put(url, json={"splits": [{"user_id": collab.id, "percentage": 100}]}).status_code == 403
+    client.login(None)
+    assert client.put(url, json=ok).status_code == 401
+
+def test_collaboration_by_reel_uid_accept_reject_and_permissions(client, db, ff_scene, make_user):
+    owner, fan, other, reel = ff_scene
+    partner = make_user("ff_partner")
+    client.login(owner)
+    r = client.post("/api/creator-collaborations", json={"partner_user_id": partner.id, "reel_uid": reel.video_uid,
+                                                         "proposed_revenue_share_percentage": 30})
+    assert r.status_code == 201, r.text
+    req = r.json()
+    assert (req["status"], req["reel_uid"]) == ("pending", reel.video_uid) and "reel_id" not in req
+    assert client.post("/api/creator-collaborations",
+                       json={"partner_user_id": partner.id, "reel_uid": reel.video_uid}).status_code == 409
+    client.login(partner)
+    pending = client.get("/api/creator-collaborations?direction=incoming&status=pending").json()
+    assert [i["id"] for i in pending["items"]] == [req["id"]] and pending["items"][0]["reel_uid"] == reel.video_uid
+    client.login(other)
+    assert client.post(f"/api/creator-collaborations/{req['id']}/accept").status_code == 403
+    client.login(partner)
+    acc = client.post(f"/api/creator-collaborations/{req['id']}/accept")
+    assert acc.status_code == 200 and acc.json()["status"] == "accepted"
+    assert db.query(models.ReelCollaborator).filter_by(reel_id=reel.id, user_id=partner.id).count() == 1
+    # a collaborator is not an owner
+    assert client.put(f"/api/reels/uid/{reel.video_uid}/metadata", json={"caption": "mine"}).status_code == 403
+    assert client.delete(f"/api/reels/uid/{reel.video_uid}").status_code == 403
+    db.refresh(reel)
+    assert reel.user_id == owner.id
+
+    client.login(owner)
+    rej = client.post("/api/creator-collaborations", json={"partner_user_id": fan.id, "reel_uid": reel.video_uid}).json()
+    client.login(fan)
+    assert client.post(f"/api/creator-collaborations/{rej['id']}/reject").json()["status"] == "rejected"
+    assert db.query(models.ReelCollaborator).filter_by(reel_id=reel.id, user_id=fan.id).count() == 0
+
+def test_collaboration_reel_uid_validation(client, ff_scene, make_user, make_reel):
+    owner, fan, other, reel = ff_scene
+    client.login(other)
+    # someone else's reel: refused (reel_uid used to be silently ignored -> a general invite)
+    r = client.post("/api/creator-collaborations", json={"partner_user_id": fan.id, "reel_uid": reel.video_uid})
+    assert r.status_code == 403
+    r = client.post("/api/creator-collaborations", json={"partner_user_id": fan.id, "reel_uid": "no-such-reel"})
+    assert r.status_code == 404 and r.json()["message"] == "Reel not found"
+    mine = make_reel(other)
+    both = client.post("/api/creator-collaborations", json={"partner_user_id": fan.id, "reel_uid": mine.video_uid, "reel_id": mine.id})
+    assert both.status_code == 422
+    general = client.post("/api/creator-collaborations", json={"partner_user_id": fan.id})
+    assert general.status_code == 201 and general.json()["reel_uid"] is None and "reel_id" not in general.json()

@@ -34,6 +34,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app import models, schemas
+from app.services import engagement
 
 logger = logging.getLogger("comment_automation")
 
@@ -81,23 +82,6 @@ def missing_fields(a: models.CommentDMAutomation) -> list[str]:
     if not a.buttons:
         missing.append("buttons")
     return missing
-
-
-def content_id_for_uid(db: Session, content_type: str, content_uid: str) -> int:
-    """Numeric id of the reel / long video with this video_uid (404 if none)."""
-    model = CONTENT_MODELS[content_type]
-    row = db.query(model.id).filter(model.video_uid == content_uid).first()
-    if row is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, f"{content_type.capitalize()} not found")
-    return row[0]
-
-
-def content_uid_for(db: Session, content_type: str | None, content_id: int | None) -> str | None:
-    if content_type not in ("reel", "video") or content_id is None:
-        return None
-    model = CONTENT_MODELS[content_type]
-    row = db.query(model.video_uid).filter(model.id == content_id).first()
-    return row[0] if row else None
 
 
 def require_owned_content(db: Session, owner: models.User, content_type: str | None, content_id: int | None):
@@ -168,11 +152,35 @@ def stats(db: Session, automation_id: int) -> dict:
     }
 
 
-def to_out(db: Session, a: models.CommentDMAutomation) -> schemas.CommentDMFlowAutomationOut:
+def _split_ref(content_type: str | None, public_id) -> dict:
+    """content_uid for a reel / video, content_id for a post."""
+    is_uid = content_type in engagement.UID_MODELS
+    return {"content_id": None if is_uid else public_id, "content_uid": public_id if is_uid else None}
+
+
+def outs(db: Session, rows) -> list[schemas.CommentDMFlowAutomationOut]:
+    refs = engagement.public_ids(db, [(a.content_type, a.content_id) for a in rows])
+    return [to_out(db, a, refs) for a in rows]
+
+
+def execution_outs(db: Session, rows) -> list[schemas.CommentDMFlowExecutionOut]:
+    refs = engagement.public_ids(db, [(r.content_type, r.content_id) for r in rows])
+    items = []
+    for row in rows:
+        out = schemas.CommentDMFlowExecutionOut.model_validate(row)
+        ref = _split_ref(row.content_type, refs.get((row.content_type, row.content_id)))
+        out.content_id, out.content_uid = ref["content_id"], ref["content_uid"]
+        items.append(out)
+    return items
+
+
+def to_out(db: Session, a: models.CommentDMAutomation, refs: dict | None = None) -> schemas.CommentDMFlowAutomationOut:
+    if refs is None:
+        refs = engagement.public_ids(db, [(a.content_type, a.content_id)])
     return schemas.CommentDMFlowAutomationOut(
         id=a.id, user_id=a.user_id, name=a.name, status=a.status, is_live=a.status == "active",
-        content_type=a.content_type, content_id=a.content_id,
-        content_uid=content_uid_for(db, a.content_type, a.content_id),
+        content_type=a.content_type,
+        **_split_ref(a.content_type, refs.get((a.content_type, a.content_id))),
         reply_enabled=a.reply_enabled, reply_message=a.reply_message,
         keywords=[k.keyword for k in a.keywords], dm_message=a.dm_message,
         reaction_label=a.reaction_label, hook_message=a.hook_message,

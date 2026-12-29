@@ -12,6 +12,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
+from app.services import engagement
 from app.services.video_settings_service import require_reel_viewable
 from app.services.remix_rules import require_author_visible
 
@@ -19,7 +20,9 @@ router = APIRouter(tags=["Reel Insights"])
 
 
 class ReelInsightEventIn(BaseModel):
-    event_type: Literal["view", "progress", "skip"]
+    # view / progress / skip: playback. share: sent outside the app (link
+    # copied, WhatsApp, ...). share_view: opened from a shared link.
+    event_type: Literal["view", "progress", "skip", "share", "share_view"]
     source: Literal[
         "profile", "feed", "reels_tab", "explore", "stories",
         "suggested_content", "search", "other",
@@ -200,11 +203,7 @@ def _period_interactions(db: Session, reel_id: int, start: datetime | None) -> d
             db, models.Comment, start,
             models.Comment.reel_id == reel_id,
         ),
-        "shares": _period_interaction_count(
-            db, models.Share, start,
-            models.Share.content_type == models.ShareContentType.reel,
-            models.Share.content_id == reel_id,
-        ),
+        "shares": engagement.share_stats(db, "reel", reel_id, start)["total_shares"],
         "saves": _period_interaction_count(
             db, models.SavedItem, start,
             models.SavedItem.target_type == models.SavedItemType.reel,
@@ -219,7 +218,8 @@ def record_reel_insight_event(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    """Record playback events. The Reel owner cannot inflate their own insights."""
+    """Record playback, share and shared-link events. The Reel owner cannot
+    inflate their own insights (only their own `share` counts)."""
     reel = db.query(models.Reel).filter(models.Reel.id == reel_id).first()
     if reel is None:
         raise HTTPException(status_code=404, detail="Reel not found")
@@ -227,11 +227,9 @@ def record_reel_insight_event(
     require_author_visible(db, reel.user, user.id)
     require_reel_viewable(db, reel, user.id)
 
-    if reel.user_id == user.id:
-        raise HTTPException(
-            status_code=400,
-            detail="Creator playback is not counted in insights",
-        )
+    problem = engagement.share_event_error(data.event_type, data.client_event_id, reel.user_id == user.id)
+    if problem:
+        raise HTTPException(status_code=problem[0], detail=problem[1])
 
     follows = db.query(models.Follow.id).filter(
         models.Follow.follower_id == user.id,
@@ -276,6 +274,18 @@ def record_reel_insight_event(
     }
 
 
+def _share_and_save_totals(db: Session, kind: str, content_id: int, start: datetime | None, saves: int) -> dict:
+    """Same block in reel and long-video insights."""
+    stats = engagement.share_stats(db, kind, content_id, start)
+    return {
+        "total_shares": stats["total_shares"],
+        "total_share_views": stats["total_share_views"],
+        "total_saves": saves,
+        "share_breakdown": {k: stats[k] for k in ("in_app_shares", "external_shares", "total_share_views", "unique_share_viewers")},
+        "saves_in_collections": engagement.saves_in_collections_count(db, kind, content_id),
+    }
+
+
 def reel_insights_overview(
     reel_id: int,
     period: InsightsPeriod = Query("lifetime"),
@@ -316,11 +326,14 @@ def reel_insights_overview(
     interactions = _period_interactions(db, reel_id, start)
 
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "period": period,
         "period_start": start.isoformat() if start else None,
         "views": views,
+        "total_views": views,
         "reach": reach,
+        "unique_viewers": reach,
+        **_share_and_save_totals(db, "reel", reel_id, start, interactions["saves"]),
         "total_watch_time_seconds": total_watch_seconds,
         "average_watch_time_seconds": (
             round(total_watch_seconds / watch_event_count, 2)
@@ -352,6 +365,7 @@ def _engagement_counts(db: Session, reel_id: int) -> dict:
     return {
         "total_interactions": total,
         **interactions,
+        "share_views": engagement.share_stats(db, "reel", reel_id)["total_share_views"],
         "reposts": None,
         "availability": {
             "reposts": "unavailable_without_repost_tracking",
@@ -450,7 +464,7 @@ def reel_insights_engagement(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
+    reel = _owned_reel(db, reel_id, user)
 
     reach = _reach_counts(db, reel_id)
     views = _view_breakdown(db, reel_id)
@@ -463,7 +477,7 @@ def reel_insights_engagement(
     )
 
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "reach": reach,
         "viewing": views,
         "reach_sources": sources,
@@ -480,8 +494,8 @@ def reel_insights_reach(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
-    return {"reel_id": reel_id, **_reach_counts(db, reel_id)}
+    reel = _owned_reel(db, reel_id, user)
+    return {"reel_uid": reel.video_uid, **_reach_counts(db, reel_id)}
 
 
 def reel_insights_views(
@@ -489,8 +503,8 @@ def reel_insights_views(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
-    return {"reel_id": reel_id, **_view_breakdown(db, reel_id)}
+    reel = _owned_reel(db, reel_id, user)
+    return {"reel_uid": reel.video_uid, **_view_breakdown(db, reel_id)}
 
 
 def reel_insights_interactions(
@@ -498,8 +512,8 @@ def reel_insights_interactions(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
-    return {"reel_id": reel_id, **_engagement_counts(db, reel_id)}
+    reel = _owned_reel(db, reel_id, user)
+    return {"reel_uid": reel.video_uid, **_engagement_counts(db, reel_id)}
 
 
 def reel_insights_timeline(
@@ -510,7 +524,7 @@ def reel_insights_timeline(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
+    reel = _owned_reel(db, reel_id, user)
     now = datetime.now(timezone.utc)
 
     if days is not None and period == "7d":
@@ -584,7 +598,7 @@ def reel_insights_timeline(
         bucket = _next_timeline_bucket(bucket, granularity)
 
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "period": selected_period,
         "audience": audience,
         "granularity": granularity,
@@ -601,7 +615,7 @@ def reel_insights_impact_rates(
     user: models.User = Depends(get_current_user),
 ):
     """Calculate interaction rates using views and interactions in the same period."""
-    _owned_reel(db, reel_id, user)
+    reel = _owned_reel(db, reel_id, user)
 
     now = datetime.now(timezone.utc)
     start = _period_start(period, now)
@@ -624,7 +638,7 @@ def reel_insights_impact_rates(
         return round((count / views) * 100, 2) if views else None
 
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "period": period,
         "period_start": start.isoformat() if start else None,
         "denominator_views": views,
@@ -647,13 +661,13 @@ def reel_insights_retention(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
+    reel = _owned_reel(db, reel_id, user)
     rows = _events(db, reel_id).filter(
         models.ReelInsightEvent.event_type.in_(("progress", "view")),
         models.ReelInsightEvent.progress_percent.isnot(None),
     ).all()
     if not rows:
-        return {"reel_id": reel_id, "available": False, "data": []}
+        return {"reel_uid": reel.video_uid, "available": False, "data": []}
 
     def bucket(value) -> int:
         return min(100, int(float(value) // 5) * 5)
@@ -689,7 +703,7 @@ def reel_insights_retention(
     completed = sum(1 for top in furthest.values() if top >= 100)
 
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "available": bool(data),
         "data": data,
         # Completion = viewers who reached 100 % of the reel (new, additive).
@@ -706,7 +720,7 @@ def reel_insights_sources(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
+    reel = _owned_reel(db, reel_id, user)
     breakdown = _source_breakdown(db, reel_id)
 
     data = []
@@ -722,7 +736,7 @@ def reel_insights_sources(
         data.append({**item, "views": event_count})
 
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "available": breakdown["available"],
         "total_attributed_views": sum(item["views"] for item in data),
         "total_attributed_accounts": breakdown["total_attributed_accounts"],
@@ -756,7 +770,7 @@ def reel_audience_summary(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
+    reel = _owned_reel(db, reel_id, user)
     viewers = _unique_viewers(db, reel_id).all()
 
     with_dob = sum(
@@ -770,8 +784,10 @@ def reel_audience_summary(
     )
 
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "unique_viewers": len(viewers),
+        "total_views": int(_events(db, reel_id).filter(models.ReelInsightEvent.event_type == "view").count()),
+        "audience": engagement.viewer_split(db, reel.user_id, {viewer.id for viewer in viewers}),
         "categories": {
             "age": {
                 "available": with_dob > 0,
@@ -800,12 +816,48 @@ def reel_audience_viewers_status(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
+    reel = _owned_reel(db, reel_id, user)
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "available": False,
         "status": "unavailable",
         "reason": "individual_viewer_identities_not_exposed",
+    }
+
+
+def age_breakdown(viewers) -> dict:
+    """Age groups of the viewers who gave a date of birth (reels and long videos)."""
+    today = datetime.now(timezone.utc).date()
+    groups = [("13-17", 13, 17), ("18-24", 18, 24), ("25-34", 25, 34), ("35-44", 35, 44),
+              ("45-54", 45, 54), ("55-64", 55, 64), ("65+", 65, None)]
+    counts = {label: 0 for label, _, _ in groups}
+    for viewer in viewers:
+        if viewer.date_of_birth is None:
+            continue
+        age = _age_on(viewer.date_of_birth, today)
+        for label, lower, upper in groups:
+            if age >= lower and (upper is None or age <= upper):
+                counts[label] += 1
+                break
+    return _breakdown("age_group", counts)
+
+
+def gender_breakdown(viewers) -> dict:
+    counts = {"male": 0, "female": 0, "non_binary": 0}
+    for viewer in viewers:
+        value = getattr(viewer.gender, "value", viewer.gender)
+        if value in counts:
+            counts[value] += 1
+    return _breakdown("gender", counts)
+
+
+def _breakdown(key: str, counts: dict[str, int]) -> dict:
+    total = sum(counts.values())
+    return {
+        "available": total > 0,
+        "status": "available" if total else "unavailable",
+        "denominator_viewers": total,
+        "data": [{key: label, "viewers": n, "percentage": _percentage(n, total)} for label, n in counts.items()] if total else [],
     }
 
 
@@ -814,49 +866,8 @@ def reel_audience_age(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
-    today = datetime.now(timezone.utc).date()
-
-    viewers = [
-        viewer
-        for viewer in _unique_viewers(db, reel_id).all()
-        if viewer.date_of_birth is not None
-    ]
-
-    groups = [
-        ("13-17", 13, 17),
-        ("18-24", 18, 24),
-        ("25-34", 25, 34),
-        ("35-44", 35, 44),
-        ("45-54", 45, 54),
-        ("55-64", 55, 64),
-        ("65+", 65, None),
-    ]
-    counts = {label: 0 for label, _, _ in groups}
-
-    for viewer in viewers:
-        age = _age_on(viewer.date_of_birth, today)
-        for label, lower, upper in groups:
-            if age >= lower and (upper is None or age <= upper):
-                counts[label] += 1
-                break
-
-    total = sum(counts.values())
-
-    return {
-        "reel_id": reel_id,
-        "available": total > 0,
-        "status": "available" if total else "unavailable",
-        "denominator_viewers": total,
-        "data": [
-            {
-                "age_group": label,
-                "viewers": counts[label],
-                "percentage": _percentage(counts[label], total),
-            }
-            for label, _, _ in groups
-        ] if total else [],
-    }
+    reel = _owned_reel(db, reel_id, user)
+    return {"reel_uid": reel.video_uid, **age_breakdown(_unique_viewers(db, reel_id).all())}
 
 
 def reel_audience_countries(
@@ -864,9 +875,9 @@ def reel_audience_countries(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
+    reel = _owned_reel(db, reel_id, user)
     return {
-        "reel_id": reel_id,
+        "reel_uid": reel.video_uid,
         "available": False,
         "status": "unavailable",
         "reason": "viewer_country_not_collected",
@@ -880,47 +891,13 @@ def reel_audience_gender(
     db: Session = Depends(get_db),
     user: models.User = Depends(get_current_user),
 ):
-    _owned_reel(db, reel_id, user)
-
-    viewers = _unique_viewers(db, reel_id).all()
-    labels = ("male", "female", "non_binary")
-    counts = {label: 0 for label in labels}
-
-    for viewer in viewers:
-        value = getattr(viewer.gender, "value", viewer.gender)
-        if value in counts:
-            counts[value] += 1
-
-    total = sum(counts.values())
-
-    return {
-        "reel_id": reel_id,
-        "available": total > 0,
-        "status": "available" if total else "unavailable",
-        "denominator_viewers": total,
-        "data": [
-            {
-                "gender": label,
-                "viewers": counts[label],
-                "percentage": _percentage(counts[label], total),
-            }
-            for label in labels
-        ] if total else [],
-    }
+    reel = _owned_reel(db, reel_id, user)
+    return {"reel_uid": reel.video_uid, **gender_breakdown(_unique_viewers(db, reel_id).all())}
 
 
 # UID aliases for every creator-facing analytics operation.
 def _reel_by_uid(db: Session, reel_uid: str) -> models.Reel:
-    uid = (reel_uid or "").strip()
-    reel = (
-        db.query(models.Reel)
-        .filter(models.Reel.video_uid == uid)
-        .first()
-        if uid else None
-    )
-    if reel is None:
-        raise HTTPException(status_code=404, detail="Reel not found")
-    return reel
+    return db.get(models.Reel, engagement.resolve_public_id(db, "reel", reel_uid))
 
 
 @router.post(

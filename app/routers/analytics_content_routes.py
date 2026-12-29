@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
+from app.services import engagement
 from app.routers.explore_routes import _count_sq, _n, _pattern, _tag_pattern
 
 router = APIRouter(prefix="/api/analytics", tags=["Creator Analytics"])
@@ -36,7 +37,8 @@ def _post_item(row: models.Post, likes: int, comments: int, hashtags: list[str])
 
 def _reel_item(row: models.Reel, views: int, likes: int, comments: int) -> dict:
     return {
-        "content_type": "reel", "id": row.id, "uid": row.video_uid, "title": row.title,
+        # reels, like long videos: uid only
+        "content_type": "reel", "uid": row.video_uid, "title": row.title,
         "caption": row.caption, "hashtags": _hashtag_list(row.hashtags), "media_url": row.video_url,
         "thumbnail_url": row.thumbnail_url, "created_at": row.created_at,
         "views_count": views, "likes_count": likes, "comments_count": comments,
@@ -70,6 +72,24 @@ def _merge_key(sort: str):
         created = (item["created_at"] is not None, item["created_at"], item.get("id") or 0, item.get("uid") or "")
         return ((item[field] or 0), *created) if field else created
     return key
+
+
+def _add_share_and_save_counts(db: Session, items: list[dict]) -> None:
+    """Same numbers as each item's insights page (posts have no share-view tracking)."""
+    numeric = {}
+    for kind, model in engagement.UID_MODELS.items():
+        uids = [i["uid"] for i in items if i["content_type"] == kind]
+        if uids:
+            numeric.update({(kind, uid): pk for uid, pk in db.query(model.video_uid, model.id).filter(model.video_uid.in_(uids))})
+    for item in items:
+        kind = item["content_type"]
+        pk = item["id"] if kind == "post" else numeric[(kind, item["uid"])]
+        stats = engagement.share_stats(db, kind, pk)
+        item["shares_count"] = stats["total_shares"]
+        item["share_views_count"] = None if kind == "post" else stats["total_share_views"]
+        item["saves_count"] = (
+            db.query(models.VideoSavedItem).filter_by(video_id=pk).count() if kind == "video"
+            else db.query(models.SavedItem).filter_by(target_type=models.SavedItemType(kind), target_id=pk).count())
 
 
 @router.get("/content", summary="Search my posts, reels and videos for analytics")
@@ -161,6 +181,7 @@ def search_analytics_content(
 
     items.sort(key=_merge_key(sort), reverse=True)
     selected = items[start:start + limit]
+    _add_share_and_save_counts(db, selected)
     return {
         "items": selected,
         "pagination": {

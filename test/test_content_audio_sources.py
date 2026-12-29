@@ -211,7 +211,7 @@ def test_extract_long_video_and_delete_clears_back_reference(client, make_user, 
     r = client.post("/api/audio/extract", json={"content_type": "video", "uid": video.video_uid})
     assert r.status_code == 201 and r.json()["source_video_uid"] == video.video_uid
     audio_id = r.json()["id"]
-    assert client.delete(f"/api/videos/{video.id}").status_code == 200
+    assert client.delete(f"/api/videos/uid/{video.video_uid}").status_code == 200
     db.expire_all()
     assert db.get(models.Audio, audio_id).source_video_id is None
 
@@ -258,7 +258,7 @@ def test_attach_replace_remove_and_preview(client, make_user, media, reel_with_a
         detail = client.get(f"/api/reels/uid/{row.video_uid}").json()
         assert detail["audio_source"] == "library" and detail["audio"]["audio_source"] == "library"
     else:
-        detail = client.get(f"/api/videos/{row.id}").json()
+        detail = client.get(f"/api/videos/uid/{row.video_uid}").json()
         assert detail["audio_source"] == "library" and detail["audio"]["id"] == lib.id
 
 
@@ -371,7 +371,7 @@ def test_reel_remix_default_uses_original_audio_and_credits_creator(client, make
     r = _remix(client, original, media)
     assert r.status_code == 201, r.text
     body = r.json()
-    assert body["remix_of"]["id"] == original.id and body["remix_of"]["user"]["id"] == owner.id
+    assert body["remix_of"]["video_uid"] == original.video_uid and body["remix_of"]["user"]["id"] == owner.id
     assert body["audio_source"] == "original"
     db.refresh(original)
     assert body["audio"]["id"] == original.audio_id
@@ -388,7 +388,7 @@ def test_reel_remix_with_library_audio(client, make_user, media, reel_with_audio
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["audio"]["id"] == lib.id and body["audio_source"] == "library"
-    assert body["remix_of"]["id"] == original.id  # attribution kept
+    assert body["remix_of"]["video_uid"] == original.video_uid  # attribution kept
     db.refresh(original)
     assert original.audio_id is None  # original reel untouched
 
@@ -433,7 +433,7 @@ def test_legacy_video_uid_alias_for_reel_remix_accepts_audio_source(client, make
                     files={"file": ("c.mp4", io.BytesIO(media["with_audio.mp4"]), "video/mp4")},
                     data={"title": "alias", "audio_source": "library", "audio_id": str(lib.id)})
     assert r.status_code == 201, r.text
-    assert r.json()["audio"]["id"] == lib.id and r.json()["remix_of"]["id"] == original.id
+    assert r.json()["audio"]["id"] == lib.id and r.json()["remix_of"]["video_uid"] == original.video_uid
 
 
 # ---------------------------------------------------------------- long video remix

@@ -133,8 +133,21 @@ def store_and_join(
     max_video_bytes: int = DEFAULT_MAX_VIDEO_BYTES,
     max_total_bytes: int | None = None,
     require_horizontal: bool = False,
+    editor_state: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Save, trim, normalize, filter and concatenate uploaded video clips."""
+    """Save, trim, normalize, filter and concatenate uploaded video clips.
+
+    With the mobile editor's payload (`editor_state.videos`, one entry per
+    clip) the clips are joined untouched: video_render_service draws every
+    edit from editor_state once, and can draw it again after a later edit."""
+    videos = (editor_state or {}).get("videos")
+    kept_seconds = None
+    if isinstance(videos, list) and videos:
+        if len(videos) != len(clip_files):
+            _bad(f"editor_state.videos has {len(videos)} entries for {len(clip_files)} clips")
+        parsed = video_render_service.parse_mobile_clips(editor_state, [])
+        clip_specs = [{"start": 0.0, "end": None, "keep_audio": spec.get("keep_audio", True)} for spec in clip_specs]
+        kept_seconds = [(c["start"], c["end"]) for c in parsed]
     if not video_render_service.ffmpeg_available():
         _bad("FFmpeg and ffprobe are required for multi-clip uploads", 503)
     if len(clip_files) != len(clip_specs) or not MIN_CLIPS <= len(clip_files) <= MAX_CLIPS:
@@ -203,7 +216,11 @@ def store_and_join(
             if end <= start:
                 _bad(f"clips[{index}]: trim end must be greater than trim start") 
             trimmed = end - start
-            total_duration += trimmed
+            if kept_seconds is not None:       # the limit is on what is published
+                a, b = kept_seconds[index]
+                total_duration += max(0.0, min(duration, duration if b is None else b) - min(a, duration))
+            else:
+                total_duration += trimmed
             segments.append({
                 "start": start,
                 "end": end,
@@ -212,6 +229,8 @@ def store_and_join(
                 "filter_id": spec.get("filter_id"),
                 "keep_audio": bool(spec.get("keep_audio", True)) and bool(info.get("has_audio")),
                 "has_audio": bool(info.get("has_audio")),
+                "source_width": info.get("width"),
+                "source_height": info.get("height"),
                 "crop": spec.get("crop"),
                 "zoom": spec.get("zoom"),
                 "position": spec.get("position"),
@@ -303,6 +322,9 @@ def store_and_join(
                     "zoom": item["zoom"],
                     "position": list(item["position"]) if item["position"] else None,
                     "rotation": item["rotation"],
+                    # size of the clip itself: smaller clips are padded to the first one's size
+                    "source_width": item["source_width"],
+                    "source_height": item["source_height"],
                 }
                 for i, item in enumerate(segments)
             ],
@@ -314,6 +336,14 @@ def store_and_join(
     finally:
         for path in saved_paths:
             path.unlink(missing_ok=True)
+
+
+def keep_clips(old_state: Any, new_state: dict[str, Any] | None) -> dict[str, Any] | None:
+    """An edit sends the editor's state without `clips` (where each joined
+    clip lies in the file, which only the server knows): carry it over."""
+    if isinstance(new_state, dict) and "clips" not in new_state and isinstance(old_state, dict) and old_state.get("clips"):
+        return {**new_state, "clips": old_state["clips"]}
+    return new_state
 
 
 def state_with_clips(editor_state: dict[str, Any] | None, joined: dict[str, Any]) -> dict[str, Any]:

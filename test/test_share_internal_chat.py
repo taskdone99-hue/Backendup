@@ -58,7 +58,7 @@ def test_share_post_to_new_recipient_creates_1on1_and_message(client, make_user,
     assert len(body["messages"]) == 1
     msg = body["messages"][0]
     assert msg["shared_post_id"] == post.id
-    assert msg["shared_reel_id"] is None
+    assert msg["shared_reel_uid"] is None
     assert msg["content"] == "check this out"
     assert msg["shared_post"]["is_available"] is True
     assert msg["shared_post"]["post_id"] == post.id
@@ -89,7 +89,7 @@ def test_share_reel_reuses_existing_1on1_conversation(client, make_user, make_re
     )
     cid = existing.json()["id"]
 
-    r = _internal_share(client, content_type="reel", content_id=reel.id, recipient_ids=[recipient.id])
+    r = _internal_share(client, content_type="reel", content_uid=reel.video_uid, recipient_ids=[recipient.id])
     assert r.status_code == 201, r.text
 
     client.login(recipient)
@@ -106,7 +106,7 @@ def test_share_fans_out_to_multiple_recipients(client, make_user, make_reel, fol
 
     client.login(sender)
     r = _internal_share(
-        client, content_type="reel", content_id=reel.id, recipient_ids=[bob.id, carol.id]
+        client, content_type="reel", content_uid=reel.video_uid, recipient_ids=[bob.id, carol.id]
     )
     assert r.status_code == 201, r.text
     assert len(r.json()["messages"]) == 2
@@ -116,7 +116,7 @@ def test_share_fans_out_to_multiple_recipients(client, make_user, make_reel, fol
         client.login(u)
         convos = _conversations(client)
         assert len(convos) == 1
-        assert any(m["shared_reel_id"] == reel.id for m in _messages(client, convos[0]["id"]))
+        assert any(m["shared_reel_uid"] == reel.video_uid for m in _messages(client, convos[0]["id"]))
 
 
 def test_share_into_existing_group_conversation(client, make_user, make_post, group_convo):
@@ -145,7 +145,7 @@ def test_share_can_combine_recipients_and_conversations(client, make_user, make_
     r = _internal_share(
         client,
         content_type="reel",
-        content_id=reel.id,
+        content_uid=reel.video_uid,
         recipient_ids=[dave.id],
         conversation_ids=[group_cid],
     )
@@ -175,13 +175,13 @@ def test_unknown_content_is_404(client, make_user):
 def test_deleted_content_is_404_and_sends_nothing(client, make_user, make_reel, db):
     sender, recipient = make_user("sender"), make_user("recipient")
     reel = make_reel(sender)
-    reel_id = reel.id
+    reel_uid = reel.video_uid
     db.delete(reel)
     db.commit()
 
     client.login(sender)
     r = _internal_share(
-        client, content_type="reel", content_id=reel_id, recipient_ids=[recipient.id]
+        client, content_type="reel", content_uid=reel_uid, recipient_ids=[recipient.id]
     )
     assert r.status_code == 404
 
@@ -232,7 +232,7 @@ def test_blocked_recipient_rejects_whole_request_atomically(client, make_user, m
     r = _internal_share(
         client,
         content_type="reel",
-        content_id=reel.id,
+        content_uid=reel.video_uid,
         recipient_ids=[ok_recipient.id, blocked_recipient.id],
     )
     assert r.status_code == 403
@@ -304,11 +304,11 @@ def test_dispatches_over_socket_and_notifies_offline_recipient(
     monkeypatch.setattr(chat_routes, "notify_user", fake_notify)
 
     client.login(sender)
-    r = _internal_share(client, content_type="reel", content_id=reel.id, recipient_ids=[recipient.id])
+    r = _internal_share(client, content_type="reel", content_uid=reel.video_uid, recipient_ids=[recipient.id])
     assert r.status_code == 201, r.text
 
     assert any(
-        recipient.id in ids and p["type"] == "message" and p["message"]["shared_reel_id"] == reel.id
+        recipient.id in ids and p["type"] == "message" and p["message"]["shared_reel_uid"] == reel.video_uid
         for ids, p in sent
     )
     assert (recipient.id, "Sent a reel") in pushes

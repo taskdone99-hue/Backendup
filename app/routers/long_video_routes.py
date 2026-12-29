@@ -21,6 +21,7 @@ from app.services.media_service import (
     generate_video_thumbnail, get_video_metadata, save_upload_file,
 )
 from types import SimpleNamespace
+from app.services import engagement
 from app.services.engagement import shares_count
 from app.routers.media_job_routes import accepted_upload_response
 from app.services import (
@@ -391,7 +392,7 @@ def create_video(
     try:
         if clip_files:
             # Multi-clip editor: one joined source file, then the usual checks
-            joined = clip_service.store_and_join(clip_files, clip_specs, "videos",
+            joined = clip_service.store_and_join(clip_files, clip_specs, "videos", editor_state=parsed_editor_state,
                                                  max_total_seconds=VIDEO_MAX_SECONDS, max_video_bytes=VIDEO_MAX_BYTES)
             video_url = joined["video_url"]
             parsed_editor_state = editor_state_service.check_object(
@@ -562,7 +563,8 @@ def update_video_by_uid(
     new_tags = _apply_tag_update(db, row, current_user, updates)
 
     if "editor_state" in updates and updates["editor_state"] is not None:
-        updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
+        updates["editor_state"] = clip_service.keep_clips(
+            row.editor_state, editor_state_service.check_object(updates["editor_state"]))
         video_render_service.require_supported_filters(updates["editor_state"])
 
     for key, value in updates.items():
@@ -675,6 +677,7 @@ def delete_video(video_id: int, db: Session, current_user: models.User):
     db.query(models.Audio).filter(models.Audio.source_video_id == row.id).update(
         {models.Audio.source_video_id: None}, synchronize_session=False
     )
+    engagement.drop_saved_rows(db, models.SavedItemType.video, row.id)
     db.delete(row)
     db.commit()
     delete_media_file(video_url)

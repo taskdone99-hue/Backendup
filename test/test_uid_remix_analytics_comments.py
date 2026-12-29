@@ -410,7 +410,7 @@ def test_global_comments_reject_unknown_content_type(client, make_user):
 
 # ============================== Global comments for posts: numeric post id only
 
-GP_KEYS = {"id", "post_id", "reel_id", "user_id", "user", "parent_id", "content", "media_url", "media_type",
+GP_KEYS = {"id", "post_id", "reel_uid", "user_id", "user", "parent_id", "content", "media_url", "media_type",
            "created_at", "edited_at", "likes_count", "replies_count", "is_liked", "like_id"}
 
 
@@ -577,18 +577,22 @@ def test_comments_on_newly_created_post_by_its_id(
     assert client.get(f"/api/posts/{post_id}/comments").json()["total"] == 1
 
 
-def test_global_comments_on_reel_by_uid_and_numeric_id(client, make_user, make_reel, tmp_static):
+def test_global_comments_on_reel_by_uid_only(client, make_user, make_reel, tmp_static):
     owner, fan = make_user("gcr_owner"), make_user("gcr_fan")
     reel = make_reel(owner, video_uid=str(uuid.uuid4()))
     client.login(fan)
-    for ref in (reel.video_uid, str(reel.id)):
+    for ref in (reel.video_uid, reel.video_uid):
         r = client.post(f"/api/comments/reel/uid/{ref}", json={"content": f"on {ref}"})
         assert r.status_code == 201, r.text
-        assert (r.json()["reel_id"], r.json()["post_id"]) == (reel.id, None)
+        assert (r.json()["reel_uid"], r.json()["post_id"]) == (reel.video_uid, None)
         m = client.post(f"/api/comments/reel/uid/{ref}/media",
                         files={"media": ("p.png", PNG, "image/png")})
         assert m.status_code == 201, m.text
-        assert m.json()["reel_id"] == reel.id
+        assert m.json()["reel_uid"] == reel.video_uid
+    # the numeric id is refused and adds nothing
+    assert client.post(f"/api/comments/reel/uid/{reel.id}", json={"content": "by id"}).status_code == 422
+    assert client.post(f"/api/comments/reel/uid/{reel.id}/media",
+                       files={"media": ("p.png", PNG, "image/png")}).status_code == 422
     assert client.get(f"/api/reels/uid/{reel.video_uid}/comments").json()["total"] == 4
 
 
@@ -604,15 +608,15 @@ def test_global_post_route_given_a_reel_uid_is_rejected(
     assert client.get(f"/api/reels/uid/{reel.video_uid}/comments").json()["total"] == 0
 
 
-def test_global_comments_invalid_ids_still_404(client, make_user, make_reel, tmp_static):
+def test_global_comments_invalid_ids_are_refused(client, make_user, make_reel, tmp_static):
     owner = make_user("gci_owner")
     reel = make_reel(owner, video_uid=str(uuid.uuid4()))   # a reel, but no post with that id
     client.login(make_user("gci_fan"))
-    for path in ("reel/uid/999999", "reel/uid/not-a-real-uid", "reel/uid/%20",
-                 "video/uid/999999", "video/uid/not-a-real-uid"):
-        assert client.post(f"/api/comments/{path}", json={"content": "x"}).status_code == 404, path
+    for path, expected in (("reel/uid/999999", 422), ("reel/uid/not-a-real-uid", 404), ("reel/uid/%20", 422),
+                           ("video/uid/999999", 422), ("video/uid/not-a-real-uid", 404)):
+        assert client.post(f"/api/comments/{path}", json={"content": "x"}).status_code == expected, path
         assert client.post(f"/api/comments/{path}/media",
-                           files={"media": ("p.png", PNG, "image/png")}).status_code == 404, path
+                           files={"media": ("p.png", PNG, "image/png")}).status_code == expected, path
     assert client.post("/api/posts/999999/comments", json={"content": "x"}).json() == {
         "message": "Post not found"}
 
@@ -675,9 +679,9 @@ def test_explore_posts_carry_numeric_id_only(client, make_user, make_post):
     assert all("post_uid" not in i for i in items)
 
 
-# ========================================= comment items: numeric ids only
+# ========================================= comment items: numeric post id, reel UID
 
-def test_comment_items_carry_numeric_ids_only(client, make_user, make_post, make_reel):
+def test_comment_items_carry_the_post_id_or_the_reel_uid(client, make_user, make_post, make_reel):
     owner = make_user("cu_owner")
     fan = make_user("cu_fan")
     post = make_post(owner)
@@ -685,17 +689,17 @@ def test_comment_items_carry_numeric_ids_only(client, make_user, make_post, make
     client.login(fan)
 
     pc = client.post(f"/api/posts/{post.id}/comments", json={"content": "on post"}).json()
-    assert (pc["post_id"], pc["reel_id"]) == (post.id, None)
+    assert (pc["post_id"], pc["reel_uid"]) == (post.id, None)
     rc = client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "on reel"}).json()
-    assert (rc["post_id"], rc["reel_id"]) == (None, reel.id)
+    assert (rc["post_id"], rc["reel_uid"]) == (None, reel.video_uid)
     reply = client.post(f"/api/comments/{pc['id']}/reply", json={"content": "reply"})
     assert reply.status_code == 201, reply.text
     assert reply.json()["post_id"] == post.id
 
     for item in (pc, rc, reply.json(), *client.get(f"/api/posts/{post.id}/comments").json()["items"]):
-        assert "post_uid" not in item and "reel_uid" not in item
+        assert "post_uid" not in item and "reel_id" not in item
 
-    # numeric ids drive the follow-up calls
+    # the comment's own numeric id drives the follow-up calls
     assert client.delete(f"/api/comments/{pc['id']}").status_code == 200
     assert client.delete(f"/api/comments/{rc['id']}").status_code == 200
 

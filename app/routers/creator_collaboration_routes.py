@@ -8,31 +8,25 @@ app.models.CreatorCollaborationRequest for how this relates to the existing
 ReelCollaborator/ReelRevenueShare tables.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.orm import Session, object_session
 
 from app.database import get_db
 from app import models, schemas
 from app.auth import get_current_user
-from app.services import collaboration_service
+from app.services import collaboration_service, engagement
 
 router = APIRouter(prefix="/api/creator-collaborations", tags=["creator-collaborations"])
 
 
-def _reel_uid(request: models.CreatorCollaborationRequest) -> str | None:
-    if request.reel_id is None:
-        return None
-    db = object_session(request)
-    return db.query(models.Reel.video_uid).filter(models.Reel.id == request.reel_id).scalar() if db else None
-
-
-def _to_out(request: models.CreatorCollaborationRequest) -> schemas.CreatorCollaborationOut:
+def _to_out(request: models.CreatorCollaborationRequest, reel_uids: dict | None = None) -> schemas.CreatorCollaborationOut:
+    if reel_uids is None:
+        reel_uids = engagement.public_ids(object_session(request), [("reel", request.reel_id)])
     return schemas.CreatorCollaborationOut(
         id=request.id,
         requester=schemas.UserSummaryOut.model_validate(request.requester),
         partner=schemas.UserSummaryOut.model_validate(request.partner),
-        reel_id=request.reel_id,
-        reel_uid=_reel_uid(request),
+        reel_uid=reel_uids.get(("reel", request.reel_id)),
         message=request.message,
         proposed_revenue_share_percentage=request.proposed_revenue_share_percentage,
         proposed_amount_cents=request.proposed_amount_cents,
@@ -50,12 +44,8 @@ async def create_collaboration_request(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    reel_id = payload.reel_id
-    if payload.reel_uid is not None:
-        # Reels are addressed by their video_uid.
-        reel_id = db.query(models.Reel.id).filter(models.Reel.video_uid == payload.reel_uid).scalar()
-        if reel_id is None:
-            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Reel not found")
+    reel_id = (engagement.resolve_public_id(db, "reel", payload.target_id)
+               if payload.target_id is not None else None)
     request = await collaboration_service.create_request(
         db,
         requester=current_user,
@@ -89,8 +79,9 @@ def list_collaboration_requests(
         limit=limit,
         offset=offset,
     )
+    reel_uids = engagement.public_ids(db, [("reel", r.reel_id) for r in rows])
     return schemas.PaginatedCreatorCollaborationResponse(
-        total=total, limit=limit, offset=offset, items=[_to_out(r) for r in rows]
+        total=total, limit=limit, offset=offset, items=[_to_out(r, reel_uids) for r in rows]
     )
 
 

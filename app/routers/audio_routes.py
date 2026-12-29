@@ -23,7 +23,7 @@ from app.database import get_db
 from app import models, schemas
 from app.routers.content_routes import _require_author_visible, _to_reel_detail, _visible_authors_clause
 from app.services import content_audio_service as cas
-from app.services import remix_rules, remix_service, video_render_service
+from app.services import engagement, remix_rules, remix_service, video_render_service
 from app.services.long_video_visibility import can_view_video
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.video_settings_service import require_reel_viewable, visible_reels_clause
@@ -200,16 +200,14 @@ def extract_original_audio(
     for someone else's reel remixing must be enabled. 422 when the video has
     no audio track."""
     if payload.content_type == "reel":
-        reel = db.query(models.Reel).filter(models.Reel.video_uid == payload.uid).first()
-        if reel is None:
-            raise HTTPException(status_code=404, detail="Reel not found")
+        reel = db.get(models.Reel, engagement.resolve_public_id(db, "reel", payload.uid))
         _require_author_visible(db, reel.user, current_user.id)
         require_reel_viewable(db, reel, current_user.id)
         remix_rules.require_reel_remixable(reel, current_user.id)
         audio = cas.get_or_create_original_audio(db, reel=reel, strict=True)
     else:
-        video = db.query(models.Video).filter(models.Video.video_uid == payload.uid).first()
-        if video is None or not can_view_video(video, current_user.id):
+        video = db.get(models.Video, engagement.resolve_public_id(db, "video", payload.uid))
+        if not can_view_video(video, current_user.id):
             raise HTTPException(status_code=404, detail="Video not found")
         remix_rules.require_author_visible(db, video.user, current_user.id)
         audio = cas.get_or_create_original_audio(db, video=video, strict=True)

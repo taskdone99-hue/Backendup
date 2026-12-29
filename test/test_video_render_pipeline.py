@@ -155,7 +155,7 @@ def test_reel_editor_settings_and_audio_are_persisted(client, make_user, media_r
                                                recording_duration_seconds="6"))
     assert r.status_code == 201, r.text
     body = r.json()
-    reel = db.get(models.Reel, body["id"])
+    reel = db.query(models.Reel).filter_by(video_uid=body["video_uid"]).one()
     assert reel.audio_id == track.id and reel.audio_start_seconds == 1.5       # decimals accepted now
     assert reel.editor_state["trim"] == {"start": 1, "end": 5}
     assert reel.editor_state["filter_id"] == "warm" and reel.editor_state["playback_speed"] == 2
@@ -172,7 +172,7 @@ def test_long_video_settings_are_persisted(client, make_user, media_root, src, l
                           "filter_id": "bw", "playback_speed": "1.5", "audio_id": str(track.id),
                           "audio_start_seconds": "2.5"})
     assert r.status_code == 201, r.text
-    row = db.get(models.Video, r.json()["id"])
+    row = db.query(models.Video).filter_by(video_uid=r.json()["video_uid"]).one()
     assert (row.filter_id, row.playback_speed, row.audio_id, row.audio_start_seconds) == ("bw", 1.5, track.id, 2.5)
     assert row.editor_state == {"crop": {"x": 0.25, "y": 0, "width": 0.5, "height": 1}}
 
@@ -275,7 +275,7 @@ def test_reel_render_applies_trim_speed_filter_text_and_library_audio(client, ma
     info = _probe(body["video_url"])
     assert info["duration"] == pytest.approx(2.0, abs=0.25)              # (5 - 1) / 2
     assert info["has_audio"] and _audible(body["video_url"]) == {TRACK_HZ}  # library track, original muted
-    job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=body["id"], kind="render").one()
+    job = db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=db.query(models.Reel).filter_by(video_uid=body["video_uid"]).one().id, kind="render").one()
     assert job.status == "completed" and _path(job.source_url).is_file()  # original kept for re-renders
     assert any("text" in a for a in job.result["applied"]) and job.result["skipped"] == []
     assert _frame_saturation(job.source_url) > 100 and _is_grey(body["video_url"])  # bw filter applied
@@ -323,7 +323,7 @@ def test_async_reel_create_renders_in_the_media_job(client, make_user, media_roo
     client.login(me)
     r = client.post("/api/reels", headers=ASYNC, **_reel_form(src, editor_state=EDITS, audio_id=str(track.id)))
     assert r.status_code == 202, r.text
-    reel_id = r.json()["reel"]["id"]
+    reel_id = db.query(models.Reel).filter_by(video_uid=r.json()["reel"]["video_uid"]).one().id
     assert run_jobs() == 1
     reel = db.get(models.Reel, reel_id)
     job = media_jobs.latest_job_for(db, "reel", reel_id)
@@ -382,7 +382,7 @@ def test_published_long_video_edit_rerenders(client, make_user, media_root, src,
     assert r.status_code == 200 and r.json()["render"]["render"] == "completed"
     client.patch(f"/api/videos/uid/{vid['video_uid']}", json={"editor_state": None})
     db.expire_all()
-    assert db.get(models.Video, vid["id"]).video_url == vid["video_url"]   # original upload restored
+    assert db.query(models.Video).filter_by(video_uid=vid["video_uid"]).one().video_url == vid["video_url"]   # original upload restored
     assert _audible(vid["video_url"]) == {ORIGINAL_HZ}
 
 
@@ -446,7 +446,7 @@ def test_remix_is_the_remixers_clip_without_a_layout(client, make_user, original
     assert (info["width"], info["height"]) == (clip["width"], clip["height"])   # not the 720x1280 layout canvas
     assert info["duration"] == pytest.approx(clip["duration"], abs=0.4)          # no original segment added
     assert info["has_audio"] and ORIGINAL_HZ in _audible(r.json()["video_url"])  # the original creator's sound
-    assert r.json()["remix_of"]["id"] == original_reel.id and "remix_layout" not in r.json()
+    assert r.json()["remix_of"]["video_uid"] == original_reel.video_uid and "remix_layout" not in r.json()
     bad = _remix(client, original_reel, src, layout="top_bottom")
     assert bad.status_code == 400 and bad.json()["message"] == "layout is not supported: remix layouts were removed"
 
@@ -460,7 +460,7 @@ def test_remix_with_library_audio_speed_and_filter(client, make_user, original_r
     info = _probe(r.json()["video_url"])
     assert info["duration"] == pytest.approx(2.0, abs=0.3)              # 4 s clip at 2x
     assert _audible(r.json()["video_url"]) == {TRACK_HZ}
-    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().id, kind="render").one()
     assert {"filter neon", "speed x2"} <= set(job.result["applied"])
     assert not any("layout" in a for a in job.result["applied"])
 
@@ -493,7 +493,7 @@ def test_async_render_failure_marks_job_failed_and_keeps_original(client, make_u
     _broken_ffmpeg(monkeypatch)
     client.login(make_user("fail_async"))
     r = client.post("/api/reels", headers=ASYNC, **_reel_form(src, editor_state=EDITS))
-    reel_id = r.json()["reel"]["id"]
+    reel_id = db.query(models.Reel).filter_by(video_uid=r.json()["reel"]["video_uid"]).one().id
     run_jobs()
     job = media_jobs.latest_job_for(db, "reel", reel_id)
     reel = db.get(models.Reel, reel_id)
@@ -530,7 +530,7 @@ def test_edit_render_failure_keeps_published_file(client, make_user, media_root,
     _broken_ffmpeg(monkeypatch)
     r = client.put(f"/api/reels/uid/{reel['video_uid']}/audio", json={"audio_source": "library", "audio_id": track.id})
     assert r.status_code == 422 and r.json()["message"].startswith("Saved, but the video could not be rendered")
-    row = db.get(models.Reel, reel["id"])
+    row = db.query(models.Reel).filter_by(video_uid=reel["video_uid"]).one()
     assert row.video_url == reel["video_url"] and row.upload_status == "PUBLISHED" and row.audio_id == track.id
 
 
@@ -601,7 +601,7 @@ def test_emoji_and_library_stickers_and_timed_text_are_drawn(client, make_user, 
     assert _pixel(url, 1, 0.75, 0.75)[2] > 200                             # your library sticker (blue)
     assert max(_pixel(url, 1, 0.25, 0.75)) < 40                            # someone else's private one: not drawn
     assert max(_pixel(url, 1, 0.5, 0.5)) < 40 and _pixel(url, 3, 0.5, 0.5)[0] > 150  # text from 2 s on
-    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().id, kind="render").one()
     assert "2 sticker(s)" in job.result["applied"]
     assert any("not found or not available" in s for s in job.result["skipped"])
 
@@ -653,7 +653,7 @@ def test_draft_keeps_edits_and_audio_and_renders_on_publish(client, make_user, m
     assert reel["video_url"] != raw_file and Path(reel["video_url"]).name.startswith("r_")
     assert _probe(reel["video_url"])["duration"] == pytest.approx(2.0, abs=0.3)   # 4 s at 2x
     assert _audible(reel["video_url"]) == {ORIGINAL_HZ, TRACK_HZ} and _is_grey(reel["video_url"])
-    row = db.get(models.Reel, reel["id"])
+    row = db.query(models.Reel).filter_by(video_uid=reel["video_uid"]).one()
     assert row.audio_start_seconds == 1.5 and row.editor_state["trim"] == {"start": 0, "end": 4}
 
 
@@ -712,10 +712,10 @@ def test_replacing_long_video_media_reapplies_saved_edits(client, make_user, med
     client.login(me)
     vid = client.post("/api/videos", files={"file": ("v.mp4", io.BytesIO(src["landscape.mp4"]), "video/mp4")},
                       data={"title": "LV", "editor_state": '{"trim": {"start": 0, "end": 3}}', "audio_id": str(track.id)}).json()
-    first_original = db.query(models.MediaProcessingJob).filter_by(target_id=vid["id"], kind="render").one().source_url
+    first_original = db.query(models.MediaProcessingJob).filter_by(target_id=db.query(models.Video.id).filter_by(video_uid=vid["video_uid"]).scalar(), kind="render").one().source_url
     _ff("-f", "lavfi", "-i", "testsrc=size=480x270:rate=25", "-t", "5", "-pix_fmt", "yuv420p", "-c:v", "libx264",
         "-preset", "ultrafast", "-an", str(tmp_path / "new.mp4"))
-    r = client.put(f"/api/videos/{vid['id']}/media", files={"file": ("n.mp4", (tmp_path / "new.mp4").read_bytes(), "video/mp4")})
+    r = client.put(f"/api/videos/uid/{vid['video_uid']}/media", files={"file": ("n.mp4", (tmp_path / "new.mp4").read_bytes(), "video/mp4")})
     assert r.status_code == 200, r.text
     body = r.json()
     assert (body["width"], body["height"]) == (480, 270) and body["duration_seconds"] == pytest.approx(3.0, abs=0.3)
@@ -746,7 +746,7 @@ def test_playback_speed_inside_effects_is_applied(client, make_user, media_root,
     state = {"trim": {"start": 0, "end": 4}, "effects": {"playback_speed": 2, "vignette": True}}
     r = client.post("/api/reels", **_reel_form(src, editor_state=__import__("json").dumps(state)))
     assert r.status_code == 201, r.text
-    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().id, kind="render").one()
     assert "speed x2" in job.result["applied"] and "effect vignette" in job.result["applied"]
     assert not any("playback_speed" in s for s in job.result["skipped"])     # the staging warning is gone
     info = _probe(r.json()["video_url"])
@@ -770,7 +770,7 @@ def test_out_of_range_speed_and_unknown_keys_are_reported(client, make_user, med
     client.login(make_user("fx_bad"))
     state = {"effects": {"playback_speed": 9}, "trim": {"start": 0, "end": 3}, "stickerz": [], "voiceover": {"x": 1}}
     r = client.post("/api/reels", **_reel_form(src, editor_state=__import__("json").dumps(state)))
-    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().id, kind="render").one()
     assert any("effects.playback_speed: 9 is outside" in s for s in job.result["skipped"])
     assert job.result["ignored"] == ["stickerz", "voiceover"]
     assert _probe(r.json()["video_url"])["duration"] == pytest.approx(3.0, abs=0.3)  # trim still applied
@@ -804,7 +804,7 @@ def test_emoji_font_check_and_clear_skip_when_missing(client, make_user, media_r
     state = {"stickers": [{"kind": "emoji", "value": "🔥", "x": 0.5, "y": 0.5}], "trim": {"start": 0, "end": 2}}
     r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
                     data={"title": "x", "editor_state": __import__("json").dumps(state)})
-    job = db.query(models.MediaProcessingJob).filter_by(target_id=r.json()["id"], kind="render").one()
+    job = db.query(models.MediaProcessingJob).filter_by(target_id=db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().id, kind="render").one()
     assert "stickers[0]: no emoji font on the server (set RENDER_EMOJI_FONT)" in job.result["skipped"]
     assert r.json()["editor_state"]["stickers"][0]["value"] == "🔥"        # the sticker itself is kept for re-render
 
@@ -854,7 +854,7 @@ def test_voice_over_full_workflow_on_a_published_video(client, make_user, media_
     # synchronisation: voice silent in the first second, present after it
     assert _tone_power_window(url, 0.1, 0.9, TRACK_HZ) < 0.02 * _tone_power_window(url, 1.5, 2.5, TRACK_HZ)
     # the published URL is the latest render and the detail endpoint agrees
-    assert client.get(f"/api/videos/{vid['id']}").json()["video_url"] == url
+    assert client.get(f"/api/videos/uid/{vid['video_uid']}").json()["video_url"] == url
 
     # trim + speed together with the voice-over: picture/original re-timed, voice keeps its pitch
     r = client.patch(f"/api/videos/uid/{vid['video_uid']}",
@@ -1120,3 +1120,379 @@ def test_windows_fonts_found_without_windir(monkeypatch):
     assert Path(vr.find_emoji_font()).resolve() == Path(r"C:\Windows\Fonts\seguiemj.ttf").resolve()
     report = vr.environment_report()
     assert report["emoji_font_ok"] is True, report["problems"]          # really draws colour, not just found
+
+
+# ---------------------------------------------------------------- mobile editor payload (videos / overlays)
+#
+# Six steps: 1 trim, 2 fit + rotate, 3 zoom, 4 position, 5 filter, 6 text +
+# stickers. The source is four solid quadrants, so where each colour ends up
+# proves the geometry: red top-left, green top-right, blue bottom-left,
+# white bottom-right. After 2 s all four change to grey (trim check).
+
+import json as _json
+
+RED, GREEN, BLUE, WHITE, GREY, BLACK = "red", "green", "blue", "white", "grey", "black"
+
+
+@pytest.fixture(scope="module")
+def quads(tmp_path_factory):
+    d = tmp_path_factory.mktemp("quads")
+
+    def make(name, w, h, *extra):
+        hw, hh = w // 2, h // 2
+        _ff("-f", "lavfi", "-i",
+            f"color=0x808080:s={w}x{h}:r=30,"
+            f"drawbox=0:0:{hw}:{hh}:0xE00000:fill:enable='lt(t,2)',drawbox={hw}:0:{hw}:{hh}:0x00B000:fill:enable='lt(t,2)',"
+            f"drawbox=0:{hh}:{hw}:{hh}:0x0000E0:fill:enable='lt(t,2)',drawbox={hw}:{hh}:{hw}:{hh}:0xF0F0F0:fill:enable='lt(t,2)'",
+            "-f", "lavfi", "-i", f"sine=frequency={ORIGINAL_HZ}", "-t", "4", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-preset", "ultrafast",
+            "-crf", "10", "-c:a", "aac", "-shortest", str(d / name))
+    make("p.mp4", 360, 640)
+    make("l.mp4", 640, 360)
+    _ff("-display_rotation", "-90", "-i", str(d / "l.mp4"), "-c", "copy", str(d / "phone.mp4"))   # portrait by rotation flag
+    _ff("-i", str(d / "p.mp4"), "-vf", "hue=s=0", "-c:a", "copy", str(d / "grey.mp4"))
+    return {p.name: p.read_bytes() for p in d.iterdir()}
+
+
+def _name(rgb) -> str:
+    r, g, b = rgb[:3]
+    if max(rgb) < 30:
+        return BLACK
+    if min(rgb) > 200:
+        return WHITE
+    if max(rgb) - min(rgb) < 25:
+        return GREY
+    return {r: RED, g: GREEN, b: BLUE}[max(r, g, b)]
+
+
+def _frame(url: str, at: float = 0.5):
+    out = subprocess.run(["ffmpeg", "-v", "error", "-ss", str(at), "-i", str(_path(url)), "-frames:v", "1",
+                          "-f", "image2pipe", "-vcodec", "png", "pipe:1"], capture_output=True, check=True)
+    return Image.open(io.BytesIO(out.stdout)).convert("RGB")
+
+
+def _at(img, fx, fy) -> str:
+    return _name(img.getpixel((min(img.width - 1, int(img.width * fx)), min(img.height - 1, int(img.height * fy)))))
+
+
+KINDS = {"reel": ("/api/reels", "p.mp4", (1080, 1920)), "video": ("/api/videos", "l.mp4", (1920, 1080))}
+
+
+def _publish(client, quads, kind, state, name=None, **data):
+    url, default, _ = KINDS[kind]
+    return client.post(url, files={"file": ("v.mp4", io.BytesIO(quads[name or default]), "video/mp4")},
+                       data={"title": "E", "editor_state": _json.dumps(state), **data})
+
+
+def _rendered(client, quads, kind, state, name=None, **data):
+    r = _publish(client, quads, kind, state, name, **data)
+    assert r.status_code == 201, r.text
+    url = r.json()["video_url"]
+    info = _probe(url)
+    assert (info["width"], info["height"]) == KINDS[kind][2]
+    return url
+
+
+CORNERS = [(0.1, 0.1), (0.9, 0.1), (0.1, 0.9), (0.9, 0.9)]
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_step1_trim(client, make_user, media_root, quads, kind):
+    client.login(make_user())
+    url = _rendered(client, quads, kind, {"videos": [{"trimStart": 1.5, "trimEnd": 3, "originalDuration": 4, "zoom": 1}]})
+    assert _probe(url)["duration"] == pytest.approx(1.5, abs=0.1)
+    assert _at(_frame(url, 0.2), .1, .1) == RED and _at(_frame(url, 0.9), .1, .1) == GREY   # source 1.7 s, 2.4 s
+    assert _audible(url) == {ORIGINAL_HZ}
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+@pytest.mark.parametrize("rotation,corners", [
+    (90, [BLUE, RED, WHITE, GREEN]), (180, [WHITE, BLUE, GREEN, RED]), (270, [GREEN, WHITE, RED, BLUE]),
+])
+def test_mobile_step2_quarter_turns(client, make_user, media_root, quads, kind, rotation, corners):
+    client.login(make_user())
+    url = _rendered(client, quads, kind, {"videos": [{"rotation": rotation, "zoom": 1}]})
+    img = _frame(url)
+    assert [_at(img, *c) for c in CORNERS] == corners
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_step2_rotation_plus_fractional_angle(client, make_user, media_root, quads, kind):
+    """rotation + angle = 100.5°. Measured on the red / green border."""
+    client.login(make_user())
+    url = _rendered(client, quads, kind, {"videos": [{"rotation": 90, "angle": 10.5, "zoom": 0.6}]})
+    img = _frame(url)
+    W, H = img.size
+    total = math.radians(100.5)
+    # from the centre, "up" in the source points along (sin, -cos); red is on its left, green on its right
+    d = 0.12 * min(W, H)
+    up = (math.sin(total), -math.cos(total))
+    side = (math.cos(total), math.sin(total))
+    for sign, colour in ((-1, RED), (1, GREEN)):
+        x, y = W / 2 + up[0] * d + sign * side[0] * d * .15, H / 2 + up[1] * d + sign * side[1] * d * .15
+        assert _name(img.getpixel((round(x), round(y)))) == colour
+    assert _at(img, .01, .01) == BLACK
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_step3_zoom(client, make_user, media_root, quads, kind):
+    client.login(make_user())
+    full = _frame(_rendered(client, quads, kind, {"videos": [{"zoom": 1, "trimStart": 0.1, "trimEnd": 2}]}))
+    assert [_at(full, x, y) for x, y in ((.005, .005), (.995, .005), (.005, .995), (.995, .995))] == [RED, GREEN, BLUE, WHITE]
+    half = _frame(_rendered(client, quads, kind, {"videos": [{"zoom": 0.5}]}))
+    assert [_at(half, *c) for c in ((.23, .5), (.27, .3), (.73, .7), (.77, .5), (.5, .23), (.5, .77))] == \
+        [BLACK, RED, WHITE, BLACK, BLACK, BLACK]
+
+
+def test_mobile_step3_zoom_1_fills_the_canvas_and_no_zoom_shows_the_whole_video(client, make_user, media_root, quads):
+    """A landscape clip in a portrait reel (POST /api/videos takes horizontal files only)."""
+    client.login(make_user())
+    kind, other = "reel", "l.mp4"
+    filled = _frame(_rendered(client, quads, kind, {"videos": [{"zoom": 1}]}, other))
+    assert [_at(filled, *c) for c in CORNERS] == [RED, GREEN, BLUE, WHITE]
+    whole = _frame(_rendered(client, quads, kind, {"videos": [{"zoom": None, "trimStart": 0, "trimEnd": 2}]}, other))
+    assert [_at(whole, *c) for c in CORNERS] == [BLACK] * 4 and _at(whole, .1, .45) == RED and _at(whole, .9, .55) == WHITE
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_step4_pan_uses_panx_pany_and_ignores_zoomx_zoomy(client, make_user, media_root, quads, kind):
+    client.login(make_user())
+    img = _frame(_rendered(client, quads, kind, {"videos": [{"zoom": 2, "panX": 0.25, "panY": -0.1, "zoomX": 400, "zoomY": -900}]}))
+    # the four-colour centre is now at (0.75, 0.4)
+    assert [_at(img, *c) for c in ((.73, .38), (.77, .38), (.73, .42), (.77, .42))] == [RED, GREEN, BLUE, WHITE]
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_step5_filter_id_2_colours_the_video_not_the_borders(client, make_user, media_root, quads, kind):
+    client.login(make_user())
+    plain = _frame(_rendered(client, quads, kind, {"videos": [{"zoom": 0.5, "trimStart": 2.2, "trimEnd": 3.5, "filter": "original"}]}))
+    warm = _frame(_rendered(client, quads, kind, {"videos": [{"zoom": 0.5, "trimStart": 2.2, "trimEnd": 3.5, "filter": 2}]}))
+    r, g, b = plain.getpixel((plain.width // 2, plain.height // 2))
+    assert abs(r - b) < 6
+    r, g, b = warm.getpixel((warm.width // 2, warm.height // 2))
+    assert r - b > 12, (r, g, b)
+    assert max(warm.getpixel((5, 5))) < 12
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_filter_named_twice_is_drawn_once(client, make_user, media_root, quads, kind):
+    client.login(make_user())
+    state = {"videos": [{"zoom": 1, "trimStart": 2.2, "trimEnd": 3.5, "filter": 2}]}
+    once = _frame(_rendered(client, quads, kind, state)).getpixel((100, 100))
+    twice = _frame(_rendered(client, quads, kind, {**state, "filter_id": 2, "filters": [{"name": "warm"}]}, filter_id="2")).getpixel((100, 100))
+    assert all(abs(a - b) <= 2 for a, b in zip(once, twice))
+
+
+def _overlay(kind="text", **kw):
+    return {"id": "1", "kind": kind, "text": "■■■" if kind == "text" else "🔥", "x": .5, "y": .5, "scale": 1, "rotation": 0,
+            "color": "#FFFF00", "font": "modernBold", "effect": "none", "bg": "solid", "align": "center", "start": 0, "end": None, **kw}
+
+
+def _yellow(r, g, b):
+    return r > 180 and g > 180 and b < 90
+
+
+def _boxes(img, test):
+    pts = [(x, y) for x in range(0, img.width, 4) for y in range(0, img.height, 4) if test(*img.getpixel((x, y)))]
+    xs, ys = [p[0] for p in pts], [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys)) if pts else None
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_step6_layers_do_not_move_with_the_video(client, make_user, media_root, quads, kind):
+    """Same text over an untouched and over a zoomed, rotated, panned, filtered video: same pixels covered."""
+    client.login(make_user())
+    layers = {"overlays": {"items": [_overlay(text="Hello world", y=.2, x=.4)]}}
+    a = _boxes(_frame(_rendered(client, quads, kind, {"videos": [{"zoom": 1}], **layers})), _yellow)
+    b = _boxes(_frame(_rendered(client, quads, kind, {"videos": [{"zoom": .7, "rotation": 90, "angle": 20.5, "panX": .1, "filter": 11}], **layers})), _yellow)
+    assert a and b and all(abs(p - q) <= 8 for p, q in zip(a, b)), (a, b)
+    W, H = KINDS[kind][2]
+    assert (a[0] + a[2]) / 2 == pytest.approx(.4 * W, abs=12) and (a[1] + a[3]) / 2 == pytest.approx(.2 * H, abs=12)
+
+
+def test_mobile_text_scale_rotation_opacity_and_colour(client, make_user, media_root, black_clip):
+    client.login(make_user())
+
+    def draw(**kw):
+        r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                        data={"title": "T", "editor_state": _json.dumps({"videos": [{"zoom": 1}], "overlays": {"items": [_overlay(text="Hello world", **kw)]}})})
+        assert r.status_code == 201, r.text
+        return _frame(r.json()["video_url"])
+
+    base = _boxes(draw(), _yellow)
+    big = _boxes(draw(scale=1.5), _yellow)
+    width = lambda box: box[2] - box[0]                                         # noqa: E731
+    height = lambda box: box[3] - box[1]                                        # noqa: E731
+    assert width(big) / width(base) == pytest.approx(1.5, rel=.12)
+    turned = _boxes(draw(rotation=90), _yellow)
+    assert height(turned) == pytest.approx(width(base), abs=16) and width(turned) == pytest.approx(height(base), abs=16)
+    x, y = base[0] + 12, (base[1] + base[3]) // 2
+    r, g, b = draw(opacity=.5).getpixel((x, y))
+    assert 100 < r < 155 and 100 < g < 155 and b < 40
+    r, g, b = draw(color="#00A0FF").getpixel((x, y))
+    assert r < 60 and 130 < g < 190 and b > 200
+
+
+def test_mobile_layer_timing_and_several_layers(client, make_user, media_root, black_clip):
+    client.login(make_user())
+    items = [_overlay(text="one", y=.2, start=0, end=1), _overlay(text="two", y=.5, start=2, end=None), _overlay("sticker", y=.8, scale=1.5, start=1, end=3)]
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")},
+                    data={"title": "T", "editor_state": _json.dumps({"videos": [{"zoom": 1}], "meta": {"overlays": {"items": items}}})})
+    url = r.json()["video_url"]
+    fire = lambda r, g, b: r > 200 and g > 60 and b < 120                      # noqa: E731
+    seen = [( _has_colour(url, t, .5, .2, _yellow), _has_colour(url, t, .5, .5, _yellow), _has_colour(url, t, .5, .8, fire)) for t in (.5, 1.5, 2.5, 3.5)]
+    assert seen == [(True, False, False), (False, False, True), (False, True, True), (False, True, False)]
+
+
+def test_mobile_image_sticker_from_the_library(client, make_user, media_root, black_clip, db):
+    me = make_user()
+    mine = _sticker(db, media_root, me)
+    client.login(me)
+    state = {"videos": [{"zoom": 1}], "overlays": {"items": [
+        {"kind": "image", "sticker_id": mine.id, "x": .7, "y": .3, "scale": 1, "opacity": .5}, {"kind": "image", "sticker_id": 987654, "x": .2, "y": .2}]}}
+    r = client.post("/api/reels", files={"file": ("c.mp4", io.BytesIO(black_clip), "video/mp4")}, data={"title": "T", "editor_state": _json.dumps(state)})
+    assert r.status_code == 201, r.text
+    assert 100 < _frame(r.json()["video_url"]).getpixel((int(1080 * .7), int(1920 * .3)))[2] < 155
+    job = vr.last_render_job(db, "reel", db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().id)
+    assert any("987654" in s or "not found" in s for s in job.result["skipped"])
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_everything_together_with_audio_in_sync(client, make_user, media_root, quads, kind, db, library_track):
+    client.login(make_user())
+    state = {"videos": [{"trimStart": 0.5, "trimEnd": 3.5, "rotation": 180, "angle": 0, "zoom": 1.5, "panX": .1, "panY": .1, "filter": 2, "speed": 1.5}],
+             "overlays": {"items": [_overlay(text="All", y=.1, start=1.5, end=None), _overlay("sticker", x=.2, y=.9)]}}
+    url = _rendered(client, quads, kind, state)
+    assert _probe(url)["duration"] == pytest.approx(2.0, abs=.12)
+    streams = _json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type,duration", "-of", "json", str(_path(url))],
+                                         capture_output=True, text=True).stdout)["streams"]
+    lengths = {s["codec_type"]: float(s["duration"]) for s in streams}
+    assert abs(lengths["video"] - lengths["audio"]) < .1
+    img = _frame(url, .4)                                    # source 0.5 + 0.6 s; centre now at (0.6, 0.6)
+    assert [_at(img, *c) for c in ((.55, .55), (.65, .55), (.55, .65), (.65, .65))] == [WHITE, BLUE, GREEN, RED]
+    assert not _has_colour(url, .8, .5, .1, _yellow) and _has_colour(url, 1.3, .5, .1, _yellow)   # editor 1.5 s = 1.0 s at x1.5
+
+
+def test_mobile_phone_rotation_flag_is_not_applied_twice(client, make_user, media_root, quads):
+    client.login(make_user())
+    img = _frame(_rendered(client, quads, "reel", {"videos": [{"zoom": 1, "filter": "original", "trimStart": 0, "trimEnd": 1.5}]}, "phone.mp4"))
+    assert [_at(img, *c) for c in CORNERS] == [BLUE, RED, WHITE, GREEN]          # the landscape file turned 90° clockwise, once
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_several_clips_each_keep_their_own_edits(client, make_user, media_root, quads, kind, db):
+    client.login(make_user())
+    url, name, size = KINDS[kind]
+    state = {"videos": [{"trimStart": 0, "trimEnd": 1, "zoom": 1}, {"trimStart": .5, "trimEnd": 1.5, "rotation": 180, "zoom": 1, "filter": 11},
+                        {"trimStart": 2.5, "trimEnd": 3.5, "zoom": .5}],
+             "overlays": {"items": [_overlay(text="late", y=.3, start=2.2, end=None)]}}
+    r = client.post(url, files=[("clips", (f"{i}.mp4", io.BytesIO(quads[name]), "video/mp4")) for i in range(3)],
+                    data={"title": "M", "editor_state": _json.dumps(state)})
+    assert r.status_code == 201, r.text
+    out = r.json()["video_url"]
+    assert _probe(out)["duration"] == pytest.approx(3, abs=.15) and _audible(out) == {ORIGINAL_HZ}
+    first, second, third = _frame(out, .5), _frame(out, 1.5), _frame(out, 2.7)
+    assert [_at(first, *c) for c in CORNERS] == [RED, GREEN, BLUE, WHITE]
+    assert _at(second, .1, .1) == WHITE and _at(second, .9, .9) == GREY          # turned 180°, black and white
+    assert _at(third, .1, .1) == BLACK and _at(third, .5, .6) == GREY
+    assert not _has_colour(out, 1.8, .5, .3, _yellow) and _has_colour(out, 2.7, .5, .3, _yellow)
+    # a later edit without the server's `clips` list still knows where each clip lies
+    model = models.Reel if kind == "reel" else models.Video
+    row = db.query(model).filter_by(video_uid=r.json()["video_uid"]).one()
+    state["videos"][0]["rotation"] = 180
+    e = client.put(f"/api/videos/uid/{row.video_uid}" + ("/metadata" if kind == "reel" else ""), json={"editor_state": state})
+    assert e.status_code == 200, e.text
+    db.expire_all()
+    again = db.get(model, row.id).video_url
+    assert _at(_frame(again, .5), .1, .1) == WHITE and _at(_frame(again, 1.5), .1, .1) == WHITE
+    assert _probe(again)["duration"] == pytest.approx(3, abs=.15)
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_edits_survive_publishing_and_are_not_applied_twice(client, make_user, media_root, quads, kind, db):
+    client.login(make_user())
+    state = {"videos": [{"zoom": 2, "panX": .25, "panY": 0, "rotation": 90, "trimStart": 0, "trimEnd": 1.5}], "overlays": {"items": [_overlay(y=.2)]}}
+    r = _publish(client, quads, kind, state)
+    uid = r.json()["video_uid"]
+    assert r.json()["editor_state"]["videos"] == state["videos"] and r.json()["editor_state"]["overlays"] == state["overlays"]
+    model = models.Reel if kind == "reel" else models.Video
+    row = db.query(model).filter_by(video_uid=uid).one()
+    before = _frame(row.video_url)
+    vr.refresh_after_edit(db, row)                     # same edits again: same picture, from the original
+    db.commit()
+    after = _frame(row.video_url)
+    assert [_at(before, x, y) for x in (.2, .7, .8) for y in (.3, .7)] == [_at(after, x, y) for x in (.2, .7, .8) for y in (.3, .7)]
+
+
+@pytest.mark.parametrize("bad,msg", [
+    ({"trimStart": 3, "trimEnd": 1}, "trimEnd"), ({"zoom": 99}, "zoom"), ({"panX": "left"}, "panX"), ({"angle": "x"}, "angle"), ({"filter": 77}, "filter"),
+])
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_bad_values_are_400_and_create_nothing(client, make_user, media_root, quads, kind, db, bad, msg):
+    client.login(make_user())
+    r = _publish(client, quads, kind, {"videos": [bad]})
+    assert r.status_code == 400 and msg.lower() in r.text.lower(), r.text
+    assert db.query(models.Reel).count() == 0 and db.query(models.Video).count() == 0
+
+
+def test_mobile_neutral_payload_and_client_rendered_file_are_not_reencoded(client, make_user, media_root, quads, db):
+    client.login(make_user())
+    r = _publish(client, quads, "reel", {"videos": [{"trimStart": 0, "trimEnd": 0, "zoom": 1, "rotation": 0, "angle": 0, "filter": "original"}], "overlays": {"items": []}})
+    assert (_probe(r.json()["video_url"])["width"], db.query(models.MediaProcessingJob).filter_by(kind="render").count()) == (360, 0)
+    r = _publish(client, quads, "reel", {"client_rendered": True, "videos": [{"rotation": 90}]})
+    assert _probe(r.json()["video_url"])["width"] == 360
+
+
+def test_mobile_voice_mutes_original_and_starts_late(client, make_user, media_root, quads, library_track):
+    me = make_user()
+    client.login(me)
+    voice = library_track("voice", me)
+    voice_state = {"videos": [{"zoom": 1}], "overlays": {"items": [], "voice": {"uri": "file:///phone/v.m4a", "start": 2, "duration": 2, "muteOriginal": True}}}
+    url = _rendered(client, quads, "reel", voice_state, audio_id=str(voice.id))
+    assert _audible(url) == {TRACK_HZ}
+    assert _rms(url, .3, 1.7) < 50 < _rms(url, 2.3, 3.7)
+
+
+MOBILE_180 = {"videos": [{"trimStart": 0, "trimEnd": 1.5, "rotation": 180, "zoom": 1}], "overlays": {"items": [_overlay(y=.3)]}}
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_edits_through_the_upload_lifecycle(client, make_user, media_root, quads, kind, db):
+    """initiate -> upload -> editor-state -> complete -> publish"""
+    client.login(make_user())
+    kinds, name = f"{kind}s", KINDS[kind][1]
+    init = client.post(f"/api/{kinds}/initiate", data={"title": "Lifecycle"}).json()
+    uid = init["reel_uid" if kind == "reel" else "video_uid"]
+    assert client.put(f"/api/{kinds}/{uid}/upload", files={"file": ("c.mp4", io.BytesIO(quads[name]), "video/mp4")}).status_code == 200
+    base = f"/api/reels/{uid}" if kind == "reel" else f"/api/videos/uid/{uid}"
+    assert client.put(f"{base}/editor-state", json={"editor_state": MOBILE_180}).status_code == 200
+    assert client.post(f"/api/{kinds}/{uid}/complete").status_code == 200
+    r = client.post(f"/api/{kinds}/{uid}/publish")
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    row = db.query(models.Reel if kind == "reel" else models.Video).one()
+    img = _frame(row.video_url)
+    assert img.size == KINDS[kind][2] and [_at(img, *c) for c in CORNERS] == [WHITE, BLUE, GREEN, RED]
+    assert row.editor_state["overlays"] == MOBILE_180["overlays"] and row.editor_state["videos"] == MOBILE_180["videos"]
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_mobile_edits_through_an_async_upload(client, make_user, media_root, quads, kind, db, run_jobs):
+    client.login(make_user())
+    url, name, size = KINDS[kind]
+    r = client.post(url, headers=ASYNC, files={"file": ("v.mp4", io.BytesIO(quads[name]), "video/mp4")},
+                    data={"title": "A", "editor_state": _json.dumps(MOBILE_180)})
+    assert r.status_code in (201, 202), r.text
+    run_jobs()
+    row = db.query(models.Reel if kind == "reel" else models.Video).one()
+    img = _frame(row.video_url)
+    assert row.upload_status == "PUBLISHED" and img.size == size and [_at(img, *c) for c in CORNERS] == [WHITE, BLUE, GREEN, RED]
+
+
+def test_mobile_edits_through_a_reel_draft(client, make_user, media_root, quads):
+    client.login(make_user())
+    draft = client.post("/api/videos/drafts/upload", files={"file": ("d.mp4", io.BytesIO(quads["p.mp4"]), "video/mp4")},
+                        data={"title": "Draft", "editor_state": _json.dumps(MOBILE_180)}).json()
+    r = client.post(f"/api/videos/drafts/{draft['id']}/publish")
+    assert r.status_code == 201, r.text
+    img = _frame(r.json()["reel"]["video_url"])
+    assert img.size == (1080, 1920) and [_at(img, *c) for c in CORNERS] == [WHITE, BLUE, GREEN, RED]

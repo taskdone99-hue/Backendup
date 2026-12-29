@@ -58,21 +58,24 @@ def test_list_empty_and_pagination(client, setup):
 
 @pytest.mark.parametrize("params", [
     {"limit": 0}, {"limit": 101}, {"offset": -1}, {"status": "bogus"},
-    {"content_type": "story"}, {"content_id": 0},
+    {"content_type": "story"},
 ])
 def test_list_rejects_bad_query_params(client, setup, params):
     owner, _, _ = setup
     client.login(owner)
     assert client.get(BASE, params=params).status_code == 400
+    # an id that names no post, or a post id for a reel, is a 422
+    for bad in ({"content_id": 0}, {"content_type": "post", "content_id": 0}, {"content_type": "reel", "content_id": 5}):
+        assert client.get(BASE, params=bad).status_code == 422
 
 
 def test_list_filters_by_status_and_scope(client, setup):
     owner, _, reel = setup
     client.login(owner)
-    scoped = _create(client, keywords=["a1"], content_type="reel", content_id=reel.id, activate=True)
+    scoped = _create(client, keywords=["a1"], content_type="reel", content_id=reel.video_uid, activate=True)
     _create(client, keywords=["b1"])
     assert client.get(BASE, params={"status": "active"}).json()["total"] == 1
-    r = client.get(BASE, params={"content_type": "reel", "content_id": reel.id}).json()
+    r = client.get(BASE, params={"content_type": "reel", "content_id": reel.video_uid}).json()
     assert [i["id"] for i in r["items"]] == [scoped["id"]]
 
 

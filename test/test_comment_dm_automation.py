@@ -54,7 +54,7 @@ def test_create_draft_reports_missing_fields_and_blocks_activation(client, setup
 def test_full_flow_comment_reply_dm_button_hook(client, db, setup):
     owner, fan, reel = setup
     client.login(owner)
-    created = client.post(BASE, json=full_payload(content_type="reel", content_id=reel.id, activate=True))
+    created = client.post(BASE, json=full_payload(content_type="reel", content_id=reel.video_uid, activate=True))
     assert created.status_code == 201, created.text
     a = created.json()
     assert a["status"] == "active" and a["keywords"] == ["LINK", "GUIDE"] and a["missing_fields"] == []
@@ -145,7 +145,7 @@ def test_video_comment_triggers_with_mention_reply(client, db, make_user, follow
     db.add(video)
     db.commit()
     client.login(owner)
-    client.post(BASE, json=full_payload(content_type="video", content_id=video.id, activate=True))
+    client.post(BASE, json=full_payload(content_type="video", content_id=video.video_uid, activate=True))
     client.login(fan)
     r = client.post("/api/videos/uid/cdm-vid/comments", json={"content": "GUIDE please"})
     assert r.status_code == 201, r.text
@@ -179,10 +179,10 @@ def test_validation_and_ownership(client, setup, make_user, make_reel):
     assert client.post(BASE, json=full_payload(buttons=[{"label": "Go", "url": "ftp://x"}])).status_code == 400
     assert client.post(BASE, json=full_payload(buttons=[{"label": f"B{i}", "url": "https://a.io"} for i in range(4)])).status_code == 400
     assert client.post(BASE, json=full_payload(reaction_label="x" * 25)).status_code == 400
-    assert client.post(BASE, json=full_payload(content_type="reel")).status_code == 400
-    assert client.post(BASE, json=full_payload(content_type="reel", content_id=999)).status_code == 404
+    assert client.post(BASE, json=full_payload(content_type="reel")).status_code == 422
+    assert client.post(BASE, json=full_payload(content_type="reel", content_id="no-such-reel")).status_code == 404
     fans_reel = make_reel(fan)
-    assert client.post(BASE, json=full_payload(content_type="reel", content_id=fans_reel.id)).status_code == 403
+    assert client.post(BASE, json=full_payload(content_type="reel", content_id=fans_reel.video_uid)).status_code == 403
 
     aid = client.post(BASE, json=full_payload(activate=True)).json()["id"]
     # same scope + overlapping keyword -> 409
@@ -246,3 +246,72 @@ def test_suggestions_and_swagger(client, setup):
               f"{BASE}/{{automation_id}}/pause", f"{BASE}/{{automation_id}}/preview",
               f"{BASE}/{{automation_id}}/test", f"{BASE}/{{automation_id}}/logs"):
         assert p in paths
+
+
+# ---------------------------------------------------------------- 24 Dec: Comment-to-DM on a reel by its video_uid (content_uid). Sending the reel UID used to answer 500 (KeyError: 'content_id').
+
+FF_AUTOMATIONS = "/api/comment-dm-automations"
+FF_FLOW = {
+    "name": "Guide", "reply_enabled": True, "reply_message": "Check your DMs!", "keywords": ["LINK"],
+    "dm_message": "Thanks! Tap below for the link", "reaction_label": "Send link",
+    "hook_message": "Here you go:", "buttons": [{"label": "Open", "url": "https://example.com/g"}],
+}
+
+@pytest.fixture()
+def ff_scene(db, make_user, make_reel, follow):
+    owner, fan, other = make_user("ff_owner"), make_user("ff_fan"), make_user("ff_other")
+    follow(fan, owner)
+    reel = make_reel(owner, duration_seconds=10)
+    return owner, fan, other, reel
+
+def test_automation_on_a_reel_by_uid_sends_the_dm_with_comment_reference(client, db, ff_scene):
+    owner, fan, _, reel = ff_scene
+    client.login(owner)
+    r = client.post(FF_AUTOMATIONS, json={**FF_FLOW, "content_type": "reel", "content_uid": reel.video_uid, "activate": True})
+    assert r.status_code == 201, r.text
+    a = r.json()
+    assert (a["content_type"], a["content_id"], a["content_uid"]) == ("reel", None, reel.video_uid)
+    assert a["status"] == "active"
+
+    client.login(fan)
+    c = client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "send the link pls"})
+    assert c.status_code == 201
+    log = db.query(models.CommentDMAutomationExecution).one()
+    assert log.status == "completed"
+    assert (log.commenter_id, log.comment_id, log.comment_text) == (fan.id, c.json()["id"], "send the link pls")
+    assert (log.content_type, log.content_id, log.matched_keyword) == ("reel", reel.id, "LINK")
+    dm = db.get(models.Message, log.dm_message_id)
+    assert dm.sender_id == owner.id and dm.content == FF_FLOW["dm_message"]
+    members = {p.user_id for p in db.query(models.ConversationParticipant).filter_by(conversation_id=dm.conversation_id)}
+    assert members == {owner.id, fan.id}
+
+    client.login(owner)
+    logs = client.get(f"{FF_AUTOMATIONS}/{a['id']}/logs").json()["items"]
+    assert logs[0]["comment_id"] == c.json()["id"] and logs[0]["commenter_id"] == fan.id
+    assert client.get(f"{FF_AUTOMATIONS}/{a['id']}").json()["content_uid"] == reel.video_uid
+
+def test_automation_content_uid_validation_and_ownership(client, ff_scene, make_post):
+    owner, _, other, reel = ff_scene
+    post = make_post(owner)
+    client.login(owner)
+    both = client.post(FF_AUTOMATIONS, json={**FF_FLOW, "content_type": "reel", "content_uid": reel.video_uid, "content_id": reel.id})
+    assert both.status_code == 422
+    assert client.post(FF_AUTOMATIONS, json={**FF_FLOW, "content_type": "reel"}).status_code == 422
+    assert client.post(FF_AUTOMATIONS, json={**FF_FLOW, "content_uid": reel.video_uid}).status_code == 422
+    assert client.post(FF_AUTOMATIONS, json={**FF_FLOW, "content_type": "post", "content_uid": "x"}).status_code == 422
+    r = client.post(FF_AUTOMATIONS, json={**FF_FLOW, "content_type": "reel", "content_uid": "no-such-reel"})
+    assert r.status_code == 404 and r.json()["message"] == "Reel not found"
+    # posts keep the numeric id; a numeric reel id is refused, the UID is accepted in either field
+    p = client.post(FF_AUTOMATIONS, json={**FF_FLOW, "keywords": ["POST"], "content_type": "post", "content_id": post.id})
+    assert p.status_code == 201 and p.json()["content_uid"] is None
+    numeric = client.post(FF_AUTOMATIONS, json={**FF_FLOW, "keywords": ["OLD"], "content_type": "reel", "content_id": reel.id})
+    assert numeric.status_code == 422
+    legacy = client.post(FF_AUTOMATIONS, json={**FF_FLOW, "keywords": ["OLD"], "content_type": "reel", "content_id": reel.video_uid})
+    assert legacy.status_code == 201 and legacy.json()["content_uid"] == reel.video_uid
+    # widen to all content again
+    widened = client.patch(f"{FF_AUTOMATIONS}/{legacy.json()['id']}", json={"content_type": None, "content_id": None})
+    assert widened.status_code == 200 and widened.json()["content_type"] is None and widened.json()["content_uid"] is None
+    client.login(other)
+    r = client.post(FF_AUTOMATIONS, json={**FF_FLOW, "content_type": "reel", "content_uid": reel.video_uid})
+    assert r.status_code == 403
+    assert client.get(f"{FF_AUTOMATIONS}/{p.json()['id']}").status_code == 404

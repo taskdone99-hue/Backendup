@@ -325,7 +325,7 @@ def test_global_hide_like_count_applies_to_existing_reels(client, make_user, mak
         assert client.get(f"/api/reels/uid/{r.video_uid}/likes").status_code == 403
     assert all(i["likes_count"] is None for i in client.get("/api/reels/feed").json()["items"])
     assert all(i["likes_count"] is None for i in client.get(f"/api/users/{owner.id}/reels").json()["items"])
-    liked = client.post("/api/likes", json={"target_type": "reel", "target_id": r1.id})
+    liked = client.post("/api/likes", json={"target_type": "reel", "target_id": r1.video_uid})
     assert liked.json()["likes_count"] is None
 
     client.login(owner)
@@ -514,7 +514,7 @@ def test_create_reel_stores_and_returns_editor_state(client, make_user, fake_upl
     r = _create_reel(client, caption="clip", editor_state=json.dumps(EDITOR_STATE))
     assert r.status_code == 201, r.text
     assert r.json()["editor_state"] == EDITOR_STATE
-    rid = r.json()["id"]
+    rid = db.query(models.Reel).filter_by(video_uid=r.json()["video_uid"]).one().id
     assert db.get(models.Reel, rid).editor_state == EDITOR_STATE
     client.login(fan)
     assert client.get(f"/api/reels/uid/{r.json()['video_uid']}").json()["editor_state"] == EDITOR_STATE
@@ -796,7 +796,7 @@ from app.services.privacy_service import hidden_words_pattern  # noqa: E402
 def hw_make_video(db):
     def _make(owner, uid=None, **kwargs):
         row = models.Video(
-            user_id=owner.id, video_uid=uid or f"hw-{uuid.uuid4()}", title="t",
+            user_id=owner.id, video_uid=uid or f"hw-{uuid.uuid4().hex}", title="t",
             video_url="/static/videos/x.mp4", mime_type="video/mp4",
             duration_seconds=10, file_size=1, **kwargs,
         )
