@@ -78,7 +78,7 @@ class SavedItemType(str, enum.Enum):
     audio = "audio"
     series = "series"
     # Long-form videos keep their bookmarks in the existing
-    # `video_saved_items` table (POST /api/videos/{id}/save). This value is
+    # `video_saved_items` table (POST /api/videos/uid/{video_uid}/save). This value is
     # only used by the API layer to route `/api/saved` reads/writes there;
     # it is never written into `saved_items.target_type`.
     video = "video"

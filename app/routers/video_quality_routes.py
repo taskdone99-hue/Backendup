@@ -2,7 +2,6 @@
 
     GET /api/reels/{reel_id}/qualities
     GET /api/reels/uid/{reel_uid}/qualities
-    GET /api/videos/{video_id}/qualities
     GET /api/videos/uid/{video_uid}/qualities
 
 Optional `?quality=480p` returns just that rendition (404 if it isn't
@@ -43,6 +42,10 @@ def _respond(
         "content_type": content_type,
         "content_id": row.id,
         "content_uid": row.video_uid,
+    }
+    if content_type == "video":
+        del body["content_id"]           # long videos: video_uid only
+    body |= {
         "thumbnail_url": row.thumbnail_url,
         "duration_seconds": row.duration_seconds,
         **payload,
@@ -59,7 +62,7 @@ def _respond(
             detail = f"{quality} is not available"
         raise HTTPException(404, detail)
     return {**{k: body[k] for k in ("content_type", "content_id", "content_uid", "thumbnail_url",
-                                     "duration_seconds", "source", "status")}, **match}
+                                     "duration_seconds", "source", "status") if k in body}, **match}
 
 
 def _reel_response(db, background, reel: models.Reel | None, viewer, quality):
@@ -113,22 +116,9 @@ def get_video_qualities_by_uid(
     return _video_response(db, background, video, viewer, quality)
 
 
-@router.get("/api/videos/{video_id}/qualities")
-def get_video_qualities(
-    video_id: int,
-    background: BackgroundTasks,
-    quality: str | None = Query(None, pattern=_QUALITY_PATTERN),
-    db: Session = Depends(get_db),
-    viewer: models.User | None = Depends(get_current_user_optional),
-):
-    video = db.query(models.Video).filter(models.Video.id == video_id).first()
-    return _video_response(db, background, video, viewer, quality)
-
-
 # ---------------------------------------------------------------- 10-second skip (double-tap)
 #
 #   POST /api/videos/uid/{video_uid}/playback/skip
-#   POST /api/videos/{video_id}/playback/skip
 #
 # Double-tap right = forward 10 s, left = back 10 s. The new position is
 # kept between 0 and the video's duration. All renditions are transcodes of
@@ -171,7 +161,7 @@ def _skip(db: Session, video: models.Video | None, viewer, payload: schemas.Vide
     moved = round(position - current, 3)
     return schemas.VideoSkipResponse(
         message=f"Skipped {'forward' if step > 0 else 'back'} {abs(moved):g} seconds",
-        video_id=video.id, video_uid=video.video_uid, direction=payload.direction, side=payload.side,
+        video_uid=video.video_uid, direction=payload.direction, side=payload.side,
         previous_position_seconds=round(current, 3), position_seconds=position, skipped_seconds=moved,
         duration_seconds=duration, remaining_seconds=round(duration - position, 3),
         at_start=position <= 0, at_end=position >= duration, clamped=abs(moved) < schemas.SKIP_SECONDS,
@@ -190,16 +180,4 @@ def skip_video_by_uid(
     """Double-tap right (`direction: forward` / `side: right`) = +10 s, left = -10 s.
     Returns the updated position, never below 0 or past the duration."""
     video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
-    return _skip(db, video, viewer, payload)
-
-
-@router.post("/api/videos/{video_id}/playback/skip", response_model=schemas.VideoSkipResponse,
-             summary="Long video: skip 10 seconds forward / back (double-tap)")
-def skip_video(
-    video_id: int,
-    payload: schemas.VideoSkipRequest,
-    db: Session = Depends(get_db),
-    viewer: models.User | None = Depends(get_current_user_optional),
-):
-    video = db.query(models.Video).filter(models.Video.id == video_id).first()
     return _skip(db, video, viewer, payload)

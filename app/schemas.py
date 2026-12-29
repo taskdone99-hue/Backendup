@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from typing import Annotated, Any, Literal
 
 import phonenumbers
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_serializer, model_validator
 
 from app.services import admob_service, chat_option_service
 from app.services.video_settings_service import normalize_age_restriction, normalize_language
@@ -2017,7 +2017,7 @@ class SavedPreviewOut(BaseModel):
     the playable/viewable file, `thumbnail_url` the still to show in the
     grid (for an image post it is the image itself)."""
     content_type: str  # post | reel | video
-    id: int
+    id: int | None = None      # posts / reels only: long videos are identified by `uid`
     uid: str | None = None
     title: str | None = None
     caption: str | None = None
@@ -2030,6 +2030,13 @@ class SavedPreviewOut(BaseModel):
     media_count: int = 1
     created_at: datetime | None = None
     creator: SavedCreatorOut | None = None
+
+    @model_serializer(mode="wrap")
+    def _no_numeric_video_id(self, handler):
+        data = handler(self)
+        if self.content_type == "video":
+            data.pop("id", None)
+        return data
 
 
 class SavedItemOut(BaseModel):
@@ -2055,8 +2062,24 @@ class PaginatedSavedResponse(BaseModel):
 
 
 class SaveItemRequest(BaseModel):
+    """Posts / reels / audio / series: numeric `target_id`. Long videos:
+    `target_uid` (their video_uid) only."""
     target_type: SavedItemType
-    target_id: int = Field(..., gt=0)
+    target_id: int | None = Field(default=None, gt=0)
+    target_uid: str | None = Field(default=None, min_length=1, max_length=36)
+
+    @model_validator(mode="after")
+    def one_reference(self):
+        if self.target_type == SavedItemType.video:
+            if self.target_id is not None:
+                raise ValueError("videos are saved by target_uid (their video_uid), not target_id")
+            if self.target_uid is None:
+                raise ValueError("target_uid is required for videos")
+        elif self.target_id is None:
+            raise ValueError("target_id is required")
+        elif self.target_uid is not None:
+            raise ValueError("target_uid is only used for videos")
+        return self
 
 
 class SavedCollectionOut(BaseModel):
@@ -2107,9 +2130,9 @@ class InternalShareRequest(BaseModel):
     At least one of the two is required; a single request can target both
     at once (Instagram lets you multi-select people and groups together)."""
     content_type: ShareContentType
-    # Numeric id of the post/reel/video. For reels and long videos the
-    # public `video_uid` may be sent as `content_uid` instead (exactly one
-    # of the two is required).
+    # Posts: numeric `content_id`. Reels: `content_id` or `content_uid`.
+    # Long videos: `content_uid` (their video_uid) only; a numeric
+    # content_id is refused for videos.
     content_id: int | None = Field(default=None, gt=0)
     content_uid: str | None = Field(default=None, min_length=1, max_length=36)
     recipient_ids: list[int] = Field(
@@ -2146,6 +2169,8 @@ class InternalShareRequest(BaseModel):
             raise ValueError("Send either content_id or content_uid, not both")
         if self.content_uid is not None and self.content_type == ShareContentType.post:
             raise ValueError("content_uid is only supported for reels and videos")
+        if self.content_type == ShareContentType.video and self.content_id is not None:
+            raise ValueError("videos are shared by content_uid (their video_uid), not content_id")
         return self
 
 
@@ -2154,12 +2179,21 @@ class ShareOut(BaseModel):
     sender_id: int
     recipient_id: int
     content_type: ShareContentType
-    content_id: int
+    # Posts / reels: content_id. Long videos: content_uid instead (the
+    # numeric video id is never returned).
+    content_id: int | None = None
+    content_uid: str | None = None
     message: str | None
     created_at: datetime
 
     class Config:
         from_attributes = True
+
+    @model_serializer(mode="wrap")
+    def _one_content_ref(self, handler):
+        data = handler(self)
+        data.pop("content_uid" if self.content_type != ShareContentType.video else "content_id", None)
+        return data
 
 
 class InternalShareResponse(BaseModel):
@@ -2182,7 +2216,6 @@ class ReelShareLinkResponse(BaseModel):
 
 
 class VideoShareLinkResponse(BaseModel):
-    video_id: int
     video_uid: str
     url: str
 
@@ -2592,9 +2625,9 @@ class SharedVideoOut(BaseModel):
     """Preview card for a long-form Video shared in chat, resolved per
     viewer — same is_available semantics as SharedReelOut (deleted video,
     unpublished/private video, or a private/blocked author all come back
-    unavailable with only `video_id`). Full detail is
-    GET /api/videos/uid/{video_uid}."""
-    video_id: int
+    unavailable with only `video_uid`, or nothing when the video was
+    deleted). Full detail is GET /api/videos/uid/{video_uid}. The numeric
+    video id is never returned."""
     video_uid: str | None = None
     is_available: bool = True
     title: str | None = None
@@ -2631,7 +2664,8 @@ class MessageOut(BaseModel):
     shared_reel: SharedReelOut | None = None
     shared_post_id: int | None = None
     shared_post: SharedPostOut | None = None
-    shared_video_id: int | None = None
+    # Long videos are identified by UID only (no shared_video_id).
+    shared_video_uid: str | None = None
     shared_video: SharedVideoOut | None = None
     # Chat attachments (additive; null on ordinary messages). message_type
     # says which: gallery item (image/video, album_* keys), location,
@@ -2776,8 +2810,7 @@ class VideoPlaybackQualityOut(BaseModel):
 
 class VideoSkipResponse(BaseModel):
     message: str
-    video_id: int
-    video_uid: str | None = None
+    video_uid: str
     direction: str
     side: str
     skip_seconds: int = SKIP_SECONDS
@@ -3077,12 +3110,21 @@ class NotificationOut(BaseModel):
     actor_id: int | None
     message: str
     target_type: str | None
+    # Long videos (target_type "video") are referenced by `target_uid`, never
+    # by their numeric id; every other target keeps `target_id`.
     target_id: int | None
+    target_uid: str | None = None
     is_read: bool
     created_at: datetime
 
     class Config:
         from_attributes = True
+
+    @model_serializer(mode="wrap")
+    def _video_by_uid(self, handler):
+        data = handler(self)
+        data.pop("target_id" if self.target_type == "video" else "target_uid", None)
+        return data
 
 
 class PaginatedNotificationsResponse(BaseModel):
@@ -4517,7 +4559,9 @@ class ExplorePostOut(BaseModel):
 
 class ExploreVideoOut(BaseModel):
     content_type: str = "video"
-    id: int
+    # Used internally to break ties when ranking; never serialized: long
+    # videos are identified by video_uid only in public responses.
+    id: int = Field(exclude=True)
     video_uid: str | None = None
     title: str | None = None
     description: str | None = None

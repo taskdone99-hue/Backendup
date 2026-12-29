@@ -738,7 +738,6 @@ def update_video_age_restriction_by_uid(
     db.commit()
     return {
         "message": "Age restriction updated",
-        "video_id": long_video.id,
         "video_uid": long_video.video_uid,
         "age_restriction": long_video.age_restriction,
     }

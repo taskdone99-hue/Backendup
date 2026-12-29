@@ -45,7 +45,8 @@ def _reel_item(row: models.Reel, views: int, likes: int, comments: int) -> dict:
 
 def _video_item(row: models.Video, views: int, likes: int, comments: int) -> dict:
     return {
-        "content_type": "video", "id": row.id, "uid": row.video_uid, "title": row.title,
+        # long videos: uid only (no numeric id in public responses)
+        "content_type": "video", "uid": row.video_uid, "title": row.title,
         "caption": row.description, "hashtags": _hashtag_list(row.tags), "media_url": row.video_url,
         "thumbnail_url": row.thumbnail_url, "created_at": row.created_at,
         "views_count": views, "likes_count": likes, "comments_count": comments,
@@ -64,7 +65,9 @@ def _order(sort: str, created, views, likes, comments, ident):
 def _merge_key(sort: str):
     field = {"most_viewed": "views_count", "most_liked": "likes_count", "most_commented": "comments_count"}.get(sort)
     def key(item):
-        created = (item["created_at"] is not None, item["created_at"], item["id"])
+        # tie-break on the id for posts / reels and the uid for long videos
+        # (which have no numeric id in responses)
+        created = (item["created_at"] is not None, item["created_at"], item.get("id") or 0, item.get("uid") or "")
         return ((item[field] or 0), *created) if field else created
     return key
 

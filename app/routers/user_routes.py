@@ -204,6 +204,11 @@ def get_my_interactions(
         .limit(limit)
         .all()
     )
+    # Long videos are referenced by video_uid (one query for the page).
+    video_ids = {r.content_id for r in rows if r.content_type == "video"}
+    video_uids = dict(
+        db.query(models.Video.id, models.Video.video_uid).filter(models.Video.id.in_(video_ids)).all()
+    ) if video_ids else {}
     return {
         "total": total,
         "limit": limit,
@@ -212,7 +217,8 @@ def get_my_interactions(
             {
                 "id": row.id,
                 "content_type": row.content_type,
-                "content_id": row.content_id,
+                **({"content_uid": video_uids.get(row.content_id)} if row.content_type == "video"
+                   else {"content_id": row.content_id}),
                 "event_type": row.event_type,
                 "watched_seconds": row.watched_seconds,
                 "created_at": row.created_at,

@@ -125,7 +125,7 @@ def run(s: Smoke) -> None:
         s.cleanup.append(("owner", "DELETE", f"/api/reels/{reel['record_id']}"))
         s.wait_job(reel["upload_id"])
     if video:
-        s.cleanup.append(("owner", "DELETE", f"/api/videos/{video['record_id']}"))
+        s.cleanup.append(("owner", "DELETE", f"/api/videos/uid/{video['content_uid']}"))
         s.wait_job(video["upload_id"])
     if not reel or not video:
         return
@@ -238,7 +238,7 @@ def run_hidden_words(s: Smoke) -> None:
         s.cleanup.append(("owner", "DELETE", f"/api/reels/{reel['record_id']}"))
         s.wait_job(reel["upload_id"])
     if video:
-        s.cleanup.append(("owner", "DELETE", f"/api/videos/{video['record_id']}"))
+        s.cleanup.append(("owner", "DELETE", f"/api/videos/uid/{video['content_uid']}"))
         s.wait_job(video["upload_id"])
     reel_id = reel and reel["record_id"]
     reel_uid = reel_id and (s.call("reel detail", "owner", "GET", f"/api/reels/{reel_id}", 200) or {}).get("video_uid")
@@ -267,7 +267,6 @@ def run_hidden_words(s: Smoke) -> None:
             targets.append(("reel uid", f"/api/reels/uid/{reel_uid}/comments", f"/api/reels/uid/{reel_uid}"))
     if video_uid:
         targets.append(("video uid", f"/api/videos/uid/{video_uid}/comments", None))
-        targets.append(("video id", f"/api/videos/{video['record_id']}/comments", None))
 
     print("\n== Hidden Words: commenter comments")
     posted = {}

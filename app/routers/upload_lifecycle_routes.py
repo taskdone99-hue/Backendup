@@ -43,6 +43,11 @@ def _get(db, model, uid, user):
     return row
 
 
+def _record_id(model, row) -> dict:
+    """Reels keep their numeric record_id; long videos are UID-only."""
+    return {} if model is models.Video else {"record_id": row.id}
+
+
 def _uid_response(model, uid):
     return {_uid_key(model): uid}
 
@@ -163,7 +168,7 @@ def _init(
     response = {
         "message": "Upload initiated",
         **_uid_response(model, uid),
-        "record_id": row.id,
+        **_record_id(model, row),
         "content_type": "reel" if model is models.Reel else "video",
         "upload_status": row.upload_status,
         "upload_progress": 0,
@@ -308,7 +313,7 @@ def _upload(db, model, uid, file, user, folder, request=None, clip_files=None, c
     return {
         "message": "Upload received",
         **_uid_response(model, uid),
-        "record_id": row.id,
+        **_record_id(model, row),
         "upload_status": row.upload_status,
         "upload_progress": row.upload_progress,
         "video_url": row.video_url,
@@ -410,7 +415,7 @@ def _status(db, model, uid, user):
 
     body = {
         **_uid_response(model, row.video_uid),
-        "record_id": row.id,
+        **_record_id(model, row),
         "upload_status": row.upload_status,
         "upload_progress": row.upload_progress,
         "video_url": row.video_url,

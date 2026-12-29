@@ -36,8 +36,7 @@ def _comment_dict(row: models.VideoComment, user: models.User | None = None, vid
     `parent_id` is null for a top-level comment; `replies_count` counts the
     replies the viewer can see (always 0 on a reply)."""
     out = {
-        "id": row.id,
-        "video_id": row.video_id,
+        "id": row.id,          # the comment's own id (comments keep numeric ids)
         "user_id": row.user_id,
         "parent_id": row.parent_id,
         "content": row.content,
@@ -338,8 +337,9 @@ async def create_video_media_comment_by_uid(
     return _comment_dict(row, user, video_uid)
 
 
-@router.post("/api/videos/{video_id}/like")
-def like_video(video_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+# Internal helpers by database id, behind POST / DELETE
+# /api/videos/uid/{video_uid}/like (video_parity_routes.py).
+def like_video(video_id: int, db: Session, user: models.User):
     # Same access rule as opening the video: a blocked user (either way) or a
     # non-follower of a private account can't like it (blocks were not checked).
     from app.routers.chat_routes import _video_visible_to
@@ -354,43 +354,41 @@ def like_video(video_id: int, db: Session = Depends(get_db), user: models.User =
             # A second like sent at the same moment hit uq_video_like_user: one like stays.
             db.rollback()
     count = db.query(models.VideoLike).filter_by(video_id=video_id).count()
-    return {"message": "Video liked", "video_id": video_id, "liked": True, "likes_count": count}
+    return {"message": "Video liked", "video_uid": _video(db, video_id).video_uid, "liked": True, "likes_count": count}
 
-@router.delete("/api/videos/{video_id}/like")
-def unlike_video(video_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    _video(db, video_id)
+def unlike_video(video_id: int, db: Session, user: models.User):
+    video = _video(db, video_id)
     row = db.query(models.VideoLike).filter_by(video_id=video_id, user_id=user.id).first()
     if row is not None: db.delete(row); db.commit()
     count = db.query(models.VideoLike).filter_by(video_id=video_id).count()
-    return {"message": "Video unliked", "video_id": video_id, "liked": False, "likes_count": count}
+    return {"message": "Video unliked", "video_uid": video.video_uid, "liked": False, "likes_count": count}
 
-@router.get("/api/videos/{video_id}/likes")
-def list_video_likes(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0), db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    from app.routers.chat_routes import _video_visible_to
-    if not _video_visible_to(db, _video(db, video_id), user.id):
-        raise HTTPException(404, "Video not found")
-    q = db.query(models.VideoLike).filter_by(video_id=video_id)
-    total = q.count()
-    rows = q.order_by(models.VideoLike.created_at.desc()).offset(offset).limit(limit).all()
-    return {"total": total, "limit": limit, "offset": offset, "items": [{"user_id": r.user_id, "created_at": r.created_at} for r in rows]}
-
-def _content(db: Session, content_type: str, content_id: int):
-    model = {"post": models.Post, "reel": models.Reel, "video": models.Video}[content_type]
-    row = db.query(model).filter_by(id=content_id).first()
+def _content(db: Session, content_type: str, content_id: str):
+    """Posts and reels here take their numeric id; a long video takes its
+    video_uid (long videos never expose numeric ids)."""
+    if content_type == "video":
+        row = db.query(models.Video).filter_by(video_uid=content_id).first()
+    else:
+        row = db.query({"post": models.Post, "reel": models.Reel}[content_type]).filter_by(
+            id=int(content_id)).first() if content_id.isdigit() else None
     if row is None: raise HTTPException(404, f"{content_type.title()} not found")
     return row
 
+
+def _content_ref(content_type: str, row) -> dict:
+    return {"content_uid": row.video_uid} if content_type == "video" else {"content_id": row.id}
+
 @router.post("/api/analytics/content/{content_type}/{content_id}/interactions", status_code=201)
-def record_interaction(content_type: Literal["post", "reel", "video"], content_id: int, payload: InteractionIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+def record_interaction(content_type: Literal["post", "reel", "video"], content_id: str, payload: InteractionIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     content = _content(db, content_type, content_id)
-    row = models.ContentInteractionEvent(content_type=content_type, content_id=content_id, owner_id=content.user_id, actor_id=user.id, event_type=payload.event_type, watched_seconds=payload.watched_seconds)
+    row = models.ContentInteractionEvent(content_type=content_type, content_id=content.id, owner_id=content.user_id, actor_id=user.id, event_type=payload.event_type, watched_seconds=payload.watched_seconds)
     db.add(row); db.commit(); db.refresh(row)
-    return {"id": row.id, "content_type": content_type, "content_id": content_id, "event_type": row.event_type, "watched_seconds": row.watched_seconds, "created_at": row.created_at}
+    return {"id": row.id, "content_type": content_type, **_content_ref(content_type, content), "event_type": row.event_type, "watched_seconds": row.watched_seconds, "created_at": row.created_at}
 
 @router.get("/api/analytics/content/{content_type}/{content_id}/interactions")
-def get_interactions(content_type: Literal["post", "reel", "video"], content_id: int, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+def get_interactions(content_type: Literal["post", "reel", "video"], content_id: str, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     content = _content(db, content_type, content_id)
     if content.user_id != user.id: raise HTTPException(403, "Only the content owner can view interactions")
-    rows = db.query(models.ContentInteractionEvent).filter_by(content_type=content_type, content_id=content_id, owner_id=user.id).all()
+    rows = db.query(models.ContentInteractionEvent).filter_by(content_type=content_type, content_id=content.id, owner_id=user.id).all()
     counts = {kind: sum(1 for r in rows if r.event_type == kind) for kind in ("view", "progress", "share", "save")}
-    return {"content_type": content_type, "content_id": content_id, "events_count": len(rows), "counts": counts, "watch_time_seconds": round(sum(r.watched_seconds for r in rows), 2), "items": [{"actor_id": r.actor_id, "event_type": r.event_type, "watched_seconds": r.watched_seconds, "created_at": r.created_at} for r in rows[-100:]]}
+    return {"content_type": content_type, **_content_ref(content_type, content), "events_count": len(rows), "counts": counts, "watch_time_seconds": round(sum(r.watched_seconds for r in rows), 2), "items": [{"actor_id": r.actor_id, "event_type": r.event_type, "watched_seconds": r.watched_seconds, "created_at": r.created_at} for r in rows[-100:]]}

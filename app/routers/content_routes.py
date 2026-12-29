@@ -2469,7 +2469,7 @@ _VIDEO_UID_REMIX_DOC = {
 
 
 def _long_video_remix_out(row, video, db: Session | None = None) -> dict:
-    out = {"id": row.id, "video_id": video.id, "video_uid": video.video_uid, "user_id": row.user_id,
+    out = {"id": row.id, "video_uid": video.video_uid, "user_id": row.user_id,
            "audio_id": row.audio_id, "created_at": row.created_at,
            # additive: which source was picked (older rows: library)
            "audio_source": getattr(row, "audio_source", None) or "library",
@@ -2480,7 +2480,7 @@ def _long_video_remix_out(row, video, db: Session | None = None) -> dict:
         remixer = db.get(models.User, row.user_id)
         owner = db.get(models.User, video.user_id)
         out["user"] = schemas.UserSummaryOut.model_validate(remixer).model_dump() if remixer else None
-        out["original"] = {"video_id": video.id, "video_uid": video.video_uid, "title": video.title,
+        out["original"] = {"video_uid": video.video_uid, "title": video.title,
                            "thumbnail_url": video.thumbnail_url,
                            "user": schemas.UserSummaryOut.model_validate(owner).model_dump() if owner else None}
     return out

@@ -79,6 +79,24 @@ def notification_allowed(prefs: models.NotificationPreference | None,
     return True
 
 
+
+def notification_outs(db, rows) -> list:
+    """NotificationOut for each row; long-video targets carry their video_uid
+    (looked up in one query), never the numeric id."""
+    video_ids = {n.target_id for n in rows if n.target_type == "video" and n.target_id}
+    uids = dict(db.query(models.Video.id, models.Video.video_uid).filter(models.Video.id.in_(video_ids)).all()) if video_ids else {}
+    outs = []
+    for n in rows:
+        out = schemas.NotificationOut.model_validate(n)
+        if n.target_type == "video":
+            out.target_uid = uids.get(n.target_id)
+        outs.append(out)
+    return outs
+
+
+def notification_out(db, notification):
+    return notification_outs(db, [notification])[0]
+
 async def notify_user(
     db: Session,
     *,
@@ -127,7 +145,7 @@ async def notify_user(
     # alongside whatever else might arrive on this socket.
     payload = {
         "type": "notification",
-        "notification": schemas.NotificationOut.model_validate(notification).model_dump(mode="json"),
+        "notification": notification_out(db, notification).model_dump(mode="json"),
     }
     try:
         await notification_manager.send_to_user(user_id, payload)

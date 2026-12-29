@@ -5,6 +5,7 @@ from sqlalchemy.orm import Session
 
 from app.database import SessionLocal, get_db
 from app import models, schemas
+from app.services import notification_service
 from app.auth import get_current_user, get_user_from_raw_token
 from app.ws_manager import notification_manager
 
@@ -25,7 +26,8 @@ def get_notifications(
         query.order_by(models.Notification.created_at.desc()).offset(offset).limit(limit).all()
     )
     return schemas.PaginatedNotificationsResponse(
-        total=total, unread_count=unread_count, limit=limit, offset=offset, items=items
+        total=total, unread_count=unread_count, limit=limit, offset=offset,
+        items=notification_service.notification_outs(db, items)
     )
 
 
@@ -51,7 +53,8 @@ def mark_notification_read(
         db.commit()
         db.refresh(notification)
 
-    return schemas.NotificationReadResponse(message="Notification marked as read", notification=notification)
+    return schemas.NotificationReadResponse(message="Notification marked as read",
+                                            notification=notification_service.notification_out(db, notification))
 
 
 @router.delete("/{notification_id}", response_model=schemas.MessageResponse)

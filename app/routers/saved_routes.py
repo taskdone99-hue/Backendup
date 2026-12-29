@@ -71,6 +71,14 @@ def _saved_video_visibility_clause(viewer_id: int):
     return visible_videos_clause(viewer_id)  # also hides videos still waiting for their schedule
 
 
+def _video_id_for_uid(db: Session, video_uid: str) -> int:
+    """Long videos are addressed by video_uid; the numeric id stays internal."""
+    row = db.query(models.Video.id).filter(models.Video.video_uid == video_uid).first()
+    if row is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
+    return row[0]
+
+
 def _save_video(db: Session, video_id: int, viewer: models.User) -> None:
     video = db.query(models.Video).filter(models.Video.id == video_id).first()
     if not can_view_video(video, viewer.id):
@@ -139,7 +147,7 @@ def _reel_preview(db: Session, reel: models.Reel, viewer_id: int) -> schemas.Sav
 
 def _video_preview(db: Session, video: models.Video, viewer_id: int) -> schemas.SavedPreviewOut:
     return schemas.SavedPreviewOut(
-        content_type="video", id=video.id, uid=video.video_uid, title=video.title,
+        content_type="video", uid=video.video_uid, title=video.title,
         caption=video.description, media_url=video.video_url, media_type="video",
         thumbnail_url=video.thumbnail_url, duration_seconds=video.duration_seconds,
         width=video.width, height=video.height, created_at=video.created_at,
@@ -220,7 +228,7 @@ def save_item(
     current_user: models.User = Depends(get_current_user),
 ):
     if payload.target_type == models.SavedItemType.video:
-        _save_video(db, payload.target_id, current_user)
+        _save_video(db, _video_id_for_uid(db, payload.target_uid), current_user)
         return schemas.MessageResponse(message="Video saved")
     if not _target_exists(db, payload.target_type, payload.target_id):
         raise HTTPException(
@@ -255,13 +263,19 @@ def save_item(
 @router.delete("", response_model=schemas.MessageResponse)
 def remove_saved_item(
     target_type: models.SavedItemType = Query(...),
-    target_id: int = Query(..., gt=0),
+    target_id: int | None = Query(None, gt=0, description="posts / reels / audio / series"),
+    target_uid: str | None = Query(None, min_length=1, max_length=36, description="long videos: video_uid"),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     if target_type == models.SavedItemType.video:
-        _unsave_video(db, target_id, current_user)
+        if target_id is not None or target_uid is None:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
+                                detail="videos are unsaved by target_uid (their video_uid), not target_id")
+        _unsave_video(db, _video_id_for_uid(db, target_uid), current_user)
         return schemas.MessageResponse(message="Video unsaved")
+    if target_id is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="target_id is required")
     existing = (
         db.query(models.SavedItem)
         .filter(

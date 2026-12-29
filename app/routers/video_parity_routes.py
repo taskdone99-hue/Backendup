@@ -33,11 +33,11 @@ def _video_by_uid(db: Session, video_uid: str):
     return row
 
 def _with_video_uid(result, video):
-    """Echo the video's public UID next to the numeric `video_id`. The
-    insights/audience ID handlers already return both, so for those the ID
-    and UID routes give the same body (same keys, order and numbers)."""
+    """Public long-video responses carry the video's UID, never its numeric
+    database id (the numeric routes were removed)."""
     if isinstance(result, dict):
-        result = {**result, "video_uid": video.video_uid}
+        result = {k: v for k, v in result.items() if k != "video_id"}
+        result["video_uid"] = video.video_uid
     return result
 
 
@@ -94,8 +94,8 @@ def trending_videos(limit: int = Query(20, ge=1, le=100), offset: int = Query(0,
     return _page(db, q, limit, offset, user.id)
 
 
-@router.post("/api/videos/{video_id}/save", status_code=201)
-def save_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
+# Internal helpers (by database id) behind the public UID routes below.
+def save_video(video_id: int, db: Session, user):
     video = _visible_or_404(_video(db, video_id), user, db)
     saved = db.query(models.VideoSavedItem).filter_by(video_id=video_id, user_id=user.id).first()
     if saved is None:
@@ -107,12 +107,11 @@ def save_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_cu
             db.rollback()
     count = db.query(models.VideoSavedItem).filter_by(video_id=video_id).count()
     hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
-    return {"message": "Video saved", "video_id": video_id, "saved": True,
+    return {"message": "Video saved", "video_uid": video.video_uid, "saved": True,
             "saves_count": None if hidden else count, "save_count_hidden": hidden}
 
 
-@router.delete("/api/videos/{video_id}/save")
-def unsave_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
+def unsave_video(video_id: int, db: Session, user):
     _video(db, video_id)
     saved = db.query(models.VideoSavedItem).filter_by(video_id=video_id, user_id=user.id).first()
     if saved:
@@ -120,7 +119,7 @@ def unsave_video(video_id: int, db: Session = Depends(get_db), user=Depends(get_
     count = db.query(models.VideoSavedItem).filter_by(video_id=video_id).count()
     video = _video(db, video_id)
     hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
-    return {"message": "Video unsaved", "video_id": video_id, "saved": False,
+    return {"message": "Video unsaved", "video_uid": video.video_uid, "saved": False,
             "saves_count": None if hidden else count, "save_count_hidden": hidden}
 
 
@@ -188,38 +187,17 @@ def _saved_video_out(row: models.Video, db: Session, viewer_id: int) -> dict:
     return out
 
 
-# Like a long video using UID
+# Like a long video using UID (same rules as every other video action:
+# blocked / private account not followed -> 404; a like sent twice at the
+# same moment keeps one row).
 @router.post("/api/videos/uid/{video_uid}/like")
 def like_video_by_uid(
     video_uid: str,
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    video = _video_by_uid(db, video_uid)
-
-    if not can_view_video(video, user.id):
-        raise HTTPException(404, "Video not found")
-
-    row = db.query(models.VideoLike).filter_by(
-        video_id=video.id,
-        user_id=user.id,
-    ).first()
-
-    if row is None:
-        db.add(models.VideoLike(video_id=video.id, user_id=user.id))
-        db.commit()
-
-    count = db.query(models.VideoLike).filter_by(
-        video_id=video.id
-    ).count()
-
-    return {
-        "message": "Video liked",
-        "video_uid": video_uid,
-        "video_id": video.id,
-        "liked": True,
-        "likes_count": count,
-    }
+    from app.routers.video_engagement_routes import like_video
+    return like_video(_video_by_uid(db, video_uid).id, db, user)
 
 
 # Unlike a long video using UID
@@ -229,31 +207,8 @@ def unlike_video_by_uid(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    video = _video_by_uid(db, video_uid)
-
-    if video.visibility != "public" and video.user_id != user.id:
-        raise HTTPException(404, "Video not found")
-
-    row = db.query(models.VideoLike).filter_by(
-        video_id=video.id,
-        user_id=user.id,
-    ).first()
-
-    if row is not None:
-        db.delete(row)
-        db.commit()
-
-    count = db.query(models.VideoLike).filter_by(
-        video_id=video.id
-    ).count()
-
-    return {
-        "message": "Video unliked",
-        "video_uid": video_uid,
-        "video_id": video.id,
-        "liked": False,
-        "likes_count": count,
-    }
+    from app.routers.video_engagement_routes import unlike_video
+    return unlike_video(_video_by_uid(db, video_uid).id, db, user)
 
 
 # Get likes of a long video using UID
@@ -265,10 +220,9 @@ def list_video_likes_by_uid(
     db: Session = Depends(get_db),
     user=Depends(get_current_user),
 ):
-    video = _video_by_uid(db, video_uid)
-
-    if not can_view_video(video, user.id):
-        raise HTTPException(404, "Video not found")
+    # Same rule as opening the video: drafts / private / blocked either way /
+    # private account not followed -> 404 (blocks were not checked here).
+    video = _visible_or_404(_video_by_uid(db, video_uid), user, db)
 
     query = db.query(models.VideoLike).filter_by(video_id=video.id)
 
@@ -294,7 +248,6 @@ def list_video_likes_by_uid(
 
     return {
         "video_uid": video_uid,
-        "video_id": video.id,
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -314,35 +267,12 @@ def list_video_likes_by_uid(
 # Public UID endpoints for long-form Video records (not Reel records).
 @router.post("/api/videos/uid/{video_uid}/save", status_code=201)
 def save_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    video = _video_by_uid(db, video_uid)
-    if not can_view_video(video, user.id):
-        raise HTTPException(404, "Video not found")
-    saved = db.query(models.VideoSavedItem).filter_by(video_id=video.id, user_id=user.id).first()
-    if saved is None:
-        db.add(models.VideoSavedItem(video_id=video.id, user_id=user.id))
-        db.commit()
-    count = db.query(models.VideoSavedItem).filter_by(video_id=video.id).count()
-    hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
-    return {"message": "Video saved", "video_uid": video_uid, "video_id": video.id,
-            "saved": True, "saves_count": None if hidden else count,
-            "save_count_hidden": hidden}
+    return save_video(_video_by_uid(db, video_uid).id, db, user)
 
 
 @router.delete("/api/videos/uid/{video_uid}/save")
 def unsave_video_by_uid(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    video = _video_by_uid(db, video_uid)
-
-    if video.visibility != "public" and video.user_id != user.id:
-        raise HTTPException(404, "Video not found")
-    saved = db.query(models.VideoSavedItem).filter_by(video_id=video.id, user_id=user.id).first()
-    if saved is not None:
-        db.delete(saved)
-        db.commit()
-    count = db.query(models.VideoSavedItem).filter_by(video_id=video.id).count()
-    hidden = bool(video.user.hide_saved_count and user.id != video.user_id)
-    return {"message": "Video unsaved", "video_uid": video_uid, "video_id": video.id,
-            "saved": False, "saves_count": None if hidden else count,
-            "save_count_hidden": hidden}
+    return unsave_video(_video_by_uid(db, video_uid).id, db, user)
 
 
 @router.delete("/api/videos/uid/{video_uid}")
@@ -359,36 +289,39 @@ class VideoTagIn(BaseModel):
     y_position: float | None = Field(default=None, ge=0, le=1)
 
 
-@router.post("/api/videos/{video_id}/tags", status_code=201)
-async def add_video_tag(video_id: int, payload: VideoTagIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
+@router.post("/api/videos/uid/{video_uid}/tags", status_code=201)
+async def add_video_tag(video_uid: str, payload: VideoTagIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video_id = _video_by_uid(db, video_uid).id
     video = _owned(db, video_id, user)
     created = tag_service.add_tags(db, "video", video, user,
                                    [(payload.user_id, payload.x_position, payload.y_position)])
     db.commit()
     await tag_service.notify_new_tags(db, "video", video.id, user, created)
     row = db.query(models.VideoTag).filter_by(video_id=video_id, user_id=payload.user_id).first()
-    return {"id": row.id, "video_id": video_id, "user_id": row.user_id,
+    return {"id": row.id, "video_uid": video_uid, "user_id": row.user_id,
             "x_position": row.x_position, "y_position": row.y_position,
             "tagged_at": row.tagged_at, "is_approved": row.is_approved}
 
 
-@router.get("/api/videos/{video_id}/tags")
-def list_video_tags(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
-    _video(db, video_id)
+@router.get("/api/videos/uid/{video_uid}/tags")
+def list_video_tags(video_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    # Same rule as opening the video (drafts / private / blocked -> 404).
+    video_id = _visible_or_404(_video_by_uid(db, video_uid), user, db).id
     rows = db.query(models.VideoTag).filter_by(video_id=video_id).filter(
         (models.VideoTag.is_approved.is_(True)) | (models.Video.user_id == user.id)
     ).join(models.Video, models.Video.id == models.VideoTag.video_id).order_by(models.VideoTag.tagged_at.asc()).all()
-    return {"total": len(rows), "items": [{"id": r.id, "video_id": r.video_id, "user_id": r.user_id, "x_position": r.x_position, "y_position": r.y_position, "tagged_at": r.tagged_at, "is_approved": r.is_approved} for r in rows]}
+    return {"total": len(rows), "items": [{"id": r.id, "video_uid": video_uid, "user_id": r.user_id, "x_position": r.x_position, "y_position": r.y_position, "tagged_at": r.tagged_at, "is_approved": r.is_approved} for r in rows]}
 
 
-@router.delete("/api/videos/{video_id}/tags/{user_id}")
-def remove_video_tag(video_id: int, user_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
+@router.delete("/api/videos/uid/{video_uid}/tags/{user_id}")
+def remove_video_tag(video_uid: str, user_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
+    video_id = _video_by_uid(db, video_uid).id
     _owned(db, video_id, user)
     row = db.query(models.VideoTag).filter_by(video_id=video_id, user_id=user_id).first()
     if row is None:
         raise HTTPException(404, "Video tag not found")
     db.delete(row); db.commit()
-    return {"message": "Tag removed", "video_id": video_id, "user_id": user_id}
+    return {"message": "Tag removed", "video_uid": video_uid, "user_id": user_id}
 
 
 def _visible_video(db: Session, video_id: int, viewer_id: int):
@@ -449,7 +382,6 @@ def _period_start(period: str):
     return now - delta if delta else None
 
 
-@router.post("/api/videos/{video_id}/insights/events", status_code=201)
 def record_video_insight(video_id: int, payload: VideoInsightIn, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _video(db, video_id)
     # Do not allow analytics events to be recorded for content the viewer
@@ -468,10 +400,10 @@ def record_video_insight(video_id: int, payload: VideoInsightIn, db: Session = D
         db.rollback()
         # A repeated client_event_id is an idempotent retry, not a second view.
         if payload.client_event_id and _events(db, video_id).filter_by(viewer_id=user.id, client_event_id=payload.client_event_id).first():
-            return {"recorded": False, "duplicate": True, "video_id": video_id, "video_uid": video.video_uid}
+            return {"recorded": False, "duplicate": True, "video_uid": video.video_uid}
         raise HTTPException(409, "Could not record analytics event")
     db.refresh(row)
-    return {"recorded": True, "event_id": row.id, "video_id": video_id, "video_uid": video.video_uid}
+    return {"recorded": True, "event_id": row.id, "video_uid": video.video_uid}
 
 
 def _insight_data(db, video_id, period):
@@ -559,14 +491,12 @@ def _insight_data(db, video_id, period):
         }
     }
 
-@router.get("/api/videos/{video_id}/insights")
 def video_insights(video_id: int, period: Literal["12h","24h","7d","30d","6m","1y","lifetime"] = "lifetime",
                    db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user)
     return {"video_id": video_id, "video_uid": video.video_uid, **_insight_data(db, video_id, period)}
 
 
-@router.get("/api/videos/{video_id}/insights/engagement")
 def video_insight_engagement(
     video_id: int,
     db: Session = Depends(get_db),
@@ -600,25 +530,21 @@ def video_insight_engagement(
         "reposts": None
     }
 
-@router.get("/api/videos/{video_id}/insights/reach")
 def video_insight_reach(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
     return {"video_id": video_id, "video_uid": video.video_uid, "total_reach": d["reach"], "unique_accounts_reached": d["reach"], "total_views": d["views"]}
 
 
-@router.get("/api/videos/{video_id}/insights/views")
 def video_insight_views(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
     return {"video_id": video_id, "video_uid": video.video_uid, "total_views": d["views"], "period": "lifetime"}
 
 
-@router.get("/api/videos/{video_id}/insights/interactions")
 def video_insight_interactions(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
     return {"video_id": video_id, "video_uid": video.video_uid, "engagement": d["engagement"], "availability": d["availability"]}
 
 
-@router.get("/api/videos/{video_id}/insights/timeline")
 def video_insight_timeline(video_id: int, period: Literal["12h","24h","7d","30d","6m","1y","lifetime"] = "30d",
                            db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); start = _period_start(period)
@@ -632,14 +558,12 @@ def video_insight_timeline(video_id: int, period: Literal["12h","24h","7d","30d"
     return {"video_id": video_id, "video_uid": video.video_uid, "period": period, "items": [{"date": k, "views": v} for k,v in sorted(buckets.items())]}
 
 
-@router.get("/api/videos/{video_id}/insights/impact-rates")
 def video_insight_impact_rates(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); d = _insight_data(db, video_id, "lifetime")
     return {"video_id": video_id, "video_uid": video.video_uid, "views": d["views"], "reach": d["reach"], "engagement_rate": None,
             "availability": "engagement_rate_not_calculated_without_impression_denominator"}
 
 
-@router.get("/api/videos/{video_id}/insights/retention")
 def video_insight_retention(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user)
     base = _events(db, video_id).filter(models.VideoInsightEvent.progress_percent.isnot(None))
@@ -653,7 +577,6 @@ def video_insight_retention(video_id: int, db: Session = Depends(get_db), user=D
             "samples": int(samples), "items": [{"progress_percent": r.progress_percent, "watched_seconds": r.watched_seconds, "created_at": r.created_at} for r in latest]}
 
 
-@router.get("/api/videos/{video_id}/insights/sources")
 def video_insight_sources(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user)
     rows = _events(db, video_id).filter(models.VideoInsightEvent.event_type == "view").all()
@@ -662,7 +585,6 @@ def video_insight_sources(video_id: int, db: Session = Depends(get_db), user=Dep
     return {"video_id": video_id, "video_uid": video.video_uid, "total_views": len(rows), "items": [{"source": k, "views": v} for k,v in sorted(counts.items())]}
 
 
-@router.get("/api/videos/{video_id}/audience")
 def video_audience(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user)
     return {"video_id": video_id, "video_uid": video.video_uid, "unique_viewers": _events(db, video_id).filter_by(event_type="view").with_entities(func.count(func.distinct(models.VideoInsightEvent.viewer_id))).scalar() or 0,
@@ -670,7 +592,6 @@ def video_audience(video_id: int, db: Session = Depends(get_db), user=Depends(ge
             "availability": {"age": "not_collected", "gender": "not_collected", "countries": "not_collected"}}
 
 
-@router.get("/api/videos/{video_id}/audience/viewers")
 def video_audience_viewers(video_id: int, limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0),
                            db: Session = Depends(get_db), user=Depends(get_current_user)):
     """Paginate distinct viewers, not raw view events.
@@ -704,17 +625,14 @@ def video_audience_viewers(video_id: int, limit: int = Query(20, ge=1, le=100), 
     return {"video_id": video_id, "video_uid": video.video_uid, "total": total, "limit": limit, "offset": offset, "items": items}
 
 
-@router.get("/api/videos/{video_id}/audience/age")
 def video_audience_age(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, "available": False, "reason": "Viewer age demographics are not collected"}
 
 
-@router.get("/api/videos/{video_id}/audience/countries")
 def video_audience_countries(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, "available": False, "reason": "Viewer country analytics are not collected"}
 
 
-@router.get("/api/videos/{video_id}/audience/gender")
 def video_audience_gender(video_id: int, db: Session = Depends(get_db), user=Depends(get_current_user)):
     video = _owned(db, video_id, user); return {"video_id": video_id, "video_uid": video.video_uid, "available": False, "reason": "Viewer gender analytics are not collected"}
 

@@ -290,7 +290,7 @@ def get_user_tagged(
             video = videos[cid]
             items.append(schemas.TaggedItemOut(
                 content_type="video", tagged_at=tagged_at,
-                video={"id": video.id, "user_id": video.user_id, "title": video.title,
+                video={"video_uid": video.video_uid, "user_id": video.user_id, "title": video.title,
                        "description": video.description, "video_url": video.video_url,
                        "thumbnail_url": video.thumbnail_url, "media_type": "video",
                        "duration_seconds": video.duration_seconds,

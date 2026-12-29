@@ -237,9 +237,9 @@ def _build_shared_video_out(
     same is_available fallback as _build_shared_reel_out."""
     video = db.query(models.Video).filter(models.Video.id == video_id).first()
     if video is None or not _video_visible_to(db, video, viewer_id):
-        return schemas.SharedVideoOut(video_id=video_id, is_available=False)
+        # Deleted -> no reference at all; hidden -> the UID only, no details.
+        return schemas.SharedVideoOut(video_uid=video.video_uid if video else None, is_available=False)
     return schemas.SharedVideoOut(
-        video_id=video.id,
         video_uid=video.video_uid,
         is_available=True,
         title=video.title,
@@ -304,7 +304,7 @@ def _to_message_out(
         out.shared_post = None
         out.shared_post_id = None
         out.shared_video = None
-        out.shared_video_id = None
+        out.shared_video_uid = None
         out.options = []
         out.attachment = None
         out.poll = None
@@ -314,6 +314,7 @@ def _to_message_out(
         out.shared_post = _build_shared_post_out(db, message.shared_post_id, viewer_id)
     elif getattr(message, "shared_video_id", None) is not None:
         out.shared_video = _build_shared_video_out(db, message.shared_video_id, viewer_id)
+        out.shared_video_uid = out.shared_video.video_uid
     if message.message_type == "poll" and not (message.is_deleted or expired):
         out.poll = chat_attachment_service.poll_out_for_message(db, message.id, viewer_id)
     if message.shared_story_id is not None:

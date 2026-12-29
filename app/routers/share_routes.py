@@ -203,7 +203,11 @@ async def share_internal(
     for share in shares:
         db.refresh(share)
 
-    return schemas.InternalShareResponse(message="Shared", shares=shares, messages=message_outs)
+    share_outs = [schemas.ShareOut.model_validate(share) for share in shares]
+    if ctype == models.ShareContentType.video:
+        for out in share_outs:            # long videos: UID only, never the numeric id
+            out.content_uid, out.content_id = content.video_uid, None
+    return schemas.InternalShareResponse(message="Shared", shares=share_outs, messages=message_outs)
 
 
 @router.get("/{post_id}/link", response_model=schemas.ShareLinkResponse)
@@ -224,25 +228,26 @@ def get_share_link(
     return schemas.ShareLinkResponse(post_id=post_id, url=f"{base}/p/{post_id}")
 
 
-@router.get("/videos/{video_id}/link", response_model=schemas.VideoShareLinkResponse)
+@router.get("/videos/uid/{video_uid}/link", response_model=schemas.VideoShareLinkResponse)
 def get_video_share_link(
-    video_id: int,
+    video_uid: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Shareable link for a long video, by its numeric id (long-video APIs use
-    numeric ids). The link opens GET /v/{video_id} (public_share_routes.py).
+    """Shareable link for a long video, by its video_uid (long-video APIs
+    never use numeric ids). The link opens GET /v/{video_uid}
+    (public_share_routes.py).
     Same rules as sharing it in chat: blocked either way 404, private account
     not followed 403, draft / private / scheduled 404 for everyone but the
     owner, and the owner's "allow sharing" switch off 403 for everyone else."""
-    video = db.query(models.Video).filter(models.Video.id == video_id).first()
+    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first()
     if video is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Video not found")
     _require_author_visible(db, video.user, current_user.id)
     _require_video_shareable(db, video, current_user.id)
 
     base = PUBLIC_BASE_URL or "https://app.example.com"
-    return schemas.VideoShareLinkResponse(video_id=video.id, video_uid=video.video_uid, url=f"{base}/v/{video.id}")
+    return schemas.VideoShareLinkResponse(video_uid=video.video_uid, url=f"{base}/v/{video.video_uid}")
 
 
 @router.get("/reels/uid/{reel_uid}/link", response_model=schemas.ReelShareLinkResponse)

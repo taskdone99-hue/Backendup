@@ -166,7 +166,9 @@ def _out(row: models.Video, db: Session | None = None, viewer_id: int | None = N
         .scalar() or 0
     ) if db is not None else None
     return {
-        "id": row.id, "video_uid": row.video_uid, "upload_status": row.upload_status,
+        # Public long-video responses identify the video by video_uid only;
+        # the numeric primary key stays internal.
+        "video_uid": row.video_uid, "upload_status": row.upload_status,
         "upload_progress": row.upload_progress, "user_id": row.user_id, "title": row.title,
         "description": row.description, "video_url": row.video_url,
         "thumbnail_url": row.thumbnail_url, "mime_type": row.mime_type,
@@ -521,14 +523,14 @@ def my_videos(
     return {"total": total, "limit": limit, "offset": offset, "items": [_out(row, db, current_user.id) for row in rows]}
 
 
-@router.get("/{video_id}/audience-options")
+@router.get("/uid/{video_uid}/audience-options")
 def get_video_audience_options(
-    video_id: int,
+    video_uid: str,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """Choices used by the Share Video audience picker."""
-    _owned(db, video_id, current_user)
+    _owned_by_uid(db, video_uid, current_user)
     return {
         "audiences": [
             {"value": "everyone", "label": "Everyone"},
@@ -540,21 +542,6 @@ def get_video_audience_options(
             {"value": "18_plus", "label": "18+"},
         ],
     }
-
-
-@router.get("/{video_id}")
-def get_video(
-    video_id: int,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    row = db.query(models.Video).filter(models.Video.id == video_id).first()
-    # Same rule as GET /api/videos/uid/{video_uid}: blocked / private account
-    # not followed -> 404 too (by numeric id the block was not checked).
-    from app.routers.chat_routes import _video_visible_to
-    if row is None or not _video_visible_to(db, row, current_user.id):
-        raise HTTPException(status_code=404, detail="Video not found")
-    return _out(row, db, current_user.id)
 
 
 @router.patch("/uid/{video_uid}")
@@ -597,50 +584,15 @@ def update_video_by_uid(
     return _out(row, db, current_user.id)
 
 
-@router.patch("/{video_id}")
-@router.put("/{video_id}")
-def update_video(
-    video_id: int,
-    payload: VideoUpdate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
-    row = _owned(db, video_id, current_user)
-    updates = payload.model_dump(exclude_unset=True)
-    if "filter_id" in updates:
-        updates["filter_id"] = editor_filters.require_valid(updates["filter_id"])   # 400 on unknown ids
-    if "audio_id" in updates:
-        _check_audio(db, updates["audio_id"], current_user, row.audio_id)
-    coordinates = updates.pop("location_coordinates", None)
-    new_tags = _apply_tag_update(db, row, current_user, updates)
-    if "editor_state" in updates and updates["editor_state"] is not None:
-        updates["editor_state"] = editor_state_service.check_object(updates["editor_state"])
-        video_render_service.require_supported_filters(updates["editor_state"])
-    for key, value in updates.items():
-        setattr(row, key, value)
-    if coordinates is not None:
-        row.location_latitude = coordinates.get("latitude")
-        row.location_longitude = coordinates.get("longitude")
-    if "location_name" in updates:
-        row.location = updates["location_name"]
-    db.commit()
-    db.refresh(row)
-    if RENDER_FIELDS & set(updates):
-        video_render_service.refresh_after_edit(db, row)  # re-render the published file
-        db.refresh(row)
-    tag_service.notify_new_tags_sync(db, "video", row.id, current_user, new_tags)
-    return _out(row, db, current_user.id)
-
-
-@router.put("/{video_id}/media")
+@router.put("/uid/{video_uid}/media")
 def replace_video_media(
-    video_id: int,
+    video_uid: str,
     file: UploadFile = File(...),
     thumbnail: UploadFile | None = File(default=None),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    row = _owned(db, video_id, current_user)
+    row = _owned_by_uid(db, video_uid, current_user)
     new_url, kind = save_upload_file(file, "videos", allow_video=True, max_video_bytes=VIDEO_MAX_BYTES)
     if kind != "video":
         delete_media_file(new_url)
@@ -693,14 +645,14 @@ def replace_video_media(
     return _out(row, db, current_user.id)
 
 
-@router.put("/{video_id}/thumbnail")
+@router.put("/uid/{video_uid}/thumbnail")
 def replace_video_thumbnail(
-    video_id: int,
+    video_uid: str,
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    row = _owned(db, video_id, current_user)
+    row = _owned_by_uid(db, video_uid, current_user)
     url, kind = save_upload_file(file, "video_thumbnails", allow_video=False)
     if kind != "image":
         delete_media_file(url)
@@ -714,12 +666,8 @@ def replace_video_thumbnail(
     return {"message": "Thumbnail updated", "thumbnail_url": url, "video": _out(row, db, current_user.id)}
 
 
-@router.delete("/{video_id}")
-def delete_video(
-    video_id: int,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
+# Internal helper behind DELETE /api/videos/uid/{video_uid} (video_parity_routes.py).
+def delete_video(video_id: int, db: Session, current_user: models.User):
     row = _owned(db, video_id, current_user)
     video_url, thumbnail_url = row.video_url, row.thumbnail_url
     # An original sound extracted from this video outlives it (remixes may
@@ -732,5 +680,5 @@ def delete_video(
     delete_media_file(video_url)
     if thumbnail_url:
         delete_media_file(thumbnail_url)
-    return {"message": "Video deleted successfully", "video_id": video_id}
+    return {"message": "Video deleted successfully", "video_uid": row.video_uid}
 
