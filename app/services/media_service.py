@@ -18,7 +18,7 @@ import uuid
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 from fastapi import HTTPException, UploadFile, status
 
@@ -447,3 +447,176 @@ def get_video_metadata(video_public_url: str) -> dict | None:
         return {"duration_seconds": duration, "width": width, "height": height}
     except (ValueError, TypeError, StopIteration):
         return None
+
+
+# ---------------------------------------------------------------------------
+# Private object storage for background uploads (DigitalOcean Spaces, or any
+# S3-compatible service). Only raw uploads go here: nothing in it is public,
+# the app writes with short-lived signed URLs and only the server reads it.
+# Published media stays where it always was (/static).
+#
+#   S3_ENDPOINT_URL        https://blr1.digitaloceanspaces.com
+#   S3_REGION              blr1
+#   S3_BUCKET              the Space's name (File Listing: Private)
+#   S3_ACCESS_KEY_ID / S3_SECRET_ACCESS_KEY
+#   S3_ADDRESSING_STYLE    virtual (default) | path
+# ---------------------------------------------------------------------------
+
+class RawStorageNotConfigured(Exception):
+    pass
+
+
+_s3_clients: dict[tuple, object] = {}
+
+
+def raw_storage() -> tuple[object, str]:
+    """(S3 client, bucket). Settings are read on every call, clients reused."""
+    env = {n: (os.getenv(n) or "").strip() for n in
+           ("S3_ENDPOINT_URL", "S3_REGION", "S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_ADDRESSING_STYLE")}
+    missing = [n for n in ("S3_BUCKET", "S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY") if not env[n]]
+    if missing:
+        raise RawStorageNotConfigured(f"missing: {', '.join(missing)}")
+    key = tuple(env.values())
+    if key not in _s3_clients:
+        import boto3
+        from botocore.config import Config
+
+        _s3_clients[key] = boto3.client(
+            "s3", endpoint_url=env["S3_ENDPOINT_URL"] or None, region_name=env["S3_REGION"] or "us-east-1",
+            aws_access_key_id=env["S3_ACCESS_KEY_ID"], aws_secret_access_key=env["S3_SECRET_ACCESS_KEY"],
+            config=Config(signature_version="s3v4", s3={"addressing_style": env["S3_ADDRESSING_STYLE"] or "virtual"},
+                          # Spaces doesn't take the SDK's newer default checksums
+                          request_checksum_calculation="when_required", response_checksum_validation="when_required",
+                          connect_timeout=10, read_timeout=60, retries={"max_attempts": 3}))
+    return _s3_clients[key], env["S3_BUCKET"]
+
+
+def raw_uploaded_parts(storage_key: str, multipart_id: str) -> dict[int, dict]:
+    """{part number: {"ETag", "Size"}} the storage has received so far."""
+    client, bucket = raw_storage()
+    parts = {}
+    for page in client.get_paginator("list_parts").paginate(Bucket=bucket, Key=storage_key, UploadId=multipart_id):
+        for part in page.get("Parts") or []:
+            parts[part["PartNumber"]] = {"ETag": part["ETag"], "Size": part["Size"]}
+    return parts
+
+
+def raw_object_size(storage_key: str) -> int | None:
+    from botocore.exceptions import ClientError
+
+    client, bucket = raw_storage()
+    try:
+        return client.head_object(Bucket=bucket, Key=storage_key)["ContentLength"]
+    except ClientError as exc:
+        if exc.response.get("ResponseMetadata", {}).get("HTTPStatusCode") == 404:
+            return None
+        raise
+
+
+def raw_delete(storage_key: str, multipart_id: str | None) -> None:
+    """Remove a raw file and any unfinished parts of it."""
+    from botocore.exceptions import ClientError
+
+    client, bucket = raw_storage()
+    if multipart_id:
+        try:
+            client.abort_multipart_upload(Bucket=bucket, Key=storage_key, UploadId=multipart_id)
+        except ClientError as exc:             # already completed or aborted
+            if exc.response.get("Error", {}).get("Code") not in ("NoSuchUpload", "404"):
+                raise
+    client.delete_object(Bucket=bucket, Key=storage_key)
+
+
+# ---- validation and compression of a raw file (background worker)
+
+MAX_IMAGE_SIDE = 2160
+MAX_VIDEO_SHORT_SIDE = 1080
+MAX_VIDEO_BITRATE = 12_000_000
+
+
+def check_raw_image(path: Path) -> None:
+    """ValueError when the file isn't a real, complete image."""
+    with open(path, "rb") as fh:
+        if sniff_image_type(fh.read(32)) is None:
+            raise ValueError("File is not a valid image (JPEG, PNG, GIF or WebP)")
+    try:
+        with Image.open(path) as image:
+            if image.size[0] * image.size[1] > MAX_IMAGE_PIXELS:
+                raise ValueError("Image dimensions are too large")
+            image.load()
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - any decoder error = not a usable image
+        raise ValueError("File is not a valid image (JPEG, PNG, GIF or WebP)") from exc
+
+
+def probe_raw_video(path: Path) -> dict:
+    """Codec, display size, duration... ValueError when it isn't a playable video."""
+    with open(path, "rb") as fh:
+        head = fh.read(12)
+    if not (head[4:8] == b"ftyp" and head[8:12] not in _AUDIO_ONLY_BRANDS) and head[:4] != b"\x1a\x45\xdf\xa3":
+        raise ValueError("File is not a valid video (MP4, MOV or WebM)")
+    out = subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-show_format", "-of", "json", str(path)],
+                         capture_output=True, text=True, timeout=60)
+    try:
+        data = json.loads(out.stdout or "{}")
+        video = next(s for s in data["streams"] if s["codec_type"] == "video")
+        duration = float(data["format"]["duration"])
+    except (KeyError, StopIteration, ValueError) as exc:
+        raise ValueError("Could not read the video") from exc
+    decoded = subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
+                             capture_output=True, timeout=120)
+    if decoded.returncode or duration <= 0:
+        raise ValueError("Could not read the video")
+    turn = next((d["rotation"] for d in video.get("side_data_list") or [] if d.get("rotation") is not None), 0)
+    width, height = video["width"], video["height"]
+    if round(float(turn)) % 180:
+        width, height = height, width
+    audio = next((s for s in data["streams"] if s["codec_type"] == "audio"), None)
+    return {"width": width, "height": height, "duration": duration, "rotated": bool(round(float(turn)) % 360),
+            "codec": video.get("codec_name"), "pix_fmt": video.get("pix_fmt"),
+            "audio_codec": audio.get("codec_name") if audio else None,
+            "bit_rate": int(data["format"].get("bit_rate") or 0), "mp4": head[8:12] != b"qt  " and head[4:8] == b"ftyp"}
+
+
+def compress_image(path: Path, mime_type: str) -> tuple[Path, str]:
+    """Upright, at most 2160 px, without camera metadata (GPS). GIFs are kept."""
+    with Image.open(path) as image:
+        if image.format == "GIF" or getattr(image, "is_animated", False):
+            return path, _IMAGE_FORMAT_TO_MIME.get(image.format, mime_type)
+        kind = image.format if image.format in ("JPEG", "PNG", "WEBP") else "PNG"
+        if max(image.size) <= MAX_IMAGE_SIDE and not image.getexif():
+            return path, _IMAGE_FORMAT_TO_MIME[kind]
+        icc = image.info.get("icc_profile")
+        fixed = ImageOps.exif_transpose(image)
+        if fixed.mode == "P":                  # palette images can't be resized smoothly
+            fixed = fixed.convert("RGBA")
+        fixed.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE), Image.LANCZOS)
+        out = path.with_name(path.name + ".small")
+        options = {"PNG": {"optimize": True}}.get(kind, {"quality": 88})
+        clean = Image.new(fixed.mode, fixed.size)      # a copy without the metadata
+        clean.paste(fixed)
+        clean.save(out, kind, **options, **({"icc_profile": icc} if icc else {}))
+    return out, _IMAGE_FORMAT_TO_MIME[kind]
+
+
+def compress_video(path: Path, info: dict, timeout: int = 1500) -> tuple[Path, str]:
+    """An MP4 every phone plays (H.264 / AAC, short side at most 1080).
+    Files that already are one are only re-packed, without quality loss."""
+    short = min(info["width"], info["height"])
+    keep_video = (info["codec"] == "h264" and info["pix_fmt"] in ("yuv420p", "yuvj420p") and not info["rotated"]
+                  and short <= MAX_VIDEO_SHORT_SIDE and info["bit_rate"] <= MAX_VIDEO_BITRATE)
+    out = path.with_name(path.name + ".mp4")
+    cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1"]
+    if keep_video:
+        cmd += ["-c:v", "copy"]
+    else:
+        ratio = min(1.0, MAX_VIDEO_SHORT_SIDE / short)
+        width, height = (2 * round(n * ratio / 2) for n in (info["width"], info["height"]))
+        cmd += ["-vf", f"scale={width}:{height},setsar=1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+                "-maxrate", "8M", "-bufsize", "16M", "-pix_fmt", "yuv420p"]
+    cmd += ["-c:a", "copy"] if info["audio_codec"] == "aac" else ["-c:a", "aac", "-b:a", "160k"]
+    result = subprocess.run(cmd + ["-movflags", "+faststart", "-f", "mp4", str(out)], capture_output=True, text=True, timeout=timeout)
+    if result.returncode:
+        raise RuntimeError(f"ffmpeg could not convert the video: {result.stderr[-300:]}")
+    return out, "video/mp4"

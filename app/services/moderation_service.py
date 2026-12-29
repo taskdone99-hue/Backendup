@@ -29,6 +29,18 @@ _TARGET_MODELS = {
 }
 
 
+# Automatic image / video moderation for background uploads. No provider is
+# connected yet, so uploads are NOT scanned: only file checks run. To connect
+# one, set this to a function (path, "image" | "video") -> None when the file is
+# fine, or a short reason when it must be rejected.
+media_moderation_provider = None
+
+
+def moderate_media(path, kind: str) -> str | None:
+    """Reason to reject this file, or None."""
+    return media_moderation_provider(path, kind) if media_moderation_provider is not None else None
+
+
 def get_report_target(db: Session, target_type: models.ReportTargetType, target_id: int):
     model = _TARGET_MODELS[target_type]
     return db.query(model).filter(model.id == target_id).first()

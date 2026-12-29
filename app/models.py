@@ -2,6 +2,7 @@
 import uuid
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     Column,
     Date,
@@ -3284,6 +3285,67 @@ class CommentDMAutomationExecution(Base):
     hook_sent_at = Column(DateTime(timezone=True), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class UploadSession(Base):
+    """One background upload (POST /api/uploads): its files go straight from
+    the app to private object storage, then a MediaProcessingJob publishes
+    them. `client_upload_id` is the app's own id, so a repeated create call
+    returns this row instead of starting a second upload."""
+
+    __tablename__ = "upload_sessions"
+    __table_args__ = (
+        UniqueConstraint("user_id", "client_upload_id", name="uq_upload_session_client"),
+        Index("ix_upload_sessions_user_status", "user_id", "status"),
+        Index("ix_upload_sessions_status_expires", "status", "expires_at"),
+        Index("ix_upload_sessions_content", "content_type", "content_id"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    upload_uid = Column(String(36), nullable=False, unique=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
+    client_upload_id = Column(String(100), nullable=False)
+    content_type = Column(String(10), nullable=False)  # post | reel | video | story
+    # CREATED UPLOADING UPLOADED PROCESSING READY FAILED REJECTED CANCELLED EXPIRED
+    status = Column(String(20), nullable=False, default="CREATED", server_default="CREATED")
+    # while PROCESSING: validating | compressing | moderating | publishing | rendering | retrying
+    step = Column(String(20), nullable=True)
+    # the create endpoint's own form fields (caption, title, editor_state, ...)
+    content_metadata = Column(JSON, nullable=True)
+    # the published post / reel / video / story (numeric, internal only)
+    content_id = Column(Integer, nullable=True)
+    error_code = Column(String(40), nullable=True)
+    error_message = Column(String(500), nullable=True)
+    expires_at = Column(DateTime(timezone=True), nullable=False)     # an unfinished upload ends here
+    finished_at = Column(DateTime(timezone=True), nullable=True)
+    raw_deleted_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    files = relationship("UploadSessionFile", back_populates="session", order_by="UploadSessionFile.id",
+                         cascade="all, delete-orphan")
+
+
+class UploadSessionFile(Base):
+    """One file of an UploadSession: a carousel item, a video, or a cover."""
+
+    __tablename__ = "upload_files"
+
+    id = Column(Integer, primary_key=True, index=True)
+    session_id = Column(Integer, ForeignKey("upload_sessions.id", ondelete="CASCADE"), nullable=False, index=True)
+    file_uid = Column(String(36), nullable=False, unique=True, index=True)
+    role = Column(String(10), nullable=False, default="media")  # media | cover
+    position = Column(Integer, nullable=False, default=0)
+    file_name = Column(String(255), nullable=False)
+    mime_type = Column(String(100), nullable=False)
+    size_bytes = Column(BigInteger, nullable=False)
+    part_size = Column(Integer, nullable=False)
+    storage_key = Column(String(300), nullable=False)
+    multipart_id = Column(String(500), nullable=True)
+    uploaded_bytes = Column(BigInteger, nullable=False, default=0, server_default="0")
+    is_complete = Column(Boolean, nullable=False, default=False, server_default="0")
+
+    session = relationship("UploadSession", back_populates="files")
 
 
 class MediaProcessingJob(Base):

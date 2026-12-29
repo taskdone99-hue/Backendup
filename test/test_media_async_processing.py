@@ -553,3 +553,454 @@ def test_existing_video_upload_still_works(client, db, make_user, clips, media_r
     assert (row.width, row.height, row.orientation) == (320, 180, "horizontal")
     assert client.post(f"/api/videos/{uid}/complete").json()["upload_status"] == "READY"
     assert client.post(f"/api/videos/{uid}/publish").json()["upload_status"] == "PUBLISHED"
+
+
+# ---------------------------------------------------------------- background uploads: /api/uploads
+#
+# A local S3 server (moto) receives real PUTs to the signed URLs, exactly as
+# the app sends them.
+
+import io
+import uuid
+
+import boto3
+import requests
+from PIL import Image
+
+from app.services import moderation_service, notification_service
+
+MB = 1024 * 1024
+
+
+@pytest.fixture(scope="module")
+def s3_server():
+    from moto.server import ThreadedMotoServer
+    server = ThreadedMotoServer(ip_address="127.0.0.1", port=0)
+    server.start()
+    host, port = server.get_host_and_port()
+    yield f"http://{host}:{port}"
+    server.stop()
+
+
+@pytest.fixture()
+def space(s3_server, monkeypatch, media_root):
+    bucket = f"raw-{uuid.uuid4().hex[:10]}"
+    for name, value in {"S3_ENDPOINT_URL": s3_server, "S3_REGION": "us-east-1", "S3_BUCKET": bucket, "S3_ACCESS_KEY_ID": "test",
+                        "S3_SECRET_ACCESS_KEY": "test-secret", "S3_ADDRESSING_STYLE": "path", "NO_PROXY": "127.0.0.1"}.items():
+        monkeypatch.setenv(name, value)
+    client, _ = media_service.raw_storage()
+    client.create_bucket(Bucket=bucket)
+
+    class Space:
+        def keys(self):
+            return [o["Key"] for o in client.list_objects_v2(Bucket=bucket).get("Contents", [])]
+
+        def unfinished(self):
+            return client.list_multipart_uploads(Bucket=bucket).get("Uploads") or []
+    return Space()
+
+
+@pytest.fixture()
+def notes(monkeypatch):
+    """Everything sent over the notifications WebSocket and as push."""
+    sent = {"ws": [], "push": []}
+
+    class Manager:
+        async def send_to_user(self, user_id, payload):
+            sent["ws"].append((user_id, payload))
+    monkeypatch.setattr(notification_service, "notification_manager", Manager())
+    monkeypatch.setattr("app.ws_manager.notification_manager", Manager())
+    monkeypatch.setattr(notification_service, "send_push", lambda tokens, **kw: sent["push"].append(kw))
+    return sent
+
+
+def _jpeg(color=(200, 30, 30), size=(320, 240), **kw) -> bytes:
+    out = io.BytesIO()
+    Image.new("RGB", size, color).save(out, "JPEG", **kw)
+    return out.getvalue()
+
+
+def _spec(data: bytes, name="photo.jpg", mime="image/jpeg", **kw):
+    return {"file_name": name, "mime_type": mime, "size_bytes": len(data), **kw}
+
+
+def _start(client, content_type, specs, metadata=None, cid=None):
+    return client.post("/api/uploads", json={"clientUploadId": cid or f"app-{uuid.uuid4()}", "content_type": content_type,
+                                             "files": specs, "metadata": metadata or {}})
+
+
+def _send(client, upload_id, file_id, data, only=None):
+    r = client.post(f"/api/uploads/{upload_id}/parts", json={"file_id": file_id})
+    assert r.status_code == 200, r.text
+    for p in r.json()["parts"]:
+        if only is None or p["part_number"] in only:
+            put = requests.put(p["url"], data=data[p["offset"]:p["offset"] + p["size_bytes"]])
+            assert put.status_code == 200, put.text
+
+
+def _upload(client, content_type, blobs, metadata=None):
+    """blobs: [(bytes, name, mime, extra)] -> body of POST .../complete"""
+    r = _start(client, content_type, [_spec(b, n, m, **x) for b, n, m, x in blobs], metadata)
+    assert r.status_code == 201, r.text
+    body = r.json()
+    for f, blob in zip(body["files"], blobs):
+        _send(client, body["upload_id"], f["file_id"], blob[0])
+    done = client.post(f"/api/uploads/{body['upload_id']}/complete")
+    assert done.status_code == 202, done.text
+    assert done.json()["status"] == "UPLOADED"
+    return body["upload_id"]
+
+
+def _status(client, upload_id):
+    r = client.get(f"/api/uploads/{upload_id}")
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+def _mp4(data, name="clip.mp4", mime="video/mp4", **x):
+    return data, name, mime, x
+
+
+def _jpg(data=None, name="photo.jpg", **x):
+    return data or _jpeg(), name, "image/jpeg", x
+
+
+@pytest.fixture()
+def me(client, make_user):
+    user = make_user("uploader")
+    client.login(user)
+    return user
+
+
+def test_upload_needs_configured_storage(client, me, monkeypatch):
+    monkeypatch.delenv("S3_BUCKET", raising=False)
+    r = _start(client, "post", [_spec(_jpeg())])
+    assert r.status_code == 503 and "not configured" in r.json()["message"]
+
+
+def test_client_upload_id_prevents_duplicates(client, me, make_user, space, db):
+    data, cid = _jpeg(), "app-duplicate-1"
+    first = _start(client, "post", [_spec(data)], {"caption": "hi"}, cid)
+    again = _start(client, "post", [_spec(data)], {"caption": "hi"}, cid)
+    assert (first.status_code, again.status_code) == (201, 200)
+    assert first.json()["upload_id"] == again.json()["upload_id"] and db.query(models.UploadSession).count() == 1
+    assert first.json()["status"] == "CREATED" and first.json()["client_upload_id"] == cid
+    assert _start(client, "post", [_spec(data)], {"caption": "other"}, cid).status_code == 409
+    client.login(make_user("someone_else"))                      # ids are per user
+    assert _start(client, "post", [_spec(data)], {"caption": "hi"}, cid).status_code == 201
+
+
+def test_carousel_post_from_background_upload(client, me, space, run_jobs, clips, db, notes, media_root):
+    blobs = [_jpg(_jpeg((250, 0, 0)), "a.jpg"), _mp4(clips["portrait"], "b.mp4"), _jpg(_jpeg((0, 0, 250)), "c.jpg")]
+    uid = _upload(client, "post", blobs, {"caption": "Goa #beach", "media_captions": ["one", "two"], "location_name": "Goa"})
+    assert db.query(models.Post).count() == 0                    # nothing is visible before processing
+    run_jobs()
+    body = _status(client, uid)
+    assert (body["status"], body["upload_progress"], body["processing_progress"], body["error"]) == ("READY", 100, 100, None)
+    post = client.get(f"/api/posts/{body['content']['id']}").json()
+    assert post["caption"] == "Goa #beach" and "beach" in post["hashtags"]
+    assert [(m["media_type"], m["caption"]) for m in post["media"]] == [("image", "one"), ("video", "two"), ("image", None)]
+    with Image.open(_file(post["media"][2]["media_url"], media_root)) as img:
+        assert img.convert("RGB").getpixel((5, 5))[2] > 200      # order kept
+    assert [p["upload"]["status"] for _, p in notes["ws"] if p["type"] == "upload_status"] == ["UPLOADING", "UPLOADED", "PROCESSING", "READY"]
+    note = db.query(models.Notification).filter_by(user_id=me.id).one()
+    assert note.message == "Your post is live" and (note.target_type, note.target_id) == ("post", body["content"]["id"])
+
+
+@pytest.mark.parametrize("kind,clip", [("reel", "portrait"), ("video", "landscape")])
+def test_reel_and_long_video_with_cover_and_editor_state(client, me, space, run_jobs, clips, db, media_root, monkeypatch, kind, clip):
+    monkeypatch.setenv("MEDIA_PREGENERATE_QUALITIES", "1")
+    state = {"videos": [{"trimStart": 0, "trimEnd": 0.6, "zoom": 1, "rotation": 180, "filter": 2}]}
+    uid = _upload(client, kind, [_mp4(clips[clip]), _jpg(_jpeg((0, 200, 0)), "cover.jpg", role="cover")],
+                  {"title": "Trip", "editor_state": state})
+    run_jobs()
+    body = _status(client, uid)
+    assert body["status"] == "READY", body
+    content_uid = body["content"]["uid"]
+    row = db.query(models.Reel if kind == "reel" else models.Video).filter_by(video_uid=content_uid).one()
+    assert row.upload_status == "PUBLISHED" and "id" not in body["content"]
+    size = vqs.probe_dimensions(_file(row.video_url, media_root))
+    assert size == ((1080, 1920) if kind == "reel" else (1920, 1080))                 # editor edits were drawn
+    assert row.duration_seconds == pytest.approx(0.6, abs=0.15)
+    with Image.open(_file(row.thumbnail_url, media_root)) as img:
+        assert img.convert("RGB").getpixel((5, 5))[1] > 170                             # the uploaded cover
+    assert body["media"]["video_url"] == row.video_url and [q["quality"] for q in body["media"]["qualities"]]
+    assert client.get(f"/api/{kind}s/uid/{content_uid}").status_code == 200
+
+
+def test_story_expires_24_hours_after_publishing(client, me, space, run_jobs, db):
+    uid = _upload(client, "story", [_jpg()], {"caption": "now", "close_friends_only": True})
+    row = db.query(models.UploadSession).one()
+    row.created_at = datetime.now(timezone.utc) - timedelta(hours=20)                   # a slow upload doesn't shorten the story
+    db.commit()
+    run_jobs()
+    body = _status(client, uid)
+    story = db.get(models.Story, body["content"]["id"])
+    left = story.expires_at.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc)
+    assert body["status"] == "READY" and timedelta(hours=23, minutes=58) < left <= timedelta(hours=24)
+    assert story.visibility == models.StoryVisibility.close_friends
+
+
+@pytest.fixture(scope="module")
+def big_video(tmp_path_factory):
+    path = tmp_path_factory.mktemp("big") / "big.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30,noise=alls=60:allf=t", "-t", "2", "-c:v", "libx264",
+                    "-preset", "ultrafast", "-crf", "2", "-pix_fmt", "yuv420p", str(path)], check=True)
+    data = path.read_bytes()
+    assert 11 * MB < len(data) < 60 * MB, len(data)
+    return data
+
+
+def test_resume_missing_parts_and_url_refresh(client, me, space, run_jobs, big_video, monkeypatch):
+    monkeypatch.setattr(media_jobs, "UPLOAD_PART_BYTES", 5 * MB)
+    body = _start(client, "video", [_spec(big_video, "v.mp4", "video/mp4")], {"title": "Big"}).json()
+    uid, count = body["upload_id"], body["files"][0]["part_count"]
+    assert count == -(-len(big_video) // (5 * MB)) >= 3
+    _send(client, uid, None, big_video, only={1, 3} if count > 3 else {1})
+    state = _status(client, uid)                                                       # app restarted: ask what's missing
+    f = state["files"][0]
+    assert state["status"] == "UPLOADING" and 0 < state["upload_progress"] < 100
+    assert 2 in f["missing_parts"] and 1 in f["uploaded_parts"] and f["uploaded_bytes"] == 5 * MB * len(f["uploaded_parts"])
+    early = client.post(f"/api/uploads/{uid}/complete")
+    assert early.status_code == 409 and early.json()["missing"][0]["missing_parts"] == f["missing_parts"]
+    one = client.post(f"/api/uploads/{uid}/parts", json={"part_numbers": [2]}).json()["parts"]    # refresh one URL
+    assert [p["part_number"] for p in one] == [2] and one[0]["size_bytes"] == 5 * MB
+    requests.put(one[0]["url"], data=b"too short")                                     # a broken part stays missing
+    assert 2 in _status(client, uid)["files"][0]["missing_parts"]
+    rest = client.post(f"/api/uploads/{uid}/parts").json()
+    assert [p["part_number"] for p in rest["parts"]] == f["missing_parts"]
+    _send(client, uid, None, big_video)
+    assert _status(client, uid)["upload_progress"] == 100
+    assert client.post(f"/api/uploads/{uid}/complete").status_code == 202
+    run_jobs()
+    assert _status(client, uid)["status"] == "READY"
+
+
+def test_complete_twice_publishes_once(client, me, space, run_jobs, db):
+    uid = _upload(client, "post", [_jpg()])
+    assert client.post(f"/api/uploads/{uid}/complete").json()["status"] == "UPLOADED"
+    assert db.query(models.MediaProcessingJob).filter_by(kind="upload_session").count() == 1
+    run_jobs()
+    assert client.post(f"/api/uploads/{uid}/complete").json()["status"] == "READY"
+    run_jobs()
+    assert db.query(models.Post).count() == 1
+
+
+def test_worker_restart_after_publishing_does_not_publish_twice(client, me, space, run_jobs, db, clips):
+    ids = [_upload(client, "post", [_jpg()]), _upload(client, "reel", [_mp4(clips["portrait"])], {"title": "R"})]
+    run_jobs()
+    for row in db.query(models.UploadSession):                                         # as if it died before saving READY
+        row.status = "PROCESSING"
+    for job in db.query(models.MediaProcessingJob).filter_by(kind="upload_session"):
+        job.status, job.next_attempt_at = "queued", None
+    db.commit()
+    run_jobs()
+    assert [_status(client, i)["status"] for i in ids] == ["READY", "READY"]
+    assert db.query(models.Post).count() == 1 and db.query(models.Reel).count() == 1
+
+
+@pytest.mark.parametrize("kind,blob,meta,code", [
+    ("post", (b"\xff\xd8\xff" + b"0" * 500, "x.jpg", "image/jpeg", {}), {}, "INVALID_MEDIA"),
+    ("reel", (b"not a video at all" * 40, "x.mp4", "video/mp4", {}), {"title": "t"}, "INVALID_MEDIA"),
+    ("video", "portrait", {"title": "t"}, "VIDEO_NOT_HORIZONTAL"),
+])
+def test_bad_files_are_rejected_and_notified(client, me, space, run_jobs, clips, db, notes, kind, blob, meta, code):
+    db.add(models.DeviceToken(user_id=me.id, token="tok"))
+    db.commit()
+    uid = _upload(client, kind, [_mp4(clips[blob]) if isinstance(blob, str) else blob], meta)
+    run_jobs()
+    body = _status(client, uid)
+    assert body["status"] == "REJECTED" and body["error"]["code"] == code and body["error"]["can_retry"] is False
+    assert body["content"] is None and db.query(models.Post).count() + db.query(models.Reel).count() + db.query(models.Video).count() == 0
+    assert "wasn't published" in db.query(models.Notification).filter_by(user_id=me.id).one().message
+    assert notes["push"][-1]["data"]["upload_status"] == "REJECTED" and notes["push"][-1]["data"]["upload_id"] == uid
+    assert client.post(f"/api/uploads/{uid}/retry").status_code == 409
+
+
+def test_moderation_provider_can_reject(client, me, space, run_jobs, db, monkeypatch):
+    seen = []
+    monkeypatch.setattr(moderation_service, "media_moderation_provider", lambda path, kind: seen.append(kind) or "Not allowed here")
+    uid = _upload(client, "story", [_jpg()])
+    run_jobs()
+    assert _status(client, uid)["error"] == {"code": "MODERATION", "message": "Not allowed here", "can_retry": False}
+    assert seen == ["image"] and db.query(models.Story).count() == 0
+
+
+def test_temporary_error_retries_then_fails_then_user_retries(client, me, space, run_jobs, db, monkeypatch, notes):
+    uid = _upload(client, "post", [_jpg()])
+    real = media_service.compress_image
+    monkeypatch.setattr(media_service, "compress_image", lambda *a: (_ for _ in ()).throw(OSError("disk full")))
+    for attempt in range(3):
+        run_jobs()
+        job = db.query(models.MediaProcessingJob).one()
+        if attempt < 2:
+            body = _status(client, uid)
+            assert (body["status"], body["step"], job.status) == ("PROCESSING", "retrying", "queued")
+            job.next_attempt_at = None
+            db.commit()
+    body = _status(client, uid)
+    assert body["status"] == "FAILED" and body["error"]["can_retry"] is True and "disk" not in str(body["error"])
+    assert db.query(models.Notification).count() == 1
+    monkeypatch.setattr(media_service, "compress_image", real)
+    r = client.post(f"/api/uploads/{uid}/retry")
+    assert r.status_code == 202 and r.json()["status"] == "UPLOADED"
+    run_jobs()
+    assert _status(client, uid)["status"] == "READY" and db.query(models.Post).count() == 1
+
+
+@pytest.mark.parametrize("then", ["retry", "cancel"])
+def test_failed_reel_render_can_be_retried_or_cancelled(client, me, space, run_jobs, db, clips, monkeypatch, then):
+    from app.services import video_render_service
+    real = video_render_service.apply_to_row
+
+    def broken(*a, **k):
+        raise video_render_service.RenderError("no font")
+    monkeypatch.setattr(video_render_service, "apply_to_row", broken)
+    uid = _upload(client, "reel", [_mp4(clips["portrait"])], {"title": "R"})
+    run_jobs()
+    assert _status(client, uid)["status"] == "FAILED"
+    monkeypatch.setattr(video_render_service, "apply_to_row", real)
+    if then == "retry":
+        assert client.post(f"/api/uploads/{uid}/retry").json()["status"] == "PROCESSING"
+        run_jobs()
+        assert _status(client, uid)["status"] == "READY" and db.query(models.Reel).one().upload_status == "PUBLISHED"
+    else:
+        assert client.delete(f"/api/uploads/{uid}").json()["status"] == "CANCELLED"
+        assert db.query(models.Reel).count() == 0 and space.keys() == []
+
+
+def test_cancel_frees_storage_and_stops_the_job(client, me, space, run_jobs, db):
+    data = _jpeg()
+    a = _start(client, "post", [_spec(data)]).json()
+    _send(client, a["upload_id"], None, data)
+    assert len(space.unfinished()) == 1
+    r = client.delete(f"/api/uploads/{a['upload_id']}")
+    assert r.status_code == 200 and r.json()["status"] == "CANCELLED" and space.unfinished() == []
+    assert client.delete(f"/api/uploads/{a['upload_id']}").status_code == 200
+    assert client.post(f"/api/uploads/{a['upload_id']}/parts").status_code == 409
+    assert client.post(f"/api/uploads/{a['upload_id']}/complete").status_code == 409
+    b = _upload(client, "post", [_jpg()])
+    assert client.delete(f"/api/uploads/{b}").json()["status"] == "CANCELLED" and space.keys() == []
+    run_jobs()
+    assert _status(client, b)["status"] == "CANCELLED" and db.query(models.Post).count() == 0
+    c = _upload(client, "post", [_jpg()])
+    run_jobs()
+    assert client.delete(f"/api/uploads/{c}").status_code == 409 and db.query(models.Post).count() == 1
+
+
+def test_cleanup_expires_abandoned_uploads_and_empties_raw_storage(client, me, space, run_jobs, db):
+    data = _jpeg()
+    old = _start(client, "post", [_spec(data)]).json()["upload_id"]
+    _send(client, old, None, data)
+    ready = _upload(client, "post", [_jpg()])
+    run_jobs()
+    fresh = _start(client, "post", [_spec(data)]).json()["upload_id"]
+    assert media_jobs.cleanup_uploads(db) == {"expired": 0, "raw_removed": 0} and len(space.keys()) == 1
+    get = lambda uid: db.query(models.UploadSession).filter_by(upload_uid=uid).one()   # noqa: E731
+    assert timedelta(hours=47) < get(old).expires_at.replace(tzinfo=timezone.utc) - datetime.now(timezone.utc) <= timedelta(hours=48)
+    get(old).expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    get(ready).finished_at = datetime.now(timezone.utc) - timedelta(hours=25)
+    db.commit()
+    assert media_jobs.cleanup_uploads(db) == {"expired": 1, "raw_removed": 2}
+    assert space.keys() == [] and space.unfinished() == []
+    assert [_status(client, u)["status"] for u in (old, ready, fresh)] == ["EXPIRED", "READY", "CREATED"]
+    assert client.get(f"/api/posts/{_status(client, ready)['content']['id']}").status_code == 200   # the post itself stays
+
+
+def test_uploads_are_private_to_their_owner(client, me, make_user, space):
+    uid = _start(client, "post", [_spec(_jpeg())]).json()["upload_id"]
+    client.login(make_user("nosy"))
+    calls = [("get", ""), ("post", "/parts"), ("post", "/complete"), ("post", "/retry"), ("delete", "")]
+    assert [getattr(client, m)(f"/api/uploads/{uid}{p}").status_code for m, p in calls] == [404] * 5
+    assert client.get("/api/uploads").json()["total"] == 0
+    client.login(None)
+    assert [getattr(client, m)(f"/api/uploads/{uid}{p}").status_code for m, p in calls] == [401] * 5
+    assert client.get("/api/uploads").status_code == 401 and _start(client, "post", [_spec(_jpeg())]).status_code == 401
+
+
+def test_list_active_uploads(client, me, space, run_jobs):
+    done = _upload(client, "post", [_jpg()])
+    run_jobs()
+    waiting = _start(client, "story", [_spec(_jpeg())]).json()["upload_id"]
+    assert [i["upload_id"] for i in client.get("/api/uploads?status=active").json()["items"]] == [waiting]
+    assert [i["upload_id"] for i in client.get("/api/uploads?status=READY").json()["items"]] == [done]
+    assert client.get("/api/uploads").json()["total"] == 2 and client.get("/api/uploads?status=nope").status_code == 400
+
+
+@pytest.mark.parametrize("kind,specs,meta,text", [
+    ("post", [_spec(b"x" * 10)] * 11, {}, "1 to 10"),
+    ("story", [_spec(b"x" * 10)] * 2, {}, "one media file"),
+    ("post", [_spec(b"x", size=0)], {}, None),
+    ("post", [{**_spec(b"x"), "size_bytes": 51 * MB}], {}, "max 50MB"),
+    ("reel", [{**_spec(b"x", "a.mp4", "video/mp4"), "size_bytes": 101 * MB}], {"title": "t"}, "max 100MB"),
+    ("video", [{**_spec(b"x", "a.mp4", "video/mp4"), "size_bytes": 501 * MB}], {"title": "t"}, "max 500MB"),
+    ("post", [_spec(b"x", "a.html", "text/html")], {}, "Unsupported file type"),
+    ("reel", [_spec(b"x")], {"title": "t"}, "must be a video"),
+    ("post", [_spec(b"x"), _spec(b"x", role="cover")], {}, "cover"),
+    ("reel", [_spec(b"x", "a.mp4", "video/mp4")], {}, "title is required"),
+    ("video", [_spec(b"x", "a.mp4", "video/mp4")], {}, "title"),
+    ("reel", [_spec(b"x", "a.mp4", "video/mp4")], {"title": "t", "filter_id": 77}, "filter"),
+    ("post", [_spec(b"x")], {"captoin": "typo"}, "metadata.captoin"),
+    ("post", [_spec(b"x")], {"media_captions": ["a", "b"]}, "media_captions"),
+])
+def test_wrong_upload_requests_are_refused_before_uploading(client, me, space, db, kind, specs, meta, text):
+    specs = [{k: v for k, v in s.items() if k != "size"} | ({"size_bytes": 0} if "size" in s else {}) for s in specs]
+    r = _start(client, kind, specs, meta)
+    assert r.status_code == 400 and (text is None or text in r.json()["message"]), r.text
+    assert db.query(models.UploadSession).count() == 0
+
+
+def test_too_many_active_uploads(client, me, space, monkeypatch):
+    monkeypatch.setattr(media_jobs, "MAX_ACTIVE_UPLOADS", 2)
+    assert [_start(client, "post", [_spec(_jpeg())]).status_code for _ in range(3)] == [201, 201, 429]
+
+
+def test_raw_files_are_private(client, me, space, s3_server):
+    body = _start(client, "post", [_spec(_jpeg())]).json()
+    url = client.post(f"/api/uploads/{body['upload_id']}/parts").json()["parts"][0]["url"]
+    assert "X-Amz-Signature=" in url and "X-Amz-Expires=3600" in url
+    assert "test-secret" not in url and "storage_key" not in str(body) and "raw/" not in str(body)
+
+
+def test_photo_is_turned_upright_resized_and_loses_gps(tmp_path):
+    img = Image.new("RGB", (3000, 1000), (255, 0, 0))
+    exif = img.getexif()
+    exif[0x0112] = 6                                             # turn 90° clockwise
+    exif.get_ifd(0x8825)[1] = "N"
+    img.save(tmp_path / "p", "JPEG", exif=exif)
+    out, mime = media_service.compress_image(tmp_path / "p", "image/jpeg")
+    with Image.open(out) as small:
+        assert small.size == (720, 2160) and not small.getexif() and mime == "image/jpeg"
+
+
+@pytest.mark.parametrize("args,codec_changes", [(["-c:v", "libx264", "-pix_fmt", "yuv420p"], False), (["-c:v", "mpeg4"], True),
+                                                (["-c:v", "libx264", "-pix_fmt", "yuv444p"], True)])
+def test_video_is_converted_only_when_needed(tmp_path, args, codec_changes):
+    src = tmp_path / "v.mov"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=320x180:r=15", "-f", "lavfi", "-i", "sine", "-t", "1", *args,
+                    "-c:a", "pcm_s16le", str(src)], check=True)
+    out, mime = media_service.compress_video(src, media_service.probe_raw_video(src))
+    info = media_service.probe_raw_video(out)
+    assert (info["codec"], info["pix_fmt"], info["audio_codec"], info["mp4"], mime) == ("h264", "yuv420p", "aac", True, "video/mp4")
+    assert (info["width"], info["height"]) == (320, 180) and info["duration"] == pytest.approx(1, abs=.15)
+
+
+def test_job_given_to_another_worker_is_not_published_by_the_slow_one(client, me, space, run_jobs, db, monkeypatch):
+    uid = _upload(client, "post", [_jpg()])
+    real = media_service.compress_image
+    factory = sessionmaker(bind=db.get_bind())
+
+    def slow(*args):                                             # meanwhile housekeeping re-queues the job and another worker claims it
+        other = factory()
+        other.query(models.MediaProcessingJob).update({"attempts": models.MediaProcessingJob.attempts + 1})
+        other.commit()
+        other.close()
+        return real(*args)
+    monkeypatch.setattr(media_service, "compress_image", slow)
+    run_jobs()
+    assert db.query(models.Post).count() == 0 and _status(client, uid)["status"] == "PROCESSING"
+    monkeypatch.setattr(media_service, "compress_image", real)
+    db.query(models.MediaProcessingJob).update({"status": "queued"})
+    db.commit()
+    run_jobs()
+    assert db.query(models.Post).count() == 1 and _status(client, uid)["status"] == "READY"

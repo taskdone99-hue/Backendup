@@ -547,3 +547,21 @@ def test_likes_list_has_the_four_fields_for_every_liker(client, db, owned, make_
     assert pick(plain) == ("no_avatar", None, None, False, True)
     assert pick(gone) == pick(banned) == ("unavailable", None, None, False, False)
     assert "Real Name" not in r.text and "left_app" not in r.text
+
+
+# ---------------------------------------------------------------- sharing into a group chat
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_share_into_a_group_chat(client, db, make_user, make_reel, make_video, kind):
+    a, b, c, out, owner = [make_user(n) for n in ("ga", "gb", "gc", "gout", "gown")]
+    item = make_reel(owner) if kind == "reel" else make_video(owner, upload_status="PUBLISHED", visibility="public")
+    conv = models.Conversation(is_group=True, title="Trip"); db.add(conv); db.flush()
+    for u in (a, b, c): db.add(models.ConversationParticipant(conversation_id=conv.id, user_id=u.id))
+    db.commit(); cid = conv.id
+    body = {"target_type": kind, "target_id": item.video_uid, "conversation_ids": [cid], "message": "look"}
+    client.login(out); assert client.post("/api/share/internal", json=body).status_code == 403
+    client.login(a); r = client.post("/api/share/internal", json=body); assert r.status_code == 201
+    assert len(r.json()["messages"]) == 1 and {s["recipient_id"] for s in r.json()["shares"]} == {b.id, c.id}
+    client.login(b); m = client.get(f"/api/chat/conversations/{cid}/messages"); assert item.video_uid in m.text
+    client.login(owner); s = client.get(f"/api/{kind}s/uid/{item.video_uid}/insights").json(); assert (s["total_shares"], s["total_views"]) == (2, 0)
+    client.login(a); d = client.post(f"/api/chat/conversations/{cid}/messages", json={"target_type": kind, "target_id": item.video_uid}); assert d.status_code == 201, d.text

@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from typing import Annotated, Any, Literal
 
 import phonenumbers
-from pydantic import BaseModel, BeforeValidator, Field, field_validator, model_serializer, model_validator
+from pydantic import AliasChoices, BaseModel, BeforeValidator, Field, field_validator, model_serializer, model_validator
 from pydantic_core import PydanticCustomError
 
 from app.services import admob_service, chat_option_service
@@ -3180,6 +3180,34 @@ class OnlineStatusOut(BaseModel):
 # ==========================================================================
 # Notifications
 # ==========================================================================
+
+class UploadFileIn(BaseModel):
+    role: Literal["media", "cover"] = "media"
+    file_name: str = Field(min_length=1, max_length=255, validation_alias=AliasChoices("file_name", "fileName"))
+    mime_type: str = Field(min_length=1, max_length=100, validation_alias=AliasChoices("mime_type", "mimeType"))
+    size_bytes: int = Field(gt=0, validation_alias=AliasChoices("size_bytes", "sizeBytes"))
+
+    @field_validator("mime_type")
+    @classmethod
+    def lower(cls, value: str) -> str:
+        return value.lower().split(";")[0].strip()
+
+
+class UploadCreate(BaseModel):
+    """POST /api/uploads. `client_upload_id` (or `clientUploadId`): an id the
+    app makes once per upload, e.g. a UUID, and sends again on every retry."""
+    client_upload_id: str = Field(min_length=8, max_length=100, pattern=r"^[A-Za-z0-9._:-]+$",
+                                  validation_alias=AliasChoices("client_upload_id", "clientUploadId"))
+    content_type: Literal["post", "reel", "video", "story"] = Field(validation_alias=AliasChoices("content_type", "contentType"))
+    files: list[UploadFileIn] = Field(min_length=1, max_length=20)
+    metadata: dict[str, Any] = Field(default_factory=dict, description="The form fields of the normal create endpoint: caption, title, editor_state...")
+
+
+class UploadPartsIn(BaseModel):
+    file_id: str | None = Field(default=None, validation_alias=AliasChoices("file_id", "fileId"))
+    part_numbers: list[int] | None = Field(default=None, max_length=100, validation_alias=AliasChoices("part_numbers", "partNumbers"),
+                                           description="Leave out to get URLs for every missing part")
+
 
 class NotificationOut(BaseModel):
     id: int

@@ -109,6 +109,7 @@ async def notify_user(
     push_body: str | None = None,
     push_title: str | None = None,
     push_data: dict | None = None,
+    to_self: bool = False,
 ) -> models.Notification | None:
     """Create a notification for `user_id` and fan it out. No-op if the
     actor is notifying themselves (e.g. can't follow-request yourself).
@@ -117,15 +118,16 @@ async def notify_user(
     given, is used for the FCM push body instead (e.g. a message preview) —
     defaults to `message` when omitted. `push_title` replaces the default
     title (the actor's username) and `push_data` adds string keys to the FCM
-    data payload (e.g. per-chat sound / vibrate / lock-screen settings)."""
-    if actor.id == user_id:
+    data payload (e.g. per-chat sound / vibrate / lock-screen settings).
+    `to_self` is for news about the user's own upload (ready / failed)."""
+    if actor.id == user_id and not to_self:
         return None
 
     prefs = get_preferences(db, user_id)
     # No row yet = defaults = everything enabled (see
     # notification_routes._get_or_create_preferences, which only
     # materializes the row on first read/write of the endpoint).
-    if not notification_allowed(prefs, notif_type, target_type):
+    if not to_self and not notification_allowed(prefs, notif_type, target_type):
         return None
 
     notification = models.Notification(

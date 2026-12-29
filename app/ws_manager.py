@@ -21,11 +21,15 @@ class ConnectionManager:
     def __init__(self):
         self._connections: dict[int, list[WebSocket]] = {}
         self._lock = asyncio.Lock()
+        # The event loop the sockets live on. Background workers run their own
+        # short-lived loops; their messages are handed over to this one.
+        self._loop: asyncio.AbstractEventLoop | None = None
 
     async def connect(self, user_id: int, websocket: WebSocket) -> bool:
         """Accepts the socket and registers it. Returns True if this is the
         user's first open connection (i.e. they just came online)."""
         await websocket.accept()
+        self._loop = asyncio.get_running_loop()
         async with self._lock:
             was_offline = user_id not in self._connections
             self._connections.setdefault(user_id, []).append(websocket)
@@ -38,6 +42,7 @@ class ConnectionManager:
         notification_routes.notifications_websocket, where accepting first
         avoids a real ASGI server (uvicorn) collapsing a pre-accept close()
         into a generic HTTP 403 that discards the intended close code."""
+        self._loop = asyncio.get_running_loop()
         async with self._lock:
             self._connections.setdefault(user_id, []).append(websocket)
 
@@ -63,6 +68,11 @@ class ConnectionManager:
 
     async def send_to_user(self, user_id: int, payload: dict) -> None:
         conns = list(self._connections.get(user_id, []))
+        loop = self._loop
+        if conns and loop is not None and loop is not asyncio.get_running_loop() and loop.is_running():
+            await asyncio.wait_for(asyncio.wrap_future(
+                asyncio.run_coroutine_threadsafe(self.send_to_user(user_id, payload), loop)), timeout=10)
+            return
         for ws in conns:
             try:
                 await ws.send_json(payload)

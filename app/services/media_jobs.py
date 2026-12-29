@@ -28,7 +28,9 @@ Design:
 """
 from __future__ import annotations
 
+import json
 import logging
+import math
 import os
 import socket
 import threading
@@ -36,6 +38,7 @@ import time
 import uuid
 from datetime import datetime, timedelta, timezone
 
+from fastapi import HTTPException
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
@@ -161,6 +164,9 @@ def process(db: Session, job_id: int) -> None:
     job = db.query(models.MediaProcessingJob).filter_by(id=job_id).first()
     if job is None or job.status != "processing":
         return
+    if job.kind == UPLOAD_JOB:
+        _process_upload(db, job)
+        return
     target = db.query(_target_model(job.target_type)).filter_by(id=job.target_id).first()
     if target is None:
         _fail(db, job, None, "Upload was deleted before processing finished", permanent=True)
@@ -204,6 +210,7 @@ def process(db: Session, job_id: int) -> None:
     job.status, job.progress, job.result = "completed", 100, result
     job.error, job.completed_at, job.locked_at, job.locked_by = None, _now(), None, None
     db.commit()
+    _content_job_done(db, job)
     _pregenerate_qualities(db, job)
 
 
@@ -393,6 +400,7 @@ def _fail(db: Session, job, target, message: str, *, permanent: bool) -> None:
         if target is not None and target.video_url == job.source_url:
             target.video_url = None
     db.commit()
+    _content_job_done(db, job)
 
 
 def retry(db: Session, job: models.MediaProcessingJob) -> None:
@@ -428,7 +436,8 @@ def recover_stale(db: Session) -> int:
             job.status, job.locked_at, job.locked_by = "queued", None, None
             job.error = "worker stopped while processing; re-queued"
         else:
-            target = db.query(_target_model(job.target_type)).filter_by(id=job.target_id).first()
+            target = None if job.kind == UPLOAD_JOB else (
+                db.query(_target_model(job.target_type)).filter_by(id=job.target_id).first())
             _fail(db, job, target, "worker stopped while processing", permanent=False)
     db.commit()
     return len(stale)
@@ -469,6 +478,701 @@ def cleanup(db: Session) -> dict:
 def chunk_dir():
     # Outside STATIC_ROOT on purpose: partial uploads must not be served.
     return media_service.STATIC_ROOT.parent / "upload_chunks"
+
+
+# ---------------------------------------------------------------------------
+# Background uploads (POST /api/uploads): post, reel, long video, story
+#
+#   CREATED -> UPLOADING -> UPLOADED -> PROCESSING -> READY
+#                                                  -> FAILED (can be retried) | REJECTED
+#   CANCELLED by the user, EXPIRED when never finished
+#
+# The app uploads the parts straight to private object storage. The worker
+# then checks and compresses the files and hands them to the same functions
+# that serve POST /api/posts, /api/reels, /api/videos and /api/stories, so
+# captions, tags, mentions, editor rendering, qualities and the 24-hour story
+# life all come from the existing code.
+# ---------------------------------------------------------------------------
+
+ACTIVE_UPLOADS = ("CREATED", "UPLOADING", "UPLOADED", "PROCESSING")
+UPLOAD_STATUSES = ACTIVE_UPLOADS + ("READY", "FAILED", "REJECTED", "CANCELLED", "EXPIRED")
+MB = 1024 * 1024
+UPLOAD_PART_BYTES = max(5, int(os.getenv("UPLOAD_PART_MB", "8"))) * MB         # 5 MB is the storage's own minimum
+UPLOAD_URL_SECONDS = int(os.getenv("UPLOAD_URL_TTL_SECONDS", "3600"))
+UPLOAD_EXPIRES = timedelta(hours=int(os.getenv("UPLOAD_SESSION_TTL_HOURS", "48")))
+UPLOAD_RAW_RETENTION = timedelta(hours=int(os.getenv("UPLOAD_RAW_RETENTION_HOURS", "24")))
+MAX_ACTIVE_UPLOADS = int(os.getenv("UPLOAD_MAX_ACTIVE_PER_USER", "20"))
+MAX_POST_FILES = int(os.getenv("UPLOAD_MAX_POST_FILES", "10"))
+UPLOAD_JOB = "upload_session"
+_LABELS = {"post": "post", "reel": "reel", "video": "video", "story": "story"}
+
+
+class UploadRejected(Exception):
+    """The file breaks a rule: it can't be published, and retrying won't help."""
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class _JobTaken(Exception):
+    """This worker was so slow that the job was given to another one."""
+
+
+def _create_function(content_type: str):
+    """The existing endpoint function that creates this kind of content."""
+    from app.routers import content_routes, long_video_routes, story_routes
+
+    return {"post": content_routes.create_post, "reel": content_routes.create_reel,
+            "video": long_video_routes.create_video, "story": story_routes.create_story}[content_type]
+
+
+def _content_model(content_type: str):
+    return {"post": models.Post, "reel": models.Reel, "video": models.Video, "story": models.Story}[content_type]
+
+
+_metadata_models: dict[str, type] = {}
+
+
+def metadata_model(content_type: str):
+    """Pydantic model of the create endpoint's own form fields, so `metadata`
+    takes exactly what the normal upload form takes."""
+    if content_type not in _metadata_models:
+        import inspect
+
+        from pydantic import ConfigDict, create_model
+
+        skip = {"file", "files", "clips", "thumbnail", "request", "db", "current_user"}
+        fields = {name: (p.annotation, p.default)
+                  for name, p in inspect.signature(_create_function(content_type)).parameters.items() if name not in skip}
+        _metadata_models[content_type] = create_model(
+            f"{content_type.capitalize()}UploadMetadata", __config__=ConfigDict(extra="forbid"), **fields)
+    return _metadata_models[content_type]
+
+
+def _form_value(name: str, value, annotation: str):
+    """Form fields are text; JSON clients may send real lists, objects and numbers."""
+    if isinstance(value, dict):
+        return json.dumps(value)
+    if isinstance(value, list) and "list" not in annotation:
+        if name.endswith("_user_ids"):
+            return ",".join(str(v) for v in value)
+        return json.dumps(value)
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and "str" in annotation \
+            and "int" not in annotation and "float" not in annotation:
+        return str(value)
+    return value
+
+
+def check_metadata(db: Session, user: models.User, content_type: str, metadata: dict, media_count: int) -> dict:
+    """The metadata as it will be given to the create function; 400 when a
+    field is unknown or wrong, before the user spends time uploading."""
+    from types import SimpleNamespace
+
+    from pydantic import ValidationError
+
+    from app.routers import content_routes, story_routes
+    from app.services import editor_filters, editor_state_service, tag_service, video_render_service
+
+    model = metadata_model(content_type)
+    values = {k: _form_value(k, v, str(model.model_fields[k].annotation) if k in model.model_fields else "")
+              for k, v in metadata.items() if v is not None}
+    try:
+        checked = model.model_validate(values)
+    except ValidationError as exc:
+        err = exc.errors()[0]
+        where = ".".join(str(p) for p in ("metadata", *err["loc"]))
+        what = "is not a field of this content type" if err["type"] == "extra_forbidden" else err["msg"]
+        raise HTTPException(400, f"{where}: {what}")
+    if content_type == "reel":
+        content_routes.require_title(checked.title)
+    if content_type == "video" and not checked.title.strip():
+        raise HTTPException(400, "title is required")
+    if content_type == "story":
+        story_routes._parse_editor_state(checked.editor_state)
+    else:
+        state = editor_state_service.parse_form_value(checked.editor_state)
+        if content_type != "post":
+            video_render_service.require_supported_filters(state)
+            editor_filters.require_valid(checked.filter_id)
+        tag_ids = content_routes._form_id_list(checked.tag_user_ids, "tag_user_ids")
+        if tag_ids:
+            owner = SimpleNamespace(user=user, visibility=getattr(checked, "visibility", None))
+            tag_service.assert_can_tag(db, user, content_type, owner, tag_ids)
+    if getattr(checked, "media_captions", None) and len(checked.media_captions) > media_count:
+        raise HTTPException(400, "media_captions cannot contain more captions than uploaded files")
+    return checked.model_dump(mode="json", exclude_unset=True)
+
+
+def _file_limit(content_type: str, mime_type: str) -> int:
+    """Same limits as the normal upload endpoints."""
+    if mime_type in media_service.ALLOWED_IMAGE_TYPES:
+        return media_service.MAX_IMAGE_BYTES
+    if content_type == "video":
+        from app.routers.long_video_routes import VIDEO_MAX_BYTES
+        return VIDEO_MAX_BYTES
+    return media_service.MAX_VIDEO_BYTES
+
+
+def _check_files(content_type: str, files: list[dict]) -> None:
+    media = [f for f in files if f["role"] == "media"]
+    covers = [f for f in files if f["role"] == "cover"]
+    most = {"post": MAX_POST_FILES, "story": 1}.get(content_type, 10)          # reels / long videos: up to 10 clips
+    if not 1 <= len(media) <= most:
+        raise HTTPException(400, f"A {content_type} takes 1 to {most} media files" if most > 1 else f"A {content_type} takes one media file")
+    if covers and (content_type not in ("reel", "video") or len(covers) > 1):
+        raise HTTPException(400, "Only a reel or a long video takes a cover, and only one")
+    images, videos = media_service.ALLOWED_IMAGE_TYPES, media_service.ALLOWED_VIDEO_TYPES
+    for f in files:
+        is_image = f["mime_type"] in images
+        if not is_image and f["mime_type"] not in videos:
+            raise HTTPException(400, f"Unsupported file type '{f['mime_type']}'. Allowed: {', '.join(sorted(images | videos))}")
+        if f["role"] == "cover" and not is_image:
+            raise HTTPException(400, "The cover must be an image")
+        if f["role"] == "media" and is_image and content_type in ("reel", "video"):
+            raise HTTPException(400, f"A {content_type} must be a video file")
+        limit = _file_limit(content_type, f["mime_type"])
+        if f["size_bytes"] > limit:
+            raise HTTPException(400, f"{f['file_name']} is too large: max {limit // MB}MB")
+
+
+def create_upload(db: Session, user: models.User, client_upload_id: str, content_type: str,
+                  metadata: dict, files: list[dict]) -> tuple[models.UploadSession, bool]:
+    """(session, created). The same client_upload_id always gives the same session."""
+    from sqlalchemy.exc import IntegrityError
+
+    def existing():
+        return db.query(models.UploadSession).filter_by(user_id=user.id, client_upload_id=client_upload_id).first()
+
+    def same_request(row) -> bool:
+        return (row.content_type == content_type and row.content_metadata == clean
+                and [(f.role, f.file_name, f.mime_type, f.size_bytes) for f in row.files]
+                == [(f["role"], f["file_name"], f["mime_type"], f["size_bytes"]) for f in files])
+
+    media_service.raw_storage()                # 503 before anything is stored
+    _check_files(content_type, files)
+    clean = check_metadata(db, user, content_type, metadata, sum(f["role"] == "media" for f in files))
+    row = existing()
+    if row is None:
+        active = db.query(models.UploadSession.id).filter(
+            models.UploadSession.user_id == user.id, models.UploadSession.status.in_(ACTIVE_UPLOADS)).count()
+        if active >= MAX_ACTIVE_UPLOADS:
+            raise HTTPException(429, f"You already have {active} uploads in progress")
+        uid = str(uuid.uuid4())
+        row = models.UploadSession(
+            upload_uid=uid, user_id=user.id, client_upload_id=client_upload_id, content_type=content_type,
+            status="CREATED", content_metadata=clean, expires_at=_now() + UPLOAD_EXPIRES)
+        for position, f in enumerate(files):
+            file_uid = str(uuid.uuid4())
+            row.files.append(models.UploadSessionFile(
+                file_uid=file_uid, position=position, part_size=UPLOAD_PART_BYTES,
+                storage_key=f"raw/{user.id}/{uid}/{file_uid}", **f))
+        db.add(row)
+        try:
+            db.commit()
+            return row, True
+        except IntegrityError:                 # the same create call, twice at once
+            db.rollback()
+            row = existing()
+            if row is None:
+                raise
+    if not same_request(row):
+        raise HTTPException(409, "This clientUploadId was already used for a different upload")
+    return row, False
+
+
+def owned_upload(db: Session, upload_uid: str, user: models.User) -> models.UploadSession:
+    row = db.query(models.UploadSession).filter_by(upload_uid=upload_uid).first()
+    if row is None or row.user_id != user.id:
+        raise HTTPException(404, "Upload not found")
+    if row.status in ("CREATED", "UPLOADING") and _aware(row.expires_at) <= _now():
+        _set_upload(db, row, ("CREATED", "UPLOADING"), "EXPIRED")
+    return row
+
+
+def part_count(f: models.UploadSessionFile) -> int:
+    return max(1, math.ceil(f.size_bytes / f.part_size))
+
+
+def _part_bytes(f: models.UploadSessionFile, number: int) -> int:
+    return f.part_size if number < part_count(f) else f.size_bytes - f.part_size * (part_count(f) - 1)
+
+
+def received_parts(f: models.UploadSessionFile) -> dict[int, dict]:
+    """Complete parts in storage; a part with the wrong size counts as missing."""
+    if f.multipart_id is None or f.is_complete:
+        return {}
+    parts = media_service.raw_uploaded_parts(f.storage_key, f.multipart_id)
+    return {n: p for n, p in parts.items() if n <= part_count(f) and p["Size"] == _part_bytes(f, n)}
+
+
+def refresh_progress(db: Session, row: models.UploadSession) -> dict[int, list[int]]:
+    """Ask the storage what arrived. Returns {file row id: part numbers}."""
+    found = {}
+    for f in row.files:
+        if f.is_complete:
+            found[f.id] = list(range(1, part_count(f) + 1))
+            continue
+        parts = received_parts(f)
+        found[f.id] = sorted(parts)
+        f.uploaded_bytes = sum(p["Size"] for p in parts.values())
+    db.commit()
+    return found
+
+
+def sign_parts(db: Session, row: models.UploadSession, file_uid: str | None, numbers: list[int] | None) -> dict:
+    """Signed PUT URLs: for the parts asked for, else for the missing ones.
+    Calling it again is also how expired URLs are refreshed."""
+    if row.status not in ("CREATED", "UPLOADING"):
+        raise HTTPException(409, f"This upload is {row.status}: no more parts can be uploaded")
+    f = next((f for f in row.files if f.file_uid == file_uid), None) if file_uid else (row.files[0] if len(row.files) == 1 else None)
+    if f is None:
+        raise HTTPException(404 if file_uid else 400, "File not found" if file_uid else "file_id is required when there are several files")
+    total = part_count(f)
+    if numbers and (min(numbers) < 1 or max(numbers) > total):
+        raise HTTPException(400, f"part_numbers must be between 1 and {total}")
+    client, bucket = media_service.raw_storage()
+    if f.multipart_id is None:
+        made = client.create_multipart_upload(Bucket=bucket, Key=f.storage_key, ContentType=f.mime_type)["UploadId"]
+        won = db.query(models.UploadSessionFile).filter_by(id=f.id, multipart_id=None).update(
+            {"multipart_id": made}, synchronize_session=False)
+        db.commit()
+        if not won:                            # two first calls at once: keep one multipart upload
+            client.abort_multipart_upload(Bucket=bucket, Key=f.storage_key, UploadId=made)
+        db.refresh(f)
+    _set_upload(db, row, ("CREATED",), "UPLOADING")
+    done = set() if f.is_complete else set(received_parts(f))
+    if f.is_complete:
+        numbers = []
+    elif not numbers:
+        numbers = [n for n in range(1, total + 1) if n not in done]
+    numbers = sorted(set(numbers))[:100]
+    expires = _now() + timedelta(seconds=UPLOAD_URL_SECONDS)
+    return {
+        "upload_id": row.upload_uid, "file_id": f.file_uid, "status": row.status, "part_size": f.part_size, "part_count": total,
+        "uploaded_parts": list(range(1, total + 1)) if f.is_complete else sorted(done),
+        "parts": [{
+            "part_number": n, "method": "PUT", "offset": (n - 1) * f.part_size, "size_bytes": _part_bytes(f, n), "expires_at": expires,
+            "url": client.generate_presigned_url("upload_part", ExpiresIn=UPLOAD_URL_SECONDS, Params={
+                "Bucket": bucket, "Key": f.storage_key, "UploadId": f.multipart_id, "PartNumber": n}),
+        } for n in numbers],
+    }
+
+
+def complete_upload(db: Session, row: models.UploadSession) -> list[dict]:
+    """Join the parts and queue the processing. Returns what is missing
+    (then nothing changed). Safe to call again."""
+    from botocore.exceptions import ClientError
+
+    if row.status in ("UPLOADED", "PROCESSING", "READY"):
+        return []
+    if row.status not in ("CREATED", "UPLOADING"):
+        raise HTTPException(409, f"This upload is {row.status} and can't be completed")
+    arrived = {f.id: received_parts(f) for f in row.files}
+    missing = [{"file_id": f.file_uid, "missing_parts": [n for n in range(1, part_count(f) + 1) if n not in arrived[f.id]]}
+               for f in row.files if not f.is_complete]
+    missing = [m for m in missing if m["missing_parts"]]
+    if missing:
+        return missing
+    client, bucket = media_service.raw_storage()
+    for f in row.files:
+        if f.is_complete:
+            continue
+        try:
+            client.complete_multipart_upload(Bucket=bucket, Key=f.storage_key, UploadId=f.multipart_id, MultipartUpload={
+                "Parts": [{"PartNumber": n, "ETag": p["ETag"]} for n, p in sorted(arrived[f.id].items())]})
+        except ClientError as exc:             # another complete call was first
+            if exc.response.get("Error", {}).get("Code") != "NoSuchUpload":
+                raise
+        if media_service.raw_object_size(f.storage_key) != f.size_bytes:
+            raise HTTPException(409, f"{f.file_name}: the stored file doesn't have the announced size")
+        f.is_complete, f.uploaded_bytes = True, f.size_bytes
+        db.commit()
+    if _set_upload(db, row, ("CREATED", "UPLOADING"), "UPLOADED"):
+        _queue_upload(db, row)
+    return []
+
+
+def _queue_upload(db: Session, row: models.UploadSession) -> None:
+    enqueue(db, user_id=row.user_id, target_type="upload", target_id=row.id, kind=UPLOAD_JOB, source_url=f"upload:{row.upload_uid}")
+
+
+def _content_job(db: Session, row: models.UploadSession) -> models.MediaProcessingJob | None:
+    """The reel / long-video job that renders and publishes this upload."""
+    if row.content_id is None or row.content_type not in ("reel", "video"):
+        return None
+    return (db.query(models.MediaProcessingJob)
+            .filter_by(target_type=row.content_type, target_id=row.content_id, kind=f"{row.content_type}_create")
+            .order_by(models.MediaProcessingJob.id.desc()).first())
+
+
+def retry_upload(db: Session, row: models.UploadSession) -> None:
+    if row.status != "FAILED":
+        raise HTTPException(409, f"Only failed uploads can be retried (current status: {row.status})")
+    job = _content_job(db, row)
+    if job is not None and job.status == "failed":
+        try:
+            retry(db, job)                     # the file is already here: only render / publish again
+        except FileNotFoundError as exc:
+            raise HTTPException(409, str(exc))
+        _set_upload(db, row, ("FAILED",), "PROCESSING", step="rendering")
+        return
+    if row.raw_deleted_at is not None:
+        raise HTTPException(409, "The uploaded files were already removed; start a new upload")
+    if _set_upload(db, row, ("FAILED",), "UPLOADED"):
+        _queue_upload(db, row)
+
+
+def cancel_upload(db: Session, user: models.User, row: models.UploadSession) -> None:
+    if row.status == "CANCELLED":
+        return
+    before = row.status
+    if not _set_upload(db, row, ("CREATED", "UPLOADING", "UPLOADED", "FAILED"), "CANCELLED"):
+        raise HTTPException(409, "This upload is being published and can't be cancelled now" if row.status == "PROCESSING"
+                            else f"This upload is {row.status} and can't be cancelled")
+    if before == "FAILED" and row.content_id is not None and row.content_type in ("reel", "video"):
+        # the reel / video that never went live
+        from app.routers import content_routes, long_video_routes
+        delete = content_routes.delete_reel if row.content_type == "reel" else long_video_routes.delete_video
+        if db.get(_content_model(row.content_type), row.content_id) is not None:
+            delete(row.content_id, db, user)
+    _remove_raw(db, row)
+
+
+def _remove_raw(db: Session, row: models.UploadSession) -> bool:
+    try:
+        for f in row.files:
+            media_service.raw_delete(f.storage_key, None if f.is_complete else f.multipart_id)
+    except Exception:  # noqa: BLE001 - storage unreachable: housekeeping tries again
+        logger.exception("could not remove raw files of upload %s", row.upload_uid)
+        return False
+    row.raw_deleted_at = _now()
+    db.commit()
+    return True
+
+
+# ---- state changes, WebSocket and notifications
+
+def _set_upload(db: Session, row: models.UploadSession, before: tuple, after: str, *, step: str | None = None,
+                error: tuple[str, str] | None = None) -> bool:
+    """Move the upload to a new status if it still has one of the expected
+    ones (atomic), then tell the user's open apps."""
+    changed = db.query(models.UploadSession).filter(
+        models.UploadSession.id == row.id, models.UploadSession.status.in_(before),
+    ).update({
+        "status": after, "step": step, "error_code": error[0] if error else None,
+        "error_message": error[1][:500] if error else None,
+        "finished_at": None if after in ACTIVE_UPLOADS else _now(),
+    }, synchronize_session=False)
+    db.commit()
+    db.refresh(row)
+    if changed:
+        _announce(db, row)
+    return bool(changed)
+
+
+def _announce(db: Session, row: models.UploadSession) -> None:
+    """WebSocket event on every change; a notification (list + push) for
+    READY, FAILED and REJECTED. Never breaks the upload itself."""
+    import asyncio
+
+    from app.services.notification_service import notify_user
+    from app.ws_manager import notification_manager
+
+    label = _LABELS[row.content_type]
+    message = {"READY": f"Your {label} is live", "REJECTED": f"Your {label} wasn't published: {row.error_message}",
+               "FAILED": f"Your {label} couldn't be published. Open it to try again"}.get(row.status)
+
+    async def send():
+        await notification_manager.send_to_user(row.user_id, {"type": "upload_status", "upload": _json_ready(upload_payload(db, row))})
+        if message:
+            ready = row.status == "READY"
+            await notify_user(
+                db, user_id=row.user_id, actor=db.get(models.User, row.user_id), notif_type=models.NotificationType.other,
+                message=message, target_type=row.content_type if ready else "upload", target_id=row.content_id if ready else row.id,
+                push_title="Upload finished" if ready else "Upload problem", to_self=True,
+                push_data={"upload_id": row.upload_uid, "client_upload_id": row.client_upload_id, "upload_status": row.status})
+    try:
+        asyncio.run(send())
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        logger.exception("could not announce upload %s", row.upload_uid)
+
+
+def _json_ready(value):
+    from fastapi.encoders import jsonable_encoder
+    return jsonable_encoder(value)
+
+
+def upload_payload(db: Session, row: models.UploadSession, parts: dict[int, list[int]] | None = None) -> dict:
+    """The one shape of an upload, in every response and WebSocket event."""
+    from app.services import engagement
+
+    total, sent = sum(f.size_bytes for f in row.files), sum(f.uploaded_bytes or 0 for f in row.files)
+    files = []
+    for f in row.files:
+        item = {"file_id": f.file_uid, "role": f.role, "position": f.position, "file_name": f.file_name, "mime_type": f.mime_type,
+                "size_bytes": f.size_bytes, "uploaded_bytes": f.uploaded_bytes or 0, "part_size": f.part_size, "part_count": part_count(f),
+                "is_complete": f.is_complete}
+        if parts is not None:
+            have = parts.get(f.id, [])
+            item["uploaded_parts"] = have
+            item["missing_parts"] = [n for n in range(1, part_count(f) + 1) if n not in set(have)]
+        files.append(item)
+    content, media, processing = None, None, 100 if row.status == "READY" else 0
+    job = _content_job(db, row)
+    if row.status == "PROCESSING":
+        processing = 50 + job.progress // 2 if job is not None else {"compressing": 15, "moderating": 35, "publishing": 40}.get(row.step, 5)
+    if row.content_id is not None and db.get(_content_model(row.content_type), row.content_id) is not None:
+        ref = engagement.public_id(db, row.content_type, row.content_id)
+        content = {"type": row.content_type, "uid" if row.content_type in ("reel", "video") else "id": ref}
+        if job is not None:
+            from app.routers.media_job_routes import job_status_payload
+            media = job_status_payload(db, job)["media"]         # video_url, thumbnail_url, qualities
+        else:
+            item = db.get(_content_model(row.content_type), row.content_id)
+            media = {"media_url": item.media_url, "media_type": item.media_type}
+            if row.content_type == "story":
+                content["expires_at"] = _aware(item.expires_at)
+            else:
+                media["items"] = [{"position": m.position, "media_url": m.media_url, "media_type": m.media_type,
+                                   "thumbnail_url": m.thumbnail_url} for m in sorted(item.media_items, key=lambda m: m.position)]
+    return {
+        "upload_id": row.upload_uid, "client_upload_id": row.client_upload_id, "content_type": row.content_type,
+        "status": row.status, "step": row.step,
+        "upload_progress": 100 if total and sent >= total else int(sent * 100 / total) if total else 0,
+        "processing_progress": processing, "uploaded_bytes": sent, "total_bytes": total, "files": files,
+        "content": content, "media": media,
+        "error": {"code": row.error_code, "message": row.error_message, "can_retry": row.status == "FAILED"} if row.error_code else None,
+        "expires_at": _aware(row.expires_at) if row.status in ("CREATED", "UPLOADING") else None,
+        "created_at": _aware(row.created_at), "updated_at": _aware(row.updated_at), "finished_at": _aware(row.finished_at),
+    }
+
+
+# ---- worker step
+
+def _process_upload(db: Session, job: models.MediaProcessingJob) -> None:
+    job_id = job.id
+    row = db.get(models.UploadSession, job.target_id)
+
+    def finish(status: str, error: str | None = None) -> None:
+        done = db.get(models.MediaProcessingJob, job_id)
+        done.status, done.progress, done.error = status, 100 if status == "completed" else done.progress, error
+        done.completed_at, done.locked_at, done.locked_by = _now(), None, None
+        db.commit()
+
+    if row is None or not _set_upload(db, row, ("UPLOADED", "PROCESSING"), "PROCESSING", step="validating"):
+        finish("completed")                    # cancelled meanwhile
+        return
+    try:
+        published = _publish_upload(db, row, job)
+    except _JobTaken:
+        db.rollback()
+        logger.warning("upload %s was taken over by another worker", row.upload_uid)
+        return
+    except UploadRejected as exc:
+        db.rollback()
+        finish("failed", str(exc)[:500])
+        _set_upload(db, row, ("PROCESSING",), "REJECTED", error=(exc.code, str(exc)))
+        return
+    except HTTPException as exc:               # the create function said no (e.g. the sound was deleted meanwhile)
+        db.rollback()
+        finish("failed", str(exc.detail)[:500])
+        _set_upload(db, row, ("PROCESSING",), "FAILED", error=("PUBLISH_FAILED", str(exc.detail)))
+        return
+    except Exception as exc:  # noqa: BLE001 - storage, disk, FFmpeg: worth another try
+        db.rollback()
+        job = db.get(models.MediaProcessingJob, job_id)
+        logger.exception("upload %s attempt %s failed", row.upload_uid, job.attempts)
+        if job.attempts < job.max_attempts:
+            job.status, job.error, job.progress = "queued", f"attempt {job.attempts}: {exc}"[:500], 0
+            job.next_attempt_at = _now() + timedelta(seconds=BACKOFF_SECONDS[min(job.attempts - 1, len(BACKOFF_SECONDS) - 1)])
+            job.locked_at = job.locked_by = None
+            db.commit()
+            _set_upload(db, row, ("PROCESSING",), "PROCESSING", step="retrying")
+        else:
+            finish("failed", str(exc)[:500])
+            _set_upload(db, row, ("PROCESSING",), "FAILED", error=("PROCESSING_FAILED", "The file could not be processed"))
+        return
+    finish("completed")
+    if published:
+        _set_upload(db, row, ("PROCESSING",), "READY")
+
+
+def _publish_upload(db: Session, row: models.UploadSession, job: models.MediaProcessingJob) -> bool:
+    """Files from storage -> checked -> compressed -> moderated -> created.
+    True: live now. False: a reel / long video whose own media job (render,
+    thumbnail, qualities) publishes it; _content_job_done() follows."""
+    import asyncio
+    import inspect
+    import tempfile
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from sqlalchemy import event
+    from starlette.datastructures import Headers, UploadFile
+
+    from app.services import moderation_service
+
+    Model = _content_model(row.content_type)
+    if row.content_id is not None and (content := db.get(Model, row.content_id)) is not None:
+        # the worker stopped after creating it: never create it twice
+        if row.content_type in ("post", "story"):
+            return True
+        existing_job = _content_job(db, row)
+        if existing_job is None:
+            enqueue(db, user_id=row.user_id, target_type=row.content_type, target_id=content.id, kind=f"{row.content_type}_create",
+                    source_url=content.video_url, custom_thumbnail_url=content.thumbnail_url)
+        _set_upload(db, row, ("PROCESSING",), "PROCESSING", step="rendering")
+        return existing_job is not None and existing_job.status == "completed"
+
+    user = db.get(models.User, row.user_id)
+    if not user.is_active or user.is_suspended:
+        raise UploadRejected("ACCOUNT_UNAVAILABLE", "This account can't publish right now")
+
+    job_pk, attempt = job.id, job.attempts
+
+    def step(name: str) -> None:
+        # renew the claim; if the job was re-queued meanwhile, stop before publishing
+        if not db.query(models.MediaProcessingJob).filter_by(id=job_pk, status="processing", attempts=attempt).update(
+                {"locked_at": _now()}, synchronize_session=False):
+            raise _JobTaken()
+        db.query(models.UploadSession).filter_by(id=row.id, status="PROCESSING").update({"step": name}, synchronize_session=False)
+        db.commit()
+        db.refresh(row)
+        _announce_step(row)
+
+    root = chunk_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    handles = []
+    with tempfile.TemporaryDirectory(prefix="upload-", dir=root) as folder:
+        client, bucket = media_service.raw_storage()
+        ready = []
+        for f in row.files:
+            path = Path(folder) / f.file_uid
+            client.download_file(bucket, f.storage_key, str(path))
+            try:
+                if f.mime_type in media_service.ALLOWED_IMAGE_TYPES:
+                    media_service.check_raw_image(path)
+                    ready.append((f, path, None))
+                else:
+                    info = media_service.probe_raw_video(path)
+                    if row.content_type == "video" and sum(x.role == "media" for x in row.files) == 1:
+                        _check_long_video(info)
+                    ready.append((f, path, info))
+            except ValueError as exc:
+                raise UploadRejected("INVALID_MEDIA", f"{f.file_name}: {exc}") from exc
+        step("compressing")
+        small = [(f, *(media_service.compress_image(path, f.mime_type) if info is None else media_service.compress_video(path, info)))
+                 for f, path, info in ready]
+        step("moderating")
+        for f, path, mime in small:
+            reason = moderation_service.moderate_media(path, "image" if mime.startswith("image/") else "video")
+            if reason:
+                raise UploadRejected("MODERATION", reason)
+        step("publishing")
+
+        def upload_file(f, path, mime) -> UploadFile:
+            handles.append(open(path, "rb"))
+            name = Path(f.file_name).stem + {"image/jpeg": ".jpg", "video/mp4": ".mp4"}.get(mime, "." + mime.split("/")[1])
+            return UploadFile(handles[-1], size=path.stat().st_size, filename=name, headers=Headers({"content-type": mime}))
+
+        media = [upload_file(*x) for x in small if x[0].role == "media"]
+        cover = next((upload_file(*x) for x in small if x[0].role == "cover"), None)
+        values = metadata_model(row.content_type).model_validate(row.content_metadata or {}).model_dump()
+        if row.content_type == "post":
+            values.update(file=None, files=media)
+        elif row.content_type == "story":
+            values.update(file=media[0])
+        else:
+            # answers at once and leaves rendering to the reel / video job in this same queue
+            values.update(file=media[0] if len(media) == 1 else None, clips=media if len(media) > 1 else None, thumbnail=cover,
+                          request=SimpleNamespace(query_params={"processing": "async"}, headers={}))
+
+        def remember(session, _context) -> None:
+            # in the same transaction as the new row, so a restart can't publish twice
+            for item in session.new:
+                if isinstance(item, Model):
+                    session.execute(models.UploadSession.__table__.update()
+                                    .where(models.UploadSession.id == upload_pk).values(content_id=item.id))
+
+        upload_pk = row.id
+        event.listen(db, "after_flush", remember)
+        try:
+            create = _create_function(row.content_type)
+            result = create(**values, db=db, current_user=user)
+            if inspect.isawaitable(result):
+                async def run():
+                    return await result
+                asyncio.run(run())
+        finally:
+            event.remove(db, "after_flush", remember)
+            for handle in handles:
+                handle.close()
+    db.refresh(row)
+    if row.content_type in ("post", "story"):
+        return True
+    done = _content_job(db, row)               # another worker thread may already be finished with it
+    if done is not None and done.status == "completed":
+        return True
+    if done is None or done.status != "failed":
+        step("rendering")
+    return False
+
+
+def _announce_step(row: models.UploadSession) -> None:
+    import asyncio
+
+    from app.ws_manager import notification_manager
+    try:
+        asyncio.run(notification_manager.send_to_user(row.user_id, {"type": "upload_progress", "upload_id": row.upload_uid,
+                    "client_upload_id": row.client_upload_id, "status": row.status, "step": row.step}))
+    except Exception:  # noqa: BLE001
+        logger.exception("could not announce upload step")
+
+
+def _check_long_video(info: dict) -> None:
+    """The long-video rules of POST /api/videos."""
+    from app.routers.long_video_routes import VIDEO_MAX_SECONDS
+    if info["duration"] > VIDEO_MAX_SECONDS:
+        raise UploadRejected("VIDEO_TOO_LONG", f"Videos must be no longer than {VIDEO_MAX_SECONDS:g} seconds")
+    if info["width"] <= info["height"]:
+        raise UploadRejected("VIDEO_NOT_HORIZONTAL", "Videos must be horizontal (width must be greater than height)")
+
+
+def _content_job_done(db: Session, job: models.MediaProcessingJob) -> None:
+    """A reel / long-video job ended: update the upload it came from."""
+    if job.kind == UPLOAD_JOB:                 # the worker died on every attempt
+        row = db.get(models.UploadSession, job.target_id)
+        if row is not None and job.status == "failed":
+            _set_upload(db, row, ("UPLOADED", "PROCESSING"), "FAILED", error=("PROCESSING_FAILED", "The file could not be processed"))
+        return
+    if job.kind not in ("reel_create", "video_create"):
+        return
+    row = db.query(models.UploadSession).filter_by(content_type=job.target_type, content_id=job.target_id).first()
+    if row is None:
+        return
+    if job.status == "completed":
+        _set_upload(db, row, ("PROCESSING", "FAILED"), "READY")
+    elif job.status == "failed":
+        _set_upload(db, row, ("PROCESSING",), "FAILED", error=("PROCESSING_FAILED", job.error or "Processing failed"))
+
+
+def cleanup_uploads(db: Session) -> dict:
+    """Expire uploads nobody finished, and empty the raw storage of finished ones."""
+    counts = {"expired": 0, "raw_removed": 0}
+    late = db.query(models.UploadSession).filter(
+        models.UploadSession.status.in_(("CREATED", "UPLOADING")), models.UploadSession.expires_at <= _now()).limit(200).all()
+    for row in late:
+        counts["expired"] += _set_upload(db, row, ("CREATED", "UPLOADING"), "EXPIRED")
+    old = db.query(models.UploadSession).filter(
+        models.UploadSession.raw_deleted_at.is_(None),
+        or_(models.UploadSession.status.in_(("CANCELLED", "EXPIRED")),
+            (models.UploadSession.status.in_(("READY", "FAILED", "REJECTED")))
+            & (models.UploadSession.finished_at <= _now() - UPLOAD_RAW_RETENTION))).limit(200).all()
+    for row in old:
+        counts["raw_removed"] += _remove_raw(db, row)
+    return counts
 
 
 # ---------------------------------------------------------------------------
@@ -518,6 +1222,7 @@ class MediaWorker:
         try:
             recover_stale(db)
             cleanup(db)
+            cleanup_uploads(db)
         except Exception:  # noqa: BLE001
             logger.exception("media housekeeping failed")
         finally:
