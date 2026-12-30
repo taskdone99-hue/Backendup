@@ -4,17 +4,18 @@ import json
 
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
+from fastapi.responses import JSONResponse
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy.orm import Session
 
 from app.services.video_settings_service import normalize_age_restriction
 from app import models
-from app.schemas import UserSummaryOut
+from app.schemas import AudioTrackUpdate, UserSummaryOut
 from app.auth import get_current_user
 from app.services import video_settings_service as vss
 from app.database import get_db
-from app.services import clip_service, long_video_visibility, video_render_service
+from app.services import clip_service, content_audio_service, engagement, long_video_visibility, video_render_service
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.privacy_service import is_blocked
 
@@ -518,7 +519,8 @@ def _register(kind: str, model, uid_name: str, base: str):
         user=Depends(get_current_user),
     ):
         uid = _uid_from_request(request, uid_name)
-        row = get_row(db, uid, user)
+        # long videos: also after publishing (reels have /api/reel-tools/uid/{reel_uid}/language)
+        row = get_row(db, uid, user, after_publish=True)
 
         language = payload.get("language")
         if (
@@ -531,12 +533,13 @@ def _register(kind: str, model, uid_name: str, base: str):
                 detail="language is required and must be at most 50 characters",
             )
 
-        language = language.strip()
+        try:
+            language = content_audio_service.set_original_language(db, kind, row, language)["language"]
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+        db.commit()
         data = _save(db, kind, row, "language", language)
-
-        if kind == "reel":
-            row.language = language
-            db.commit()
+        content_audio_service.write_playlist(db, kind, row)
 
         return _settings_response(kind, uid, data)
 
@@ -578,3 +581,83 @@ def _register(kind: str, model, uid_name: str, base: str):
 
 _register("reel", models.Reel, "reel_uid", "/api/reels")
 _register("video", models.Video, "video_uid", "/api/videos/uid")
+
+
+# ---------------------------------------------------------------------------
+# Multi-audio: dubbed / translated soundtracks of a published or draft video.
+# Same four endpoints for reels and long videos. (content_audio_service)
+# ---------------------------------------------------------------------------
+
+@router.get("/api/audio-tracks/languages", summary="Languages for the original-language and audio-track pickers")
+def audio_track_languages(user=Depends(get_current_user)):
+    return {"languages": vss.language_options()}
+
+
+def _register_audio_tracks(kind: str, uid_name: str, base: str):
+    path = f"{base}/{{{uid_name}}}/audio-tracks"
+
+    def content(db: Session, request: Request):
+        model = models.Reel if kind == "reel" else models.Video
+        return db.get(model, engagement.resolve_public_id(db, kind, request.path_params[uid_name]))
+
+    def owned(db: Session, request: Request, user):
+        row = content(db, request)
+        if row.user_id != user.id:
+            raise HTTPException(status_code=403, detail="You can only manage audio tracks of your own videos")
+        return row
+
+    @router.get(path, summary="Original language, audio tracks and the playlist for playback")
+    def list_audio_tracks(request: Request, db: Session = Depends(get_db), user=Depends(get_current_user)):
+        """The owner sees every track with its status; viewers see the ready ones."""
+        row = content(db, request)
+        if row.user_id != user.id:
+            _require_viewable(db, kind, row, user.id)
+        return content_audio_service.language_tracks_out(db, kind, row, user.id)
+
+    @router.post(path, status_code=202, summary="Add an audio track in another language",
+                 responses={400: {"description": "Bad file or language, or DURATION_MISMATCH"}, 409: {"description": "Language already used"}})
+    def add_audio_track(
+        request: Request,
+        language_code: str = Form(..., min_length=2, max_length=50),
+        file: UploadFile = File(..., description="mp3, m4a, aac, wav, webm or ogg, max 25 MB, as long as the video"),
+        db: Session = Depends(get_db),
+        user=Depends(get_current_user),
+    ):
+        row = owned(db, request, user)
+        try:
+            track = content_audio_service.add_language_track(db, kind, row, user, language_code, file)
+        except content_audio_service.AudioLengthMismatch as exc:
+            return JSONResponse(status_code=400, content={
+                "message": str(exc), "code": "DURATION_MISMATCH", "audio_duration": exc.audio_seconds, "video_duration": exc.video_seconds})
+        return content_audio_service.track_out(track)
+
+    @router.patch(path + "/{track_uid}", summary="Change the language of an audio track")
+    def edit_audio_track(request: Request, track_uid: str, payload: AudioTrackUpdate, db: Session = Depends(get_db), user=Depends(get_current_user)):
+        row = owned(db, request, user)
+        track = content_audio_service.get_language_track(db, kind, row, track_uid)
+        content_audio_service.change_track_language(db, kind, row, track, payload.language_code)
+        db.refresh(track)
+        return content_audio_service.track_out(track)
+
+    @router.delete(path + "/{track_uid}", summary="Remove an audio track")
+    def remove_audio_track(request: Request, track_uid: str, db: Session = Depends(get_db), user=Depends(get_current_user)):
+        row = owned(db, request, user)
+        content_audio_service.delete_language_track(db, kind, row, content_audio_service.get_language_track(db, kind, row, track_uid))
+        return {"message": "Audio track removed", "track_uid": track_uid}
+
+
+def _require_viewable(db: Session, kind: str, row, viewer_id: int) -> None:
+    """Same access rules as opening the reel / long video itself."""
+    from app.routers.chat_routes import _video_visible_to
+    from app.services.remix_rules import require_author_visible
+
+    if kind == "video":
+        if not _video_visible_to(db, row, viewer_id):
+            raise HTTPException(status_code=404, detail="Video not found")
+        return
+    require_author_visible(db, row.user, viewer_id)
+    vss.require_reel_viewable(db, row, viewer_id)
+
+
+_register_audio_tracks("reel", "reel_uid", "/api/reels/uid")
+_register_audio_tracks("video", "video_uid", "/api/videos/uid")

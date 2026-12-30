@@ -1248,6 +1248,37 @@ class AudioWaveform(Base):
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
+class ContentAudioTrack(Base):
+    """A dubbed / translated soundtrack of a reel or long video, one per
+    language. The video file and its own sound are never changed; the original
+    language is Reel.language / the long video's `language` setting. Files and
+    playlist: app/services/content_audio_service.py ("language tracks")."""
+
+    __tablename__ = "content_audio_tracks"
+    __table_args__ = (
+        UniqueConstraint("content_type", "content_id", "language_code", name="uq_content_audio_language"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    track_uid = Column(String(36), nullable=False, unique=True, index=True)
+    content_type = Column(String(10), nullable=False)  # reel | video
+    content_id = Column(Integer, nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    language_code = Column(String(10), nullable=False)
+    file_name = Column(String(255), nullable=False)
+    mime_type = Column(String(100), nullable=False)
+    size_bytes = Column(BigInteger, nullable=False)
+    duration_seconds = Column(Float, nullable=True)
+    status = Column(String(20), nullable=False, default="PROCESSING", server_default="PROCESSING")  # PROCESSING | READY | FAILED
+    error_code = Column(String(40), nullable=True)
+    error_message = Column(String(300), nullable=True)
+    source_url = Column(String(500), nullable=True)    # the uploaded file, until it is processed
+    audio_url = Column(String(500), nullable=True)     # AAC, exactly as long as the video
+    hls_url = Column(String(500), nullable=True)       # playlist with the video and all ready languages
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
 class SavedCollection(Base):
     """A user-created named folder for organizing saved items (Instagram
     'Collections'). A saved item can live in any number of collections."""

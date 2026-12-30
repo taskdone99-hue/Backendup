@@ -3182,7 +3182,9 @@ class OnlineStatusOut(BaseModel):
 # ==========================================================================
 
 class UploadFileIn(BaseModel):
-    role: Literal["media", "cover"] = "media"
+    # audio: a dubbed / translated soundtrack of the reel or long video, with its language_code
+    role: Literal["media", "cover", "audio"] = "media"
+    language_code: str | None = Field(default=None, max_length=50, validation_alias=AliasChoices("language_code", "languageCode"))
     file_name: str = Field(min_length=1, max_length=255, validation_alias=AliasChoices("file_name", "fileName"))
     mime_type: str = Field(min_length=1, max_length=100, validation_alias=AliasChoices("mime_type", "mimeType"))
     size_bytes: int = Field(gt=0, validation_alias=AliasChoices("size_bytes", "sizeBytes"))
@@ -3201,6 +3203,11 @@ class UploadCreate(BaseModel):
     content_type: Literal["post", "reel", "video", "story"] = Field(validation_alias=AliasChoices("content_type", "contentType"))
     files: list[UploadFileIn] = Field(min_length=1, max_length=20)
     metadata: dict[str, Any] = Field(default_factory=dict, description="The form fields of the normal create endpoint: caption, title, editor_state...")
+
+
+class AudioTrackUpdate(BaseModel):
+    """PATCH .../audio-tracks/{track_uid}"""
+    language_code: str = Field(min_length=2, max_length=50, description="Code or name from GET /api/audio-tracks/languages")
 
 
 class UploadPartsIn(BaseModel):

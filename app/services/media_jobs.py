@@ -43,7 +43,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app import models
-from app.services import media_service
+from app.services import content_audio_service, media_service
 
 logger = logging.getLogger("media_jobs")
 
@@ -53,6 +53,8 @@ FAILED_RETENTION = timedelta(hours=int(os.getenv("MEDIA_FAILED_RETENTION_HOURS",
 CHUNK_RETENTION = timedelta(hours=24)
 POLL_SECONDS = float(os.getenv("MEDIA_WORKER_POLL_SECONDS", "5"))
 WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
+
+LANGUAGE_JOB = content_audio_service.LANGUAGE_JOB
 
 _wakeup = threading.Event()
 
@@ -123,9 +125,16 @@ def latest_job_for(db: Session, target_type: str, target_id: int) -> models.Medi
     return (
         db.query(models.MediaProcessingJob)
         .filter_by(target_type=target_type, target_id=target_id)
+        # language tracks are extras: they don't change the video's own status
+        .filter(models.MediaProcessingJob.kind != LANGUAGE_JOB)
         .order_by(models.MediaProcessingJob.id.desc())
         .first()
     )
+
+
+def last_language_job(db: Session, target_type: str, target_id: int) -> models.MediaProcessingJob | None:
+    return (db.query(models.MediaProcessingJob).filter_by(target_type=target_type, target_id=target_id, kind=LANGUAGE_JOB)
+            .order_by(models.MediaProcessingJob.id.desc()).first())
 
 
 def claim_next(db: Session) -> int | None:
@@ -174,6 +183,9 @@ def process(db: Session, job_id: int) -> None:
     if job.kind == "render":
         _process_render(db, job, target)
         return
+    if job.kind == LANGUAGE_JOB:
+        _process_language_tracks(db, job, target)
+        return
     try:
         result = _run(db, job, target)
     except RenderFailed as exc:
@@ -212,6 +224,39 @@ def process(db: Session, job_id: int) -> None:
     db.commit()
     _content_job_done(db, job)
     _pregenerate_qualities(db, job)
+
+
+def _process_language_tracks(db: Session, job: models.MediaProcessingJob, target) -> None:
+    """Extra audio languages of a published reel / long video. Whatever
+    happens here, the video itself stays live and unchanged."""
+    job_id, kind, content_id = job.id, job.target_type, job.target_id
+    busy = db.query(models.MediaProcessingJob.id).filter(
+        models.MediaProcessingJob.target_type == kind, models.MediaProcessingJob.target_id == content_id,
+        models.MediaProcessingJob.kind == LANGUAGE_JOB, models.MediaProcessingJob.status == "processing",
+        models.MediaProcessingJob.id < job_id).first()
+    if busy:                                   # one at a time per video
+        job.status, job.attempts, job.next_attempt_at = "queued", max(0, job.attempts - 1), _now() + timedelta(seconds=5)
+        job.locked_at = job.locked_by = None
+        db.commit()
+        return
+    error = None
+    try:
+        content_audio_service.build_language_tracks(db, kind, target)
+    except Exception as exc:  # noqa: BLE001 - disk, FFmpeg...: worth another try
+        db.rollback()
+        logger.exception("audio tracks of %s %s failed", kind, content_id)
+        error = str(exc)[:500]
+    job = db.get(models.MediaProcessingJob, job_id)
+    job.locked_at = job.locked_by = None
+    if error is not None and job.attempts < job.max_attempts:
+        job.status, job.error = "queued", error
+        job.next_attempt_at = _now() + timedelta(seconds=BACKOFF_SECONDS[min(job.attempts - 1, len(BACKOFF_SECONDS) - 1)])
+    else:
+        job.status, job.error, job.completed_at = "failed" if error else "completed", error, _now()
+        job.progress = job.progress if error else 100
+    db.commit()
+    if job.status == "failed":
+        content_audio_service.fail_language_tracks(db, kind, content_id)
 
 
 def _run(db: Session, job: models.MediaProcessingJob, target) -> dict:
@@ -588,6 +633,8 @@ def check_metadata(db: Session, user: models.User, content_type: str, metadata: 
         content_routes.require_title(checked.title)
     if content_type == "video" and not checked.title.strip():
         raise HTTPException(400, "title is required")
+    if getattr(checked, "language", None):
+        content_audio_service.track_language(checked.language)
     if content_type == "story":
         story_routes._parse_editor_state(checked.editor_state)
     else:
@@ -616,6 +663,11 @@ def _file_limit(content_type: str, mime_type: str) -> int:
 
 def _check_files(content_type: str, files: list[dict]) -> None:
     media = [f for f in files if f["role"] == "media"]
+    tracks = [f for f in files if f["role"] == "audio"]
+    if tracks and content_type not in ("reel", "video"):
+        raise HTTPException(400, "Only a reel or a long video takes extra audio tracks")
+    if len(tracks) > content_audio_service.MAX_LANGUAGE_TRACKS:
+        raise HTTPException(400, f"A video can have at most {content_audio_service.MAX_LANGUAGE_TRACKS} extra audio tracks")
     covers = [f for f in files if f["role"] == "cover"]
     most = {"post": MAX_POST_FILES, "story": 1}.get(content_type, 10)          # reels / long videos: up to 10 clips
     if not 1 <= len(media) <= most:
@@ -624,6 +676,17 @@ def _check_files(content_type: str, files: list[dict]) -> None:
         raise HTTPException(400, "Only a reel or a long video takes a cover, and only one")
     images, videos = media_service.ALLOWED_IMAGE_TYPES, media_service.ALLOWED_VIDEO_TYPES
     for f in files:
+        if f["role"] == "audio":
+            f["mime_type"] = content_audio_service.audio_mime(f["mime_type"])
+            if f["mime_type"] not in media_service.ALLOWED_AUDIO_TYPES:
+                raise HTTPException(400, f"Unsupported file type '{f['mime_type']}'. Allowed: {', '.join(sorted(media_service.ALLOWED_AUDIO_TYPES))}")
+            if f["size_bytes"] > media_service.MAX_AUDIO_BYTES:
+                raise HTTPException(400, f"{f['file_name']} is too large: max {media_service.MAX_AUDIO_BYTES // MB}MB")
+            if not f["language_code"]:
+                raise HTTPException(400, f"language_code is required for the audio track {f['file_name']}")
+            continue
+        if f["language_code"]:
+            raise HTTPException(400, "language_code belongs to audio files; the video's own language is metadata.language")
         is_image = f["mime_type"] in images
         if not is_image and f["mime_type"] not in videos:
             raise HTTPException(400, f"Unsupported file type '{f['mime_type']}'. Allowed: {', '.join(sorted(images | videos))}")
@@ -634,6 +697,24 @@ def _check_files(content_type: str, files: list[dict]) -> None:
         limit = _file_limit(content_type, f["mime_type"])
         if f["size_bytes"] > limit:
             raise HTTPException(400, f"{f['file_name']} is too large: max {limit // MB}MB")
+
+
+def _audio_languages(content_type: str, metadata: dict, files: list[dict]) -> dict[str, str]:
+    """{file position: language code} of the extra audio tracks."""
+    result = {}
+    for position, f in enumerate(files):
+        if f["role"] == "audio":
+            info = content_audio_service.track_language(f["language_code"])
+            if info["language_code"] in result.values():
+                raise HTTPException(400, f"There are two {info['language']} audio tracks")
+            result[str(position)] = info["language_code"]
+    if result:
+        if not metadata.get("language"):
+            raise HTTPException(400, "metadata.language (the original video language) is required with extra audio tracks")
+        original = content_audio_service.track_language(metadata["language"])
+        if original["language_code"] in result.values():
+            raise HTTPException(400, f"{original['language']} is the original language of this video")
+    return result
 
 
 def create_upload(db: Session, user: models.User, client_upload_id: str, content_type: str,
@@ -652,6 +733,9 @@ def create_upload(db: Session, user: models.User, client_upload_id: str, content
     media_service.raw_storage()                # 503 before anything is stored
     _check_files(content_type, files)
     clean = check_metadata(db, user, content_type, metadata, sum(f["role"] == "media" for f in files))
+    languages = _audio_languages(content_type, clean, files)
+    if languages:
+        clean["_audio_languages"] = languages
     row = existing()
     if row is None:
         active = db.query(models.UploadSession.id).filter(
@@ -666,7 +750,7 @@ def create_upload(db: Session, user: models.User, client_upload_id: str, content
             file_uid = str(uuid.uuid4())
             row.files.append(models.UploadSessionFile(
                 file_uid=file_uid, position=position, part_size=UPLOAD_PART_BYTES,
-                storage_key=f"raw/{user.id}/{uid}/{file_uid}", **f))
+                storage_key=f"raw/{user.id}/{uid}/{file_uid}", **{k: v for k, v in f.items() if k != "language_code"}))
         db.add(row)
         try:
             db.commit()
@@ -909,11 +993,13 @@ def upload_payload(db: Session, row: models.UploadSession, parts: dict[int, list
     from app.services import engagement
 
     total, sent = sum(f.size_bytes for f in row.files), sum(f.uploaded_bytes or 0 for f in row.files)
-    files = []
+    files, languages = [], (row.content_metadata or {}).get("_audio_languages") or {}
     for f in row.files:
         item = {"file_id": f.file_uid, "role": f.role, "position": f.position, "file_name": f.file_name, "mime_type": f.mime_type,
                 "size_bytes": f.size_bytes, "uploaded_bytes": f.uploaded_bytes or 0, "part_size": f.part_size, "part_count": part_count(f),
                 "is_complete": f.is_complete}
+        if f.role == "audio":
+            item["language_code"] = languages.get(str(f.position))
         if parts is not None:
             have = parts.get(f.id, [])
             item["uploaded_parts"] = have
@@ -943,6 +1029,9 @@ def upload_payload(db: Session, row: models.UploadSession, parts: dict[int, list
         "upload_progress": 100 if total and sent >= total else int(sent * 100 / total) if total else 0,
         "processing_progress": processing, "uploaded_bytes": sent, "total_bytes": total, "files": files,
         "content": content, "media": media,
+        **({"audio_tracks": [content_audio_service.track_out(t) for t in db.query(models.ContentAudioTrack).filter_by(
+            content_type=row.content_type, content_id=row.content_id).order_by(models.ContentAudioTrack.id)] if content else []}
+           if languages else {}),
         "error": {"code": row.error_code, "message": row.error_message, "can_retry": row.status == "FAILED"} if row.error_code else None,
         "expires_at": _aware(row.expires_at) if row.status in ("CREATED", "UPLOADING") else None,
         "created_at": _aware(row.created_at), "updated_at": _aware(row.updated_at), "finished_at": _aware(row.finished_at),
@@ -1017,6 +1106,7 @@ def _publish_upload(db: Session, row: models.UploadSession, job: models.MediaPro
     Model = _content_model(row.content_type)
     if row.content_id is not None and (content := db.get(Model, row.content_id)) is not None:
         # the worker stopped after creating it: never create it twice
+        content_audio_service.attach_uploaded_tracks(db, row)
         if row.content_type in ("post", "story"):
             return True
         existing_job = _content_job(db, row)
@@ -1048,7 +1138,7 @@ def _publish_upload(db: Session, row: models.UploadSession, job: models.MediaPro
     with tempfile.TemporaryDirectory(prefix="upload-", dir=root) as folder:
         client, bucket = media_service.raw_storage()
         ready = []
-        for f in row.files:
+        for f in (f for f in row.files if f.role != "audio"):
             path = Path(folder) / f.file_uid
             client.download_file(bucket, f.storage_key, str(path))
             try:
@@ -1079,7 +1169,8 @@ def _publish_upload(db: Session, row: models.UploadSession, job: models.MediaPro
 
         media = [upload_file(*x) for x in small if x[0].role == "media"]
         cover = next((upload_file(*x) for x in small if x[0].role == "cover"), None)
-        values = metadata_model(row.content_type).model_validate(row.content_metadata or {}).model_dump()
+        values = metadata_model(row.content_type).model_validate(
+            {k: v for k, v in (row.content_metadata or {}).items() if not k.startswith("_")}).model_dump()
         if row.content_type == "post":
             values.update(file=None, files=media)
         elif row.content_type == "story":
@@ -1112,6 +1203,7 @@ def _publish_upload(db: Session, row: models.UploadSession, job: models.MediaPro
     db.refresh(row)
     if row.content_type in ("post", "story"):
         return True
+    content_audio_service.attach_uploaded_tracks(db, row)
     done = _content_job(db, row)               # another worker thread may already be finished with it
     if done is not None and done.status == "completed":
         return True
@@ -1147,8 +1239,15 @@ def _content_job_done(db: Session, job: models.MediaProcessingJob) -> None:
         if row is not None and job.status == "failed":
             _set_upload(db, row, ("UPLOADED", "PROCESSING"), "FAILED", error=("PROCESSING_FAILED", "The file could not be processed"))
         return
+    if job.kind == LANGUAGE_JOB:               # its worker died on every attempt
+        content_audio_service.fail_language_tracks(db, job.target_type, job.target_id)
+        return
     if job.kind not in ("reel_create", "video_create"):
         return
+    content = db.get(_target_model(job.target_type), job.target_id)
+    if job.status == "completed" and content is not None and db.query(models.ContentAudioTrack.id).filter_by(
+            content_type=job.target_type, content_id=job.target_id, status="PROCESSING").first() is not None:
+        content_audio_service.queue_language_job(db, job.target_type, content)
     row = db.query(models.UploadSession).filter_by(content_type=job.target_type, content_id=job.target_id).first()
     if row is None:
         return

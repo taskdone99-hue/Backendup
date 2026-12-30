@@ -1039,6 +1039,7 @@ async def create_reel(
     tag_user_ids: str | None = Form(
         default=None, description="Comma-separated user ids to tag, e.g. '12,15,20'"
     ),
+    language: str | None = Form(default=None, max_length=50, description="Optional spoken language of the video: name or code"),
     request: Request = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -1080,6 +1081,7 @@ async def create_reel(
     if location_longitude is not None and not (-180 <= location_longitude <= 180):
         raise HTTPException(status_code=400, detail="location_longitude must be between -180 and 180")
 
+    spoken_language = content_audio_service.track_language(language)["language"] if language and language.strip() else None
     clean_title = require_title(title)   # mandatory, before anything is saved
     file, clip_files, clip_specs = clip_service.pick_upload(file, clips, clip_settings)
     tag_ids = _parse_ids(tag_user_ids, "tag_user_ids")
@@ -1203,6 +1205,7 @@ async def create_reel(
         thumbnail_url=thumbnail_url,
         duration_seconds=duration_seconds,
         source=source,
+        language=spoken_language,
         location_name=location.name if location else location_name,
         location_latitude=location.latitude if location else location_latitude,
         location_longitude=location.longitude if location else location_longitude,
@@ -1773,6 +1776,7 @@ def delete_reel(
     # collection memberships. Shares are deliberately left alone: a share is
     # a historical record of "I sent you this", not a live pointer.
     engagement.drop_saved_rows(db, models.SavedItemType.reel, reel_id)
+    content_audio_service.drop_language_tracks(db, "reel", reel)
 
     video_url, thumbnail_url = reel.video_url, reel.thumbnail_url
     try:

@@ -18,7 +18,12 @@ Runs entirely inside this app, on top of existing building blocks:
 
 Duplicate prevention: one execution row per (automation, comment) enforced
 by a unique `event_key`; with once_per_user, a commenter who already got
-the DM is skipped; the hook DM is sent at most once per execution.
+(or is just being sent) the DM is skipped, decided under a row lock so two
+comments at the same moment can't both send; the hook DM is claimed with one
+conditional UPDATE, so a double tap sends it once.
+
+The DMs are sent for the creator, not by them: they never accept a pending
+message request or mark the commenter's own messages as read.
 Failures are logged on the execution row and never break the comment
 request that triggered them.
 """
@@ -27,9 +32,10 @@ from __future__ import annotations
 import logging
 import re
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException, status
+from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -281,9 +287,66 @@ async def _run(db: Session, content_type: str, content_id: int, comment_id: int,
         logger.exception("comment automation failed for %s comment %s", content_type, comment_id)
 
 
+# A "processing" row older than this was left by a crash; it blocks nobody.
+_PROCESSING_TIMEOUT = timedelta(minutes=5)
+
+
+def _already_sent(db: Session, log: models.CommentDMAutomationExecution) -> bool:
+    row = models.CommentDMAutomationExecution
+    now = db.query(func.now()).scalar()  # created_at is the database's clock
+    return (
+        db.query(row.id)
+        .filter(
+            row.automation_id == log.automation_id,
+            row.commenter_id == log.commenter_id,
+            row.is_test.is_(False),
+            row.id != log.id,
+            or_(
+                row.status == "completed",
+                and_(row.status == "processing", row.created_at > now - _PROCESSING_TIMEOUT),
+            ),
+        )
+        .first()
+        is not None
+    )
+
+
+def _owner_is_up_to_date(db: Session, conversation_id: int, owner_id: int) -> bool:
+    """True when the creator has no unread message from the commenter here."""
+    me = db.query(models.ConversationParticipant).filter_by(
+        conversation_id=conversation_id, user_id=owner_id
+    ).first()
+    return (
+        db.query(models.Message.id)
+        .filter(
+            models.Message.conversation_id == conversation_id,
+            models.Message.sender_id != owner_id,
+            models.Message.is_auto_message.is_(False),
+            models.Message.is_deleted.is_(False),
+            models.Message.id > ((me.last_read_message_id if me else None) or 0),
+        )
+        .first()
+        is None
+    )
+
+
 async def _execute(db, automation, content_type, content_id, comment_id, commenter_id, text, keyword):
     from app.routers import chat_routes  # late import: avoid router import cycle
 
+    # One comment at a time per automation. The commit starts a new transaction,
+    # so what the previous one saved is visible here (MySQL REPEATABLE READ).
+    automation_id = automation.id
+    db.commit()
+    automation = (
+        db.query(models.CommentDMAutomation)
+        .filter(models.CommentDMAutomation.id == automation_id)
+        .populate_existing()
+        .with_for_update()
+        .first()
+    )
+    if automation is None or automation.status != "active":
+        db.rollback()
+        return  # deleted or paused meanwhile
     log = models.CommentDMAutomationExecution(
         automation_id=automation.id,
         event_key=f"{automation.id}:{content_type}:{comment_id}",
@@ -293,29 +356,16 @@ async def _execute(db, automation, content_type, content_id, comment_id, comment
     )
     db.add(log)
     try:
-        db.commit()
+        db.flush()
     except IntegrityError:
         db.rollback()
-        logger.info("duplicate comment event %s ignored", log.event_key)
+        logger.info("duplicate comment event for automation %s ignored", automation_id)
         return
-    db.refresh(log)
-
-    if automation.once_per_user:
-        already = (
-            db.query(models.CommentDMAutomationExecution.id)
-            .filter(
-                models.CommentDMAutomationExecution.automation_id == automation.id,
-                models.CommentDMAutomationExecution.commenter_id == commenter_id,
-                models.CommentDMAutomationExecution.status == "completed",
-                models.CommentDMAutomationExecution.is_test.is_(False),
-                models.CommentDMAutomationExecution.id != log.id,
-            )
-            .first()
-        )
-        if already is not None:
-            log.status, log.skip_reason = "skipped", "already_sent_to_user"
-            db.commit()
-            return
+    if automation.once_per_user and _already_sent(db, log):
+        log.status, log.skip_reason = "skipped", "already_sent_to_user"
+        db.commit()
+        return
+    db.commit()  # saved as "processing": releases the lock
 
     owner = db.query(models.User).filter(models.User.id == automation.user_id).first()
     commenter = db.query(models.User).filter(models.User.id == commenter_id).first()
@@ -325,11 +375,14 @@ async def _execute(db, automation, content_type, content_id, comment_id, comment
         return
 
     try:
+        # Two DMs to the same person at once must share one chat thread.
+        db.commit()
+        db.query(models.User.id).filter(models.User.id == commenter_id).with_for_update().first()
+        conversation, _ = chat_routes.get_or_create_direct_conversation(db, owner, commenter)
         if automation.reply_enabled and automation.reply_message:
             log.reply_comment_id = _post_public_reply(
                 db, automation, content_type, content_id, comment_id, commenter
             )
-        conversation, _ = chat_routes.get_or_create_direct_conversation(db, owner, commenter)
         message = models.Message(
             conversation_id=conversation.id, sender_id=owner.id, content=automation.dm_message,
             expires_at=chat_routes._message_expiry(db, conversation.id),
@@ -340,6 +393,8 @@ async def _execute(db, automation, content_type, content_id, comment_id, comment
                 title=automation.reaction_label,
                 action=f"{ACTION_PREFIX}{automation.id}:{log.id}",
             )],
+            mark_sender_read=_owner_is_up_to_date(db, conversation.id, owner.id),
+            accept_pending=False,  # an automatic DM is not the creator accepting a request
         )
         log.conversation_id, log.dm_message_id = conversation.id, out.id
         log.status = "completed"
@@ -358,7 +413,7 @@ async def _execute(db, automation, content_type, content_id, comment_id, comment
 def _post_public_reply(db, automation, content_type, content_id, comment_id, commenter) -> int:
     if content_type == "video":
         row = models.VideoComment(
-            video_id=content_id, user_id=automation.user_id,
+            video_id=content_id, user_id=automation.user_id, parent_id=comment_id,
             content=f"@{commenter.username} {automation.reply_message}",
         )
     else:
@@ -401,9 +456,18 @@ async def on_option_selected(db: Session, message: models.Message, option: model
         db.commit()
         return None
     owner = db.query(models.User).filter(models.User.id == automation.user_id).first()
-    # Claim before sending so a concurrent double tap can't send twice.
-    log.hook_sent_at = _now()
+    # Claim before sending: of two taps at the same moment only one updates the row.
+    claimed = (
+        db.query(models.CommentDMAutomationExecution)
+        .filter(
+            models.CommentDMAutomationExecution.id == execution_id,
+            models.CommentDMAutomationExecution.hook_sent_at.is_(None),
+        )
+        .update({"hook_sent_at": _now()}, synchronize_session=False)
+    )
     db.commit()
+    if not claimed:
+        return log.hook_message_id
     try:
         hook = models.Message(
             conversation_id=message.conversation_id, sender_id=owner.id,
@@ -416,6 +480,8 @@ async def on_option_selected(db: Session, message: models.Message, option: model
                 schemas.ChatLinkOptionIn(title=b.label, action=f"cdm-link:{b.id}", url=b.url)
                 for b in automation.buttons
             ],
+            mark_sender_read=_owner_is_up_to_date(db, message.conversation_id, owner.id),
+            accept_pending=False,
         )
         log.hook_message_id = out.id
     except Exception as exc:  # noqa: BLE001

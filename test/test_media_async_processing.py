@@ -1004,3 +1004,305 @@ def test_job_given_to_another_worker_is_not_published_by_the_slow_one(client, me
     db.commit()
     run_jobs()
     assert db.query(models.Post).count() == 1 and _status(client, uid)["status"] == "READY"
+
+
+# ---------------------------------------------------------------- multi-audio: one video, several languages
+
+import json
+import re
+
+from app.services import content_audio_service as cas
+
+KIND_BASE = {"reel": "/api/reels/uid", "video": "/api/videos/uid"}
+SECONDS = 6
+
+
+def _tone(hz: int, seconds: float, ext="mp3") -> bytes:
+    codec = {"mp3": ["-c:a", "libmp3lame", "-f", "mp3"], "wav": ["-f", "wav"], "ogg": ["-c:a", "libvorbis", "-f", "ogg"]}[ext]
+    return subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"sine=frequency={hz}:duration={seconds}", *codec, "-"],
+                          capture_output=True, check=True).stdout
+
+
+@pytest.fixture(scope="module")
+def movies(tmp_path_factory):
+    d, out = tmp_path_factory.mktemp("movies"), {}
+    for kind, size in (("reel", "180x320"), ("video", "320x180")):
+        for name, sound in ((kind, True), (f"{kind}_silent", False)):
+            cmd = ["ffmpeg", "-v", "error", "-f", "lavfi", "-i", f"testsrc=s={size}:r=30"]
+            cmd += ["-f", "lavfi", "-i", "sine=frequency=300", "-c:a", "aac"] if sound else []
+            subprocess.run([*cmd, "-t", str(SECONDS), "-pix_fmt", "yuv420p", "-g", "60", str(d / f"{name}.mp4")], check=True)
+            out[name] = (d / f"{name}.mp4").read_bytes()
+    return out
+
+
+@pytest.fixture()
+def videos_folder(media_root, monkeypatch):
+    from app.routers import long_video_routes
+    monkeypatch.setattr(long_video_routes, "STATIC_ROOT", media_root)
+
+
+@pytest.fixture(params=["reel", "video"])
+def film(request, client, db, me, movies, media_root, videos_folder):
+    """(kind, base URL, row): a published video whose original language is Telugu."""
+    kind = request.param
+    r = client.post(f"/api/{kind}s", files={"file": ("m.mp4", movies[kind], "video/mp4")}, data={"title": "Film", "language": "te"})
+    assert r.status_code == 201, r.text
+    row = db.query(models.Reel if kind == "reel" else models.Video).one()
+    return kind, f"{KIND_BASE[kind]}/{row.video_uid}/audio-tracks", row
+
+
+def _add(client, url, lang, data, name="dub.mp3", mime="audio/mpeg"):
+    return client.post(url, data={"language_code": lang}, files={"file": (name, data, mime)})
+
+
+def _hz(pcm: bytes) -> int:
+    import array
+    wave = array.array("h", pcm)
+    return round(sum(1 for a, b in zip(wave, wave[1:]) if a < 0 <= b) / (len(wave) / 8000))
+
+
+def _heard(path, language: str) -> int:
+    """Frequency a player hears after choosing this language in the playlist."""
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index:stream_tags=language", "-of", "json", str(path)],
+                         capture_output=True, text=True, check=True)
+    index = next(s["index"] for s in json.loads(out.stdout)["streams"] if s["tags"]["language"] == language)
+    return _hz(subprocess.run(["ffmpeg", "-v", "error", "-ss", "2", "-t", "2", "-i", str(path), "-map", f"0:{index}", "-ac", "1", "-ar", "8000",
+                               "-f", "s16le", "-"], capture_output=True, check=True).stdout)
+
+
+def _duration(path) -> float:
+    return float(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+                                capture_output=True, text=True, check=True).stdout)
+
+
+def test_language_picker_list(client, me):
+    items = {i["language_code"]: i for i in client.get("/api/audio-tracks/languages").json()["languages"]}
+    assert items["te"] == {"language_code": "te", "language": "Telugu", "native_name": "తెలుగు"} and items["en"]["native_name"] == "English"
+    assert len(items) == len(set(items)) >= 70
+    client.login(None)
+    assert client.get("/api/audio-tracks/languages").status_code == 401
+
+
+def test_one_video_with_several_languages_plays_each(client, film, run_jobs, media_root, db, make_user):
+    kind, url, row = film
+    before = _file(row.video_url, media_root).read_bytes()
+    empty = client.get(url).json()
+    assert empty["original_language"]["language"] == "Telugu" and (empty["tracks"], empty["hls_url"]) == ([], None)
+    en = _add(client, url, "en", _tone(500, SECONDS), "Aaya Sher.mp3")
+    assert en.status_code == 202, en.text
+    body = en.json()
+    assert (body["status"], body["language_code"], body["language"], body["file_name"]) == ("PROCESSING", "en", "English", "Aaya Sher.mp3")
+    assert body["size_bytes"] > 1000 and body["audio_url"] is None and body["error"] is None
+    assert _add(client, url, "Hindi", _tone(700, SECONDS - 1.5, "wav"), "hi.wav", "audio/x-wav").status_code == 202    # shorter: silence is added
+    assert client.get(url).json()["hls_url"] is None                                     # nothing to play yet
+    run_jobs()
+    data = client.get(url).json()
+    assert [(t["language_code"], t["status"]) for t in data["tracks"]] == [("en", "READY"), ("hi", "READY")]
+    master = _file(data["hls_url"], media_root)
+    assert (_heard(master, "te"), _heard(master, "en"), _heard(master, "hi")) == (
+        pytest.approx(300, abs=8), pytest.approx(500, abs=8), pytest.approx(700, abs=8))
+    text = master.read_text()
+    assert text.count("DEFAULT=YES") == 1 and 'LANGUAGE="te",DEFAULT=YES' in text and re.search(r'CODECS="avc1\.[0-9a-f]{6},mp4a', text)
+    for t in data["tracks"]:                                                             # every language as long as the video
+        assert _duration(_file(t["audio_url"], media_root)) == pytest.approx(SECONDS, abs=0.1)
+        assert _duration(master.parent / t["track_uid"] / "index.m3u8") == pytest.approx(SECONDS, abs=0.1)
+    assert _duration(master.parent / "original" / "index.m3u8") == pytest.approx(SECONDS, abs=0.1)
+    assert _duration(master.parent / "video" / "index.m3u8") == pytest.approx(SECONDS, abs=0.1)
+    db.refresh(row)
+    assert _file(row.video_url, media_root).read_bytes() == before and row.upload_status == "PUBLISHED"     # original untouched
+    client.login(make_user("a_viewer"))                                                  # viewers: what they need to play, no file details
+    seen = client.get(url).json()
+    assert seen["hls_url"] == data["hls_url"] and len(seen["tracks"]) == 2 and "file_name" not in seen["tracks"][0]
+    assert client.get("/static/" + data["hls_url"].split("/static/", 1)[1]).status_code in (200, 404)
+
+
+def test_edit_and_remove_tracks(client, film, run_jobs, media_root, db):
+    kind, url, row = film
+    en = _add(client, url, "en", _tone(500, SECONDS)).json()["track_uid"]
+    ta = _add(client, url, "ta", _tone(700, SECONDS)).json()["track_uid"]
+    run_jobs()
+    first = client.get(url).json()["hls_url"]
+    r = client.patch(f"{url}/{en}", json={"language_code": "Kannada"})
+    assert r.status_code == 200 and (r.json()["language_code"], r.json()["status"], r.json()["track_uid"]) == ("kn", "READY", en)
+    data = client.get(url).json()
+    assert data["hls_url"] != first and not _file(first, media_root).exists()
+    assert _heard(_file(data["hls_url"], media_root), "kn") == pytest.approx(500, abs=8)  # at once, without processing again
+    assert client.patch(f"{url}/{en}", json={"language_code": "ta"}).status_code == 409
+    assert client.patch(f"{url}/{en}", json={"language_code": "te"}).status_code == 409
+    assert client.patch(f"{url}/{en}", json={"language_code": "klingon"}).status_code == 400
+    audio = _file(client.get(url).json()["tracks"][1]["audio_url"], media_root)
+    assert client.delete(f"{url}/{ta}").json() == {"message": "Audio track removed", "track_uid": ta}
+    data = client.get(url).json()
+    master = _file(data["hls_url"], media_root)
+    assert [t["track_uid"] for t in data["tracks"]] == [en] and 'LANGUAGE="ta"' not in master.read_text()
+    assert not audio.exists() and not (master.parent / ta).exists()
+    assert client.delete(f"{url}/{ta}").status_code == 404
+    assert client.delete(f"{url}/{en}").status_code == 200
+    assert client.get(url).json()["hls_url"] is None and client.get(url).json()["tracks"] == []
+
+
+def test_original_language_can_change_but_not_clash(client, film, run_jobs, media_root):
+    kind, url, row = film
+    put = f"/api/reel-tools/uid/{row.video_uid}/language" if kind == "reel" else f"/api/videos/uid/{row.video_uid}/language"
+    _add(client, url, "en", _tone(500, SECONDS))
+    run_jobs()
+    assert client.put(put, json={"language": "en"}).status_code == 409
+    assert client.put(put, json={"language": "klingon"}).status_code in (400, 422)
+    assert client.put(put, json={"language": "ml"}).status_code == 200                    # also after publishing
+    data = client.get(url).json()
+    assert data["original_language"]["language_code"] == "ml"
+    assert 'LANGUAGE="ml",DEFAULT=YES' in _file(data["hls_url"], media_root).read_text()
+
+
+def test_bad_tracks_are_refused(client, film, db, media_root, monkeypatch):
+    kind, url, row = film
+    r = _add(client, url, "en", _tone(500, SECONDS + 5))
+    assert r.status_code == 400 and r.json()["code"] == "DURATION_MISMATCH"
+    assert r.json()["audio_duration"] == pytest.approx(11, abs=.2) and r.json()["video_duration"] == pytest.approx(6, abs=.1)
+    good = _tone(500, SECONDS)
+    for args, code in [(("en", b"not audio" * 500), 400), (("en", b""), 400), (("xx", good), 400), (("te", good), 409),
+                       (("en", good, "a.jpg", "image/jpeg"), 400), (("en", good, "a.html", "text/html"), 400)]:
+        assert _add(client, url, *args).status_code == code, args[0]
+    assert client.post(url, data={"language_code": "en"}).status_code == 400
+    assert client.post(url, files={"file": ("a.mp3", good, "audio/mpeg")}).status_code == 400
+    monkeypatch.setattr(media_service, "MAX_AUDIO_BYTES", 1000)
+    assert "too large" in _add(client, url, "en", good).json()["message"]
+    monkeypatch.undo()
+    monkeypatch.setattr(media_service, "STATIC_ROOT", media_root)
+    monkeypatch.setattr(media_service, "PUBLIC_BASE_URL", "")
+    assert db.query(models.ContentAudioTrack).count() == 0 and list((media_root / cas.LANGUAGE_FOLDER).glob("*")) == []
+    assert _add(client, url, "en", good, "a.mp3", "audio/mp3").status_code == 202          # the type some phones send
+    assert _add(client, url, "English", good).status_code == 409                           # same language, other spelling
+
+
+def test_original_language_is_needed_first(client, me, movies, media_root, videos_folder, run_jobs, db):
+    r = client.post("/api/videos", files={"file": ("m.mp4", movies["video"], "video/mp4")}, data={"title": "No language"})
+    url = f"/api/videos/uid/{r.json()['video_uid']}/audio-tracks"
+    assert client.get(url).json()["original_language"] is None
+    r = _add(client, url, "en", _tone(500, SECONDS))
+    assert r.status_code == 400 and "original video language" in r.json()["message"]
+    assert client.post("/api/videos", files={"file": ("m.mp4", movies["video"], "video/mp4")}, data={"title": "x", "language": "klingon"}).status_code == 400
+
+
+def test_track_permissions(client, film, make_user, db, run_jobs):
+    kind, url, row = film
+    good = _tone(500, SECONDS)
+    uid = _add(client, url, "en", good).json()["track_uid"]
+    owner_id = row.user_id
+    other = make_user("intruder")
+    client.login(other)
+    assert client.get(url).json()["tracks"] == []                                        # not ready: the owner's business only
+    assert _add(client, url, "hi", good).status_code == 403
+    assert client.patch(f"{url}/{uid}", json={"language_code": "hi"}).status_code == 403 and client.delete(f"{url}/{uid}").status_code == 403
+    base = KIND_BASE[kind]
+    assert client.get(f"{base}/12/audio-tracks").status_code == 422 and client.get(f"{base}/{uuid.uuid4()}/audio-tracks").status_code == 404
+    db.add(models.UserBlock(blocker_id=owner_id, blocked_id=other.id))
+    db.commit()
+    assert client.get(url).status_code == 404
+    client.login(None)
+    assert [client.get(url).status_code, _add(client, url, "hi", good).status_code, client.delete(f"{url}/{uid}").status_code,
+            client.patch(f"{url}/{uid}", json={"language_code": "hi"}).status_code] == [401] * 4
+
+
+def test_track_belongs_to_one_video_only(client, me, movies, media_root, videos_folder, db):
+    urls = []
+    for n in range(2):
+        r = client.post("/api/videos", files={"file": ("m.mp4", movies["video"], "video/mp4")}, data={"title": f"V{n}", "language": "te"})
+        urls.append(f"/api/videos/uid/{r.json()['video_uid']}/audio-tracks")
+    uid = _add(client, urls[0], "en", _tone(500, SECONDS)).json()["track_uid"]
+    assert client.get(urls[1]).json()["tracks"] == []
+    assert client.delete(f"{urls[1]}/{uid}").status_code == 404 and len(client.get(urls[0]).json()["tracks"]) == 1
+
+
+def test_video_without_sound_gets_a_silent_original(client, me, movies, media_root, run_jobs, db):
+    r = client.post("/api/reels", files={"file": ("m.mp4", movies["reel_silent"], "video/mp4")}, data={"title": "Silent", "language": "te"})
+    url = f"/api/reels/uid/{r.json()['video_uid']}/audio-tracks"
+    _add(client, url, "en", _tone(500, SECONDS, "ogg"), "a.ogg", "audio/ogg")
+    run_jobs()
+    master = _file(client.get(url).json()["hls_url"], media_root)
+    assert _heard(master, "en") == pytest.approx(500, abs=8) and _heard(master, "te") == 0
+
+
+def test_edited_video_gets_a_new_playlist(client, film, run_jobs, media_root, db, movies):
+    kind, url, row = film
+    _add(client, url, "en", _tone(500, SECONDS))
+    run_jobs()
+    old = client.get(url).json()["hls_url"]
+    fresh = _file(row.video_url, media_root).with_name("edited.mp4")
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(_file(row.video_url, media_root)), "-vf", "hflip", "-c:a", "copy", str(fresh)], check=True)
+    row.video_url = row.video_url.rsplit("/", 1)[0] + "/edited.mp4"
+    db.commit()
+    assert client.get(url).json()["hls_url"] is None                                     # never the old picture
+    run_jobs()
+    new = client.get(url).json()["hls_url"]
+    assert new and new != old and not _file(old, media_root).parent.exists()
+    assert _heard(_file(new, media_root), "en") == pytest.approx(500, abs=8)
+    short = fresh.with_name("short.mp4")                                                  # trimmed: the dub no longer fits
+    subprocess.run(["ffmpeg", "-v", "error", "-i", str(fresh), "-t", "3", str(short)], check=True)
+    row.video_url = row.video_url.replace("edited", "short")
+    db.commit()
+    client.get(url)
+    run_jobs()
+    data = client.get(url).json()
+    assert data["hls_url"] is None and data["tracks"][0]["status"] == "FAILED" and data["tracks"][0]["error"]["code"] == "DURATION_MISMATCH"
+    assert _add(client, url, "en", _tone(500, 3)).status_code == 202                       # replaces the failed one
+    run_jobs()
+    assert [t["status"] for t in client.get(url).json()["tracks"]] == ["READY"]
+
+
+def test_processing_error_keeps_the_video_live(client, film, run_jobs, db, monkeypatch):
+    kind, url, row = film
+    _add(client, url, "en", _tone(500, SECONDS))
+    monkeypatch.setattr(cas, "_segment", lambda *a: (_ for _ in ()).throw(RuntimeError("disk full")))
+    for _ in range(3):
+        run_jobs()
+        db.query(models.MediaProcessingJob).update({"next_attempt_at": None})
+        db.commit()
+    track = client.get(url).json()["tracks"][0]
+    assert track["status"] == "FAILED" and track["error"]["code"] == "PROCESSING_FAILED" and "disk" not in str(track)
+    db.refresh(row)
+    assert row.upload_status == "PUBLISHED" and row.video_url
+
+
+def test_deleting_the_video_removes_its_tracks(client, film, run_jobs, db, media_root):
+    kind, url, row = film
+    _add(client, url, "en", _tone(500, SECONDS))
+    run_jobs()
+    assert client.delete(url.removesuffix("/audio-tracks")).status_code == 200
+    assert db.query(models.ContentAudioTrack).count() == 0
+    assert not (media_root / "hls" / f"{kind}s" / row.video_uid).exists() and list((media_root / cas.LANGUAGE_FOLDER).glob("*")) == []
+
+
+@pytest.mark.parametrize("kind", ["reel", "video"])
+def test_video_and_tracks_in_one_background_upload(client, me, space, run_jobs, movies, media_root, db, kind):
+    blobs = [_mp4(movies[kind]), (_tone(500, SECONDS), "Aaya Sher.mp3", "audio/mp3", {"role": "audio", "language_code": "en"}),
+             (_tone(700, SECONDS), "hi.mp3", "audio/mpeg", {"role": "audio", "language_code": "hi"}),
+             (_tone(900, 20), "long.mp3", "audio/mpeg", {"role": "audio", "language_code": "ta"})]
+    uid = _upload(client, kind, blobs, {"title": "Dubbed", "language": "te"})
+    assert [f.get("language_code") for f in _status(client, uid)["files"]] == [None, "en", "hi", "ta"]
+    for _ in range(3):
+        run_jobs()
+    body = _status(client, uid)
+    assert body["status"] == "READY", body
+    assert [(t["language_code"], t["status"]) for t in body["audio_tracks"]] == [("en", "READY"), ("hi", "READY"), ("ta", "FAILED")]
+    assert body["audio_tracks"][2]["error"]["code"] == "DURATION_MISMATCH"                 # one bad dub doesn't stop the video
+    assert [t["track_uid"] for t in body["audio_tracks"]] == [f["file_id"] for f in body["files"][1:]]
+    data = client.get(f"{KIND_BASE[kind]}/{body['content']['uid']}/audio-tracks").json()
+    assert data["original_language"]["language_code"] == "te" and _heard(_file(data["hls_url"], media_root), "hi") == pytest.approx(700, abs=8)
+
+
+def test_wrong_audio_in_a_background_upload_is_refused_at_once(client, me, space, movies, db):
+    video = _spec(movies["reel"], "v.mp4", "video/mp4")
+    def audio(**kw):
+        return {"file_name": "a.mp3", "mime_type": "audio/mpeg", "size_bytes": 100, "role": "audio", "language_code": "en", **kw}
+    meta = {"title": "t", "language": "te"}
+    for kind, files, m, text in [
+        ("reel", [video, audio()], {"title": "t"}, "metadata.language"), ("reel", [video, audio(language_code="te")], meta, "original language"),
+        ("reel", [video, audio(), audio(language_code="English")], meta, "two English"), ("reel", [video, audio(language_code=None)], meta, "language_code"),
+        ("reel", [video, audio(language_code="klingon")], meta, "Unsupported language"), ("reel", [video, audio(mime_type="text/html")], meta, "Unsupported file"),
+        ("reel", [video, audio(size_bytes=26 * MB)], meta, "max 25MB"), ("reel", [audio()], meta, "media files"),
+        ("post", [_spec(_jpeg()), audio()], {}, "Only a reel or a long video"), ("reel", [{**video, "language_code": "en"}], meta, "metadata.language"),
+    ]:
+        r = _start(client, kind, files, m)
+        assert r.status_code == 400 and text in r.json()["message"], (text, r.text)
+    assert db.query(models.UploadSession).count() == 0

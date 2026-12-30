@@ -69,6 +69,33 @@ for _name, _code in _LANGUAGES.items():
     _LANGUAGE_LOOKUP[_code.lower()] = _name
 
 
+# How each language writes its own name, for the language picker.
+_NATIVE_NAMES: dict[str, str] = {
+    "sq": "Shqip", "am": "አማርኛ", "ar": "العربية", "hy": "Հայերեն", "as": "অসমীয়া", "az": "Azərbaycanca", "eu": "Euskara",
+    "be": "Беларуская", "bn": "বাংলা", "bho": "भोजपुरी", "bs": "Bosanski", "bg": "Български", "my": "မြန်မာ", "ca": "Català", "zh": "中文",
+    "hr": "Hrvatski", "cs": "Čeština", "da": "Dansk", "doi": "डोगरी", "nl": "Nederlands", "et": "Eesti", "fi": "Suomi", "fr": "Français",
+    "gl": "Galego", "ka": "ქართული", "de": "Deutsch", "el": "Ελληνικά", "gu": "ગુજરાતી", "ht": "Kreyòl Ayisyen", "he": "עברית", "hi": "हिन्दी",
+    "hu": "Magyar", "is": "Íslenska", "id": "Bahasa Indonesia", "ga": "Gaeilge", "it": "Italiano", "ja": "日本語", "jv": "Basa Jawa",
+    "kn": "ಕನ್ನಡ", "ks": "کٲشُر", "kk": "Қазақша", "km": "ខ្មែរ", "kok": "कोंकणी", "ko": "한국어", "lo": "ລາວ", "lv": "Latviešu",
+    "lt": "Lietuvių", "mk": "Македонски", "mai": "मैथिली", "ms": "Bahasa Melayu", "ml": "മലയാളം", "mt": "Malti", "mr": "मराठी",
+    "mn": "Монгол", "ne": "नेपाली", "no": "Norsk", "or": "ଓଡ଼ିଆ", "ps": "پښتو", "fa": "فارسی", "pl": "Polski", "pt": "Português",
+    "pa": "ਪੰਜਾਬੀ", "ro": "Română", "ru": "Русский", "sa": "संस्कृतम्", "sr": "Српски", "si": "සිංහල", "sd": "سنڌي", "sk": "Slovenčina",
+    "sl": "Slovenščina", "so": "Soomaali", "es": "Español", "sw": "Kiswahili", "sv": "Svenska", "ta": "தமிழ்", "te": "తెలుగు", "th": "ไทย",
+    "tr": "Türkçe", "uk": "Українська", "ur": "اردو", "uz": "Oʻzbekcha", "vi": "Tiếng Việt", "cy": "Cymraeg", "yo": "Yorùbá", "zu": "isiZulu",
+}
+
+
+def language_info(raw: str) -> dict:
+    """{language_code, language, native_name}; ValueError when unknown."""
+    name = normalize_language(raw)
+    code = _LANGUAGES[name]
+    return {"language_code": code, "language": name, "native_name": _NATIVE_NAMES.get(code, name)}
+
+
+def language_options() -> list[dict]:
+    return [language_info(name) for name in supported_languages()]
+
+
 def supported_languages() -> list[str]:
     return sorted(_LANGUAGES)
 

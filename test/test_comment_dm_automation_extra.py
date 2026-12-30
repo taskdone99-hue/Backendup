@@ -1,6 +1,13 @@
 """Comment-to-DM: permissions on every sub-route, pagination, empty data,
 duplicate/conflict handling and lifecycle transitions."""
+import uuid
+from datetime import timedelta
+
 import pytest
+from sqlalchemy import func
+
+from app import models
+from app.services import comment_automation_service as svc
 
 from test_comment_dm_automation import BASE, full_payload, setup  # noqa: F401
 
@@ -207,3 +214,117 @@ def test_dry_runs_never_collide_on_event_key(client, setup, monkeypatch):
         r = client.post(f"{BASE}/{aid}/test", json={"comment_text": "send the link"})
         assert r.status_code == 200, r.text
     assert client.get(f"{BASE}/{aid}/logs", params={"status": "dry_run"}).json()["total"] == 5
+
+
+# ---------------------------------------------------------------- 30 Dec: duplicates, the creator's own inbox, long-video reply threads
+
+def _live(client, owner, **overrides):
+    client.login(owner)
+    r = client.post(BASE, json=full_payload(activate=True, **overrides))
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _comment(client, who, reel, text="link please"):
+    client.login(who)
+    r = client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": text})
+    assert r.status_code == 201, r.text
+    return r.json()
+
+
+def _runs(db):
+    db.expire_all()
+    return db.query(models.CommentDMAutomationExecution).order_by(models.CommentDMAutomationExecution.id).all()
+
+
+@pytest.mark.parametrize("minutes_old, expected", [(0, ("skipped", "already_sent_to_user")), (10, ("completed", None))])
+def test_a_dm_being_sent_right_now_counts_but_a_crashed_one_does_not(client, db, setup, minutes_old, expected):
+    owner, fan, reel = setup
+    a = _live(client, owner)
+    now = db.query(func.now()).scalar()
+    db.add(models.CommentDMAutomationExecution(
+        automation_id=a["id"], event_key="other-worker", commenter_id=fan.id, status="processing",
+        created_at=now - timedelta(minutes=minutes_old)))
+    db.commit()
+    _comment(client, fan, reel)
+    last = _runs(db)[-1]
+    assert (last.status, last.skip_reason) == expected
+    assert db.query(models.Message).filter_by(sender_id=owner.id, is_auto_message=False).count() == (expected[0] == "completed")
+
+
+def test_two_taps_at_the_same_moment_send_the_link_once(client, db, setup, monkeypatch):
+    owner, fan, reel = setup
+    _live(client, owner)
+    _comment(client, fan, reel)
+    run = _runs(db)[0]
+    option = db.query(models.ChatMessageOption).filter_by(message_id=run.dm_message_id).one()
+    # The other worker claims the hook after this request has read the row.
+    real, run_id = svc._now, run.id
+
+    def claimed_by_the_other_worker():
+        db.query(models.CommentDMAutomationExecution).filter_by(id=run_id).update(
+            {"hook_sent_at": real()}, synchronize_session=False)
+        return real()
+
+    monkeypatch.setattr(svc, "_now", claimed_by_the_other_worker)
+    client.login(fan)
+    r = client.post(f"/api/chat/messages/{run.dm_message_id}/option", json={"option_id": option.id})
+    assert r.status_code == 200, r.text
+    assert db.query(models.Message).filter_by(content=full_payload()["hook_message"]).count() == 0
+
+
+def test_automatic_dms_leave_the_creators_request_and_unread_question_alone(client, db, setup):
+    owner, fan, reel = setup
+    _live(client, owner)
+    client.login(fan)
+    cid = client.post("/api/chat/conversations", json={"participant_ids": [owner.id]}).json()["id"]
+    client.post(f"/api/chat/conversations/{cid}/messages", json={"content": "Do you ship to Pune?"})
+    _comment(client, fan, reel)
+    run = _runs(db)[0]
+    assert (run.status, run.conversation_id) == ("completed", cid)
+    option = db.query(models.ChatMessageOption).filter_by(message_id=run.dm_message_id).one()
+    client.post(f"/api/chat/messages/{run.dm_message_id}/option", json={"option_id": option.id})
+
+    db.expire_all()
+    mine = db.query(models.ConversationParticipant).filter_by(conversation_id=cid, user_id=owner.id).one()
+    question = db.query(models.Message).filter_by(content="Do you ship to Pune?").one()
+    assert mine.status == models.ParticipantStatus.pending          # still a request
+    assert (mine.last_read_message_id or 0) < question.id           # still unread
+    client.login(owner)
+    assert cid in [c["id"] for c in client.get("/api/chat/requests").json()["items"]]
+
+
+def test_automatic_dm_does_not_leave_an_unread_badge_on_a_new_chat(client, db, setup):
+    owner, fan, reel = setup
+    _live(client, owner)
+    _comment(client, fan, reel)
+    client.login(owner)
+    chats = client.get("/api/chat/conversations").json()["items"]
+    assert [(c["id"], c["unread_count"]) for c in chats] == [(_runs(db)[0].conversation_id, 0)]
+
+
+def test_long_video_auto_reply_is_in_the_comments_thread_like_on_reels(client, db, setup):
+    owner, fan, _ = setup
+    video = models.Video(user_id=owner.id, video_uid=str(uuid.uuid4()), title="t", video_url="/static/v.mp4", file_size=1)
+    db.add(video)
+    db.commit()
+    _live(client, owner, content_type="video", content_id=video.video_uid)
+    client.login(fan)
+    path = f"/api/videos/uid/{video.video_uid}/comments"
+    c = client.post(path, json={"content": "guide please"}).json()
+    listed = client.get(path).json()["items"]
+    assert [(i["id"], i["replies_count"]) for i in listed] == [(c["id"], 1)]
+    replies = client.get(f"{path}/{c['id']}/replies").json()["items"]
+    assert [i["content"] for i in replies] == [f"@{fan.username} Check your DMs!"]
+
+
+def test_an_individual_comment_is_not_a_share_target(client, db, setup, make_user):
+    """There is no share-a-comment API: both send routes refuse it, nothing is sent."""
+    owner, fan, reel = setup
+    c = _comment(client, fan, reel, "nice")
+    cid = client.post("/api/chat/conversations", json={"participant_ids": [owner.id]}).json()["id"]
+    before = db.query(models.Message).count()
+    target = {"target_type": "comment", "target_id": c["id"]}
+    assert client.post("/api/share/internal", json={**target, "recipient_ids": [owner.id]}).status_code == 422
+    assert client.post(f"/api/chat/conversations/{cid}/messages", json=target).status_code == 422
+    assert db.query(models.Message).count() == before

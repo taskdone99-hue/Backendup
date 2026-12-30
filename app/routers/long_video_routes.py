@@ -313,6 +313,7 @@ def create_video(
     location_id: int | None = Form(default=None, gt=0),
     location_name: str | None = Form(default=None, max_length=150),
     location_coordinates: str | None = Form(default=None, description="JSON object: latitude, longitude"),
+    language: str | None = Form(default=None, max_length=50, description="Optional spoken language of the video: name or code"),
     request: Request = None,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -331,6 +332,8 @@ def create_video(
     removed. The video is PUBLISHED when processing succeeds.
     """
     process_async = request is not None and media_jobs.wants_async(request)
+    if language and language.strip():
+        content_audio_service.track_language(language)      # 400 on unknown languages
     clean_title = title.strip()
     if not clean_title:
         raise HTTPException(status_code=422, detail="title is required")
@@ -480,6 +483,9 @@ def create_video(
                 raise HTTPException(status_code=422, detail=f"Video could not be rendered: {exc}")
             db.refresh(row)
         tag_service.notify_new_tags_sync(db, "video", row.id, current_user, new_tags)
+        if language and language.strip():
+            content_audio_service.set_original_language(db, "video", row, language)
+            db.commit()
         if process_async:
             job = media_jobs.enqueue(
                 db, user_id=current_user.id, target_type="video", target_id=row.id,
@@ -678,6 +684,7 @@ def delete_video(video_id: int, db: Session, current_user: models.User):
         {models.Audio.source_video_id: None}, synchronize_session=False
     )
     engagement.drop_saved_rows(db, models.SavedItemType.video, row.id)
+    content_audio_service.drop_language_tracks(db, "video", row)
     db.delete(row)
     db.commit()
     delete_media_file(video_url)

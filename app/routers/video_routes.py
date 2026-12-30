@@ -48,7 +48,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.services.media_service import delete_media_file, generate_video_thumbnail, save_upload_file, STATIC_ROOT, _public_url
 from app.services.location_service import find_or_create_location
-from app.services import editor_filters, editor_state_service, media_jobs, video_render_service, video_settings_service as vss
+from app.services import content_audio_service, editor_filters, editor_state_service, media_jobs, video_render_service, video_settings_service as vss
 from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/reel-tools", tags=["legacy reel upload settings"])
@@ -461,8 +461,9 @@ def update_video_language(
     of the video is left as it was.
     """
     video = _get_owned_video_or_404(db, video_id, current_user)
-    video.language = payload.language
+    content_audio_service.set_original_language(db, "reel", video, payload.language)   # 409 when an audio track has it
     db.commit()
+    content_audio_service.write_playlist(db, "reel", video)
     return schemas.VideoLanguageResponse(
         message="Language updated",
         reel_uid=video.video_uid,
