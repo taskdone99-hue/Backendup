@@ -27,7 +27,7 @@ from app import models, schemas
 from app.auth import get_current_user
 from app.database import get_db
 from app.routers.chat_routes import _get_conversation_or_404, _get_participant_or_403, request_state
-from app.routers.user_routes import _content_counts
+from app.services.profile_counts import profile_counts
 from app.services import notification_events
 from app.services import chat_read_service as reads
 from app.services import chat_streak_service as streaks
@@ -322,7 +322,7 @@ def get_participant_details(
         return out
 
     out.bio = target.bio
-    posts, _reels, followers, following = _content_counts(db, user_id, current_user.id)
+    posts, _reels, followers, following = profile_counts(db, user_id, current_user.id)
     out.posts_count, out.followers_count, out.following_count = posts, followers, following
 
     if not is_me:

@@ -11,6 +11,7 @@ from app.services import engagement, notification_events
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.notification_service import notify_user
 from app.services.privacy_service import is_blocked
+from app.services.profile_counts import profile_counts
 from app.routers.content_routes import _to_post_detail
 from app.services.video_settings_service import visible_reels_clause
 
@@ -70,30 +71,15 @@ def _to_summary(db: Session, user: models.User, viewer_id: int | None) -> schema
     return summary
 
 
-def _content_counts(
-    db: Session, user_id: int, viewer_id: int | None = None
-) -> tuple[int, int, int, int]:
-    """Returns (posts_count, reels_count, followers_count, following_count).
-    posts_count is total content — normal posts + reels — matching how a
-    profile's post count is usually shown on Instagram (reels count toward
-    the grid total too); reels_count stays as just reels, for whatever
-    surface shows that separately (e.g. a Reels tab count)."""
-    normal_posts_count = db.query(models.Post).filter(models.Post.user_id == user_id).count()
-    # Only reels this viewer could actually open — a private, members-only or
-    # not-yet-published reel must not show up in someone else's count.
-    reels_count = (
-        db.query(models.Reel)
-        .filter(models.Reel.user_id == user_id, visible_reels_clause(db, viewer_id))
-        .count()
-    )
-    posts_count = normal_posts_count + reels_count
-    followers_count = (
-        db.query(models.Follow).filter(models.Follow.following_id == user_id).count()
-    )
-    following_count = (
-        db.query(models.Follow).filter(models.Follow.follower_id == user_id).count()
-    )
-    return posts_count, reels_count, followers_count, following_count
+def _profile_out(db: Session, user: models.User, viewer_id: int | None) -> schemas.UserProfileOut:
+    profile = schemas.UserProfileOut.model_validate(user)
+    (
+        profile.posts_count,
+        profile.reels_count,
+        profile.followers_count,
+        profile.following_count,
+    ) = profile_counts(db, user.id, viewer_id)
+    return profile
 
 
 # ==========================================================================
@@ -254,13 +240,7 @@ def get_user_profile(
                 profile_user_id=user_id, viewer_user_id=current_user.id
             ))
             db.commit()
-    profile = schemas.UserProfileOut.model_validate(user)
-    (
-        profile.posts_count,
-        profile.reels_count,
-        profile.followers_count,
-        profile.following_count,
-    ) = _content_counts(db, user_id, current_user.id if current_user else None)
+    profile = _profile_out(db, user, current_user.id if current_user else None)
     if current_user is not None and current_user.id != user_id:
         profile.is_following = _is_following(db, current_user.id, user_id)
         profile.is_followed_by = _is_following(db, user_id, current_user.id)
@@ -379,7 +359,7 @@ def update_user_profile(
 
     db.commit()
     db.refresh(current_user)
-    return current_user
+    return _profile_out(db, current_user, current_user.id)
 
 
 @router.post("/api/users/{user_id}/avatar", response_model=schemas.AvatarUploadResponse)
@@ -560,7 +540,7 @@ def get_saved_posts(
 def get_user_stats(user_id: int, db: Session = Depends(get_db)):
     _get_user_or_404(db, user_id)
 
-    posts_count, reels_count, followers_count, following_count = _content_counts(db, user_id)
+    posts_count, reels_count, followers_count, following_count = profile_counts(db, user_id)
 
     return schemas.UserStatsOut(
         user_id=user_id,
