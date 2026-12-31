@@ -17,9 +17,8 @@ from app import models, schemas
 from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.services.media_service import delete_media_file, save_upload_file
-from app.services import engagement
+from app.services import engagement, notification_events
 from app.services.mention_service import sync_mentions
-from app.services.notification_service import notify_user
 from app.services.privacy_service import filter_visible_comments, is_blocked
 from app.services.video_settings_service import (
     likes_hidden_from,
@@ -169,18 +168,9 @@ async def _notify_comment_mentions(db: Session, comment: models.Comment, author:
     newly_mentioned = sync_mentions(
         db, models.MentionTargetType.comment, comment.id, comment.content, author.id
     )
-    for user in newly_mentioned:
-        await notify_user(
-            db,
-            user_id=user.id,
-            actor=author,
-            notif_type=models.NotificationType.mention,
-            message=f"{author.username} mentioned you in a comment",
-            target_type="comment",
-            target_id=comment.id,
-        )
-    if newly_mentioned:
-        db.commit()
+    db.commit()
+    await notification_events.in_thread(
+        notification_events.comment_created, db, comment, author, [u.id for u in newly_mentioned], edited=edited)
     if edited:
         return  # an edit is not a new comment: no Comment-to-DM automation
     # Every new post/reel comment flows through here (add, media, reply,
@@ -533,7 +523,8 @@ def _like(db: Session, user: models.User, target_type: models.LikeTargetType, ta
     same moment (the unique constraint refuses the second one)."""
     key = {"user_id": user.id, "target_type": target_type, "target_id": target_id}
     like = db.query(models.Like).filter_by(**key).first()
-    if like is None:
+    is_new = like is None
+    if is_new:
         db.add(models.Like(**key))
         try:
             db.commit()
@@ -545,13 +536,16 @@ def _like(db: Session, user: models.User, target_type: models.LikeTargetType, ta
     count = engagement.likes_count(db, target_type, target_id)
     if content is not None and likes_hidden_from(content, user.id):
         count = None  # owner hid the like count: the liker doesn't get it back either
-    return schemas.LikeActionResponse(
+    result = schemas.LikeActionResponse(
         message=message, likes_count=count,
         like=schemas.LikeOut(
             id=like.id, user_id=like.user_id, user=schemas.UserSummaryOut.model_validate(user),
             target_type=target_type.value, target_id=public_id, created_at=like.created_at,
         ),
     )
+    if is_new:
+        notification_events.liked(db, target_type.value, target_id, user)
+    return result
 
 
 @router.delete("/api/likes/{like_id}", response_model=schemas.MessageResponse)

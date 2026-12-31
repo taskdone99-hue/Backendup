@@ -32,6 +32,16 @@ def get_notifications(
     )
 
 
+@router.get("/unread-count", response_model=schemas.UnreadCountResponse)
+def get_unread_count(
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """For the badge: the same number as `unread_count` in the list."""
+    return schemas.UnreadCountResponse(unread_count=db.query(models.Notification).filter(
+        models.Notification.user_id == current_user.id, models.Notification.is_read.is_(False)).count())
+
+
 @router.put("/{notification_id}/read", response_model=schemas.NotificationReadResponse)
 def mark_notification_read(
     notification_id: int,
@@ -189,8 +199,11 @@ def register_device_token(
 #     "target_type": "user" | "story" | "follow_request" | ...,
 #     "target_id": 7,
 #     "is_read": false,
-#     "created_at": "2026-09-02T10:15:00"
+#     "created_at": "2026-09-02T10:15:00",
+#     "event": "new_follower", "screen": "profile", "actor_username": "prasanna", ...
 #   }
+# A grouped one ("asha and 2 others liked your post") is sent again with the
+# same id when someone joins it: replace the item instead of adding one.
 #
 # This is purely additive delivery — the notification is always written to
 # the DB first (unchanged GET /api/notifications behavior), and an FCM push
@@ -309,3 +322,18 @@ def mark_all_notifications_read(
     )
     db.commit()
     return schemas.MessageResponse(message=f"Marked {updated} notification(s) as read")
+
+
+# Last: "/unread-count" and "/preferences" would be read as an id here.
+@router.get("/{notification_id}", response_model=schemas.NotificationOut)
+def get_notification(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """One of your notifications (404 for someone else's). Doesn't mark it read."""
+    notification = db.query(models.Notification).filter(
+        models.Notification.id == notification_id, models.Notification.user_id == current_user.id).first()
+    if notification is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+    return notification_service.notification_out(db, notification)

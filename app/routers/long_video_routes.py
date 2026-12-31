@@ -21,7 +21,7 @@ from app.services.media_service import (
     generate_video_thumbnail, get_video_metadata, save_upload_file,
 )
 from types import SimpleNamespace
-from app.services import engagement
+from app.services import engagement, notification_events
 from app.services.engagement import shares_count
 from app.routers.media_job_routes import accepted_upload_response
 from app.services import (
@@ -500,6 +500,8 @@ def create_video(
         if language and language.strip():
             content_audio_service.set_original_language(db, "video", row, language)
             db.commit()
+        if not process_async:
+            notification_events.content_published(db, "video", row.id)
         if process_async:
             job = media_jobs.enqueue(
                 db, user_id=current_user.id, target_type="video", target_id=row.id,

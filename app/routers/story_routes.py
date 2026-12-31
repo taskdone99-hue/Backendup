@@ -17,7 +17,7 @@ from app.services.media_service import (
     save_upload_file,
 )
 from app.services.location_service import resolve_location_from_form
-from app.services import notification_service, story_extras_service
+from app.services import notification_events, notification_service, story_extras_service
 from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_blocked, is_close_friend
 
 
@@ -292,6 +292,7 @@ def _notify_story_owner(
     notif_type: models.NotificationType,
     message: str,
     story_id: int,
+    event: str,
     **push,
 ) -> None:
     """
@@ -301,7 +302,7 @@ def _notify_story_owner(
     data = {"story_id": story_id, **push.pop("push_data", {})}
     notification_service.notify_user_sync(
         db, user_id=owner_id, actor=actor, notif_type=notif_type, message=message[:500],
-        target_type="story", target_id=story_id, push_type="story", push_data=data, **push,
+        target_type="story", target_id=story_id, push_type="story", push_data=data, event=event, **push,
     )
 
 
@@ -582,7 +583,7 @@ def create_story(
     for (mentioned_id,) in db.query(models.StoryMention.user_id).filter(
         models.StoryMention.story_id == story.id
     ).all():
-        if not is_blocked(db, current_user.id, mentioned_id):
+        if _viewer_can_see_story(db, story, mentioned_id):
             _notify_story_owner(
                 db,
                 owner_id=mentioned_id,
@@ -590,7 +591,8 @@ def create_story(
                 notif_type=models.NotificationType.mention,
                 message=f"{current_user.username} mentioned you in their story",
                 story_id=story.id,
-                push_data={"event": "story_mention"},
+                event="story_mention",
+                dedupe_key=f"story_mention:{story.id}",
             )
             # Also place a story card in the mentioned user's DM inbox.
             conversation = _get_or_create_direct_conversation(
@@ -1220,6 +1222,7 @@ def reshare_story(
     db.commit()
     db.refresh(story)
     notification_service.queue_new_story(db, story)
+    notification_events.story_reshared(db, source, story, current_user)
     story = _active_story_query(db).filter(models.Story.id == story.id).first()
     return _to_story_out(story, current_user.id)
 
@@ -1540,6 +1543,10 @@ def react_to_story(
                 f"to your story"
             ),
             story_id=story.id,
+            event="story_reaction",
+            # one row per emoji (hex: MySQL may compare emojis as equal)
+            dedupe_key=f"story_reaction:{story.id}:{payload.emoji.encode().hex()[:60]}",
+            group_message=lambda who: f"{who} reacted {payload.emoji} to your story",
         )
 
     return _to_story_out(
@@ -1742,7 +1749,8 @@ def reply_to_story(
             story_id=story.id,
             push_title=plan.get("push_title"),
             push_body=text if shows_preview else plan["push_body"],
-            push_data={**plan["push_data"], "event": "story_reply"},
+            push_data=plan["push_data"],
+            event="story_reply",
         )
 
     return message
@@ -1783,6 +1791,8 @@ def vote_story_poll(
     else:
         db.add(models.StoryPollVote(poll_id=story.poll.id, option_id=option.id, user_id=current_user.id))
     db.commit()
+    if existing_vote is None:
+        notification_events.story_poll_voted(db, story, current_user)
 
     story = _get_active_story_or_404(db, story_id, current_user.id)
     return story_extras_service.to_poll_out(story.poll, current_user.id)
@@ -1819,6 +1829,7 @@ def respond_to_story_question(
         notif_type=models.NotificationType.other,
         message=f"{current_user.username} answered your question: {payload.response_text[:80]}",
         story_id=story.id,
+        event="story_question_answer",
     )
     return schemas.StoryQuestionResponseOut(
         id=response.id,

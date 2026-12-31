@@ -12,7 +12,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.routers.comment_routes import _enforce_owner_comment_settings
 from app.services.media_service import delete_media_file, save_upload_file
-from app.services import comment_automation_service, engagement
+from app.services import comment_automation_service, engagement, notification_events
 from app.services.privacy_service import filter_visible_comments, is_blocked
 
 router = APIRouter(tags=["Video Engagement", "Content Interactions"])
@@ -112,6 +112,7 @@ async def create_video_comment_by_uid(
     _enforce_owner_comment_settings(db, video.user_id, user.id)
     row = models.VideoComment(video_id=video.id, user_id=user.id, content=payload.content)
     db.add(row); db.commit(); db.refresh(row)
+    await notification_events.in_thread(notification_events.comment_created, db, row, user)
     await comment_automation_service.on_video_comment_created(db, row)
     db.refresh(row)
     return _comment_dict(row, user, video_uid)
@@ -266,6 +267,7 @@ def reply_to_video_comment(
         raise HTTPException(400, "Replies can only be made to top-level comments")
     row = models.VideoComment(video_id=video.id, user_id=user.id, parent_id=parent.id, content=payload.content)
     db.add(row); db.commit(); db.refresh(row)
+    notification_events.comment_created(db, row, user)
     return _comment_dict(row, user, video_uid)
 
 
@@ -332,6 +334,7 @@ async def create_video_media_comment_by_uid(
         db.rollback()
         delete_media_file(media_url)
         raise
+    await notification_events.in_thread(notification_events.comment_created, db, row, user)
     await comment_automation_service.on_video_comment_created(db, row)
     db.refresh(row)
     return _comment_dict(row, user, video_uid)
@@ -353,6 +356,7 @@ def like_video(video_id: int, db: Session, user: models.User):
         except IntegrityError:
             # A second like sent at the same moment hit uq_video_like_user: one like stays.
             db.rollback()
+        notification_events.liked(db, "video", video_id, user)
     count = db.query(models.VideoLike).filter_by(video_id=video_id).count()
     return {"message": "Video liked", "video_uid": _video(db, video_id).video_uid, "liked": True, "likes_count": count}
 

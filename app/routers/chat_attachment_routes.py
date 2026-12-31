@@ -45,7 +45,7 @@ from app.routers.chat_routes import (
     _to_message_out, _validate_reply_target,
 )
 from app.services import chat_attachment_service as cat
-from app.services import chat_read_service, chat_streak_service
+from app.services import chat_read_service, chat_streak_service, notification_events
 from app.services.media_service import delete_media_file, save_upload_file
 from app.ws_manager import manager
 
@@ -388,8 +388,11 @@ async def vote_poll(
     one option. 409 once the poll is closed."""
     message, poll = _poll_for_message(db, message_id, current_user)
     _reject_if_blocked_in_conversation(db, message.conversation_id, current_user.id)
+    first_vote = db.query(models.ChatPollVote.id).filter_by(poll_id=poll.id, user_id=current_user.id).first() is None
     cat.replace_votes(db, poll, current_user.id, payload.option_ids)
     await _broadcast_poll(db, message, poll)
+    if first_vote:
+        await notification_events.in_thread(notification_events.chat_poll_voted, db, message, poll, current_user)
     return cat.poll_out(db, poll, current_user.id)
 
 

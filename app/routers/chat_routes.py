@@ -21,7 +21,7 @@ from app.services.privacy_service import is_blocked, is_conversation_muted, is_r
 from app.services.media_service import save_upload_file
 from app.routers.content_routes import _require_author_visible
 from app.services.video_settings_service import require_reel_viewable, viewer_can_view
-from app.services import chat_attachment_service, chat_option_service, engagement
+from app.services import chat_attachment_service, chat_option_service, engagement, notification_events
 from app.services import chat_read_service, chat_streak_service, privacy_service
 
 router = APIRouter(prefix="/api/chat", tags=["chat"])
@@ -925,6 +925,7 @@ def create_conversation(
         ))
 
     db.commit()
+    notification_events.added_to_group(db, conversation.id, current_user, other_ids)
     db.refresh(conversation)
 
     out = _to_conversation_out(db, conversation, viewer_id=current_user.id)
@@ -1276,8 +1277,11 @@ def accept_conversation(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail="You sent this request; only the other person can accept it",
             )
+    was_pending = participant.status == models.ParticipantStatus.pending
     participant.status = models.ParticipantStatus.accepted  # already accepted: no-op (idempotent)
     db.commit()
+    if was_pending:
+        notification_events.message_request_accepted(db, conversation_id, current_user)
     return schemas.ConversationRequestActionResponse(
         message="Message request accepted", conversation_id=conversation_id
     )
@@ -1960,6 +1964,7 @@ async def _create_and_dispatch_message(
     # Notification row + push below, same as Instagram's "mute
     # notifications for this chat".
     deliveries: list[int] = []      # sent together below: a big group must not wait one by one
+    events = notification_events.message_events(db, conversation, message, current_user, offline_ids)
     for uid in offline_ids:
         # group chats: no message notification between two members who have
         # blocked each other (the message itself still reaches the group)
@@ -1972,22 +1977,39 @@ async def _create_and_dispatch_message(
             db,
             user_id=uid,
             actor=current_user,
-            notif_type=models.NotificationType.message,
             target_type="conversation",
             target_id=conversation_id,
             deliveries=deliveries,
-            **plan,
+            **_as_event(plan, events.get(uid, {}), preview),
         )
     await deliver(db, deliveries)
+    if notify:      # a post / reel / story sent in a chat: its owner is told
+        await notification_events.in_thread(notification_events.shared, db, message, current_user)
 
     return message_out
 
 
+def _as_event(plan: dict, event: dict, preview: str) -> dict:
+    """notify_user options for one recipient: their settings for this chat
+    (`plan`) plus what the message is to them (a mention, a request ...).
+    What the settings hide stays hidden."""
+    out = {**plan, "notif_type": event.get("notif_type", models.NotificationType.message),
+           "event": event.get("event"), "dedupe_key": event.get("dedupe_key")}
+    out["push_data"] = {**plan["push_data"], **event.get("data", {})}
+    if plan["push_data"]["preview"] == "nothing" or "message" not in event:
+        return out
+    out["message"] = event["message"]
+    if event.get("label") and plan["push_body"].endswith(preview):     # "asha mentioned you: see you at 5"
+        out["push_body"] = event["label"] + (f": {preview}" if preview else "")
+    return out
+
+
 def _notification_plan(db: Session, uid: int, conversation_id: int, sender: models.User,
-                       message: models.Message, preview: str) -> dict | None:
+                       message: models.Message | None, preview: str) -> dict | None:
     """What (if anything) `uid` is notified about a new message, from their
     Mute notifications, Notifications and Chat Lock settings for this chat.
-    None = no Notification row and no push."""
+    None = no Notification row and no push. `message` is None for other news
+    from the chat (added to the group, request accepted ...)."""
     from app.routers.chat_conversation_settings_routes import lock_flags
     row = db.query(models.ConversationMute).filter(
         models.ConversationMute.user_id == uid, models.ConversationMute.conversation_id == conversation_id).first()
@@ -1997,7 +2019,7 @@ def _notification_plan(db: Session, uid: int, conversation_id: int, sender: mode
             until = until.replace(tzinfo=timezone.utc)
         mute_active = until is None or until > datetime.now(timezone.utc)
         if mute_active:
-            if _is_shot(message):
+            if message is not None and _is_shot(message):
                 # older mutes (no shot setting) silenced Shots too
                 shots_muted = row.mute_messages if row.mute_shot_sounds is None else row.mute_shot_sounds
                 if shots_muted:
@@ -2018,7 +2040,7 @@ def _notification_plan(db: Session, uid: int, conversation_id: int, sender: mode
     is_group = conversation is not None and conversation.is_group
     data = {
         "conversation_id": conversation_id,
-        "message_id": message.id,
+        **({"message_id": message.id} if message is not None else {}),
         "is_group": "true" if is_group else "false",
         "show_on_lock_screen": "false" if row is not None and row.show_on_lock_screen is False else "true",
         "sound": (row.notification_sound if row is not None else None) or "default",
@@ -2488,6 +2510,9 @@ async def react_to_message(
             "emoji": payload.emoji,
         },
     )
+    if existing is None:
+        await notification_events.in_thread(
+            notification_events.message_reacted, db, message, current_user, payload.emoji)
     return message_out
 
 

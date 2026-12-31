@@ -629,6 +629,7 @@ def test_smoke():
         # Same shape as a GET /api/notifications item
         assert set(notif_evt["notification"].keys()) == {
             "id", "type", "actor_id", "message", "target_type", "target_id", "is_read", "created_at",
+            "event", "actor_username", "actor_avatar_url", "actor_count", "screen", "data",
         }, notif_evt["notification"]
 
         ws.send_json({"type": "ping"})

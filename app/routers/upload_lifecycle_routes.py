@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from sqlalchemy import func
 
-from app.services import tag_service
+from app.services import notification_events, tag_service
 from app.services.hashtag_service import register_hashtags
 from app.services.video_settings_service import normalize_age_restriction
 from app import models
@@ -554,6 +554,7 @@ def _publish(db, model, uid, user):
         # Make the reel's tags discoverable via /api/hashtags/search.
         register_hashtags(db, row.hashtags, row.caption)
     db.commit()
+    notification_events.content_published(db, "reel" if model is models.Reel else "video", row.id)
 
     out = {
         "message": "Published successfully",

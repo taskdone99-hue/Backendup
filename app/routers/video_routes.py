@@ -48,7 +48,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app.services.media_service import delete_media_file, generate_video_thumbnail, save_upload_file, STATIC_ROOT, _public_url
 from app.services.location_service import find_or_create_location
-from app.services import content_audio_service, editor_filters, editor_state_service, media_jobs, video_render_service, video_settings_service as vss
+from app.services import content_audio_service, editor_filters, editor_state_service, media_jobs, notification_events, video_render_service, video_settings_service as vss
 from app.routers.media_job_routes import accepted_upload_response
 
 router = APIRouter(prefix="/api/reel-tools", tags=["legacy reel upload settings"])
@@ -215,6 +215,7 @@ def upload_video(
         db.delete(video)
         db.commit()
         raise HTTPException(status_code=422, detail=f"Video could not be rendered: {exc}")
+    notification_events.content_published(db, "reel", video.id)
     db.refresh(video)
     return _to_reel_detail(db, video, current_user.id)
 
@@ -304,6 +305,7 @@ def add_collaborator(
     if existing is None:
         db.add(models.ReelCollaborator(reel_id=video_id, user_id=payload.user_id))
         db.commit()
+        notification_events.collaborator_added(db, video_id, payload.user_id, current_user)
 
     collaborators = (
         db.query(models.ReelCollaborator)
@@ -636,6 +638,7 @@ def update_video_schedule(
     Owner only.
     """
     video = _get_owned_video_or_404(db, video_id, current_user)
+    was_waiting = vss.is_schedule_pending(video)
 
     if not payload.schedule_enabled:
         video.schedule_enabled = False
@@ -663,6 +666,8 @@ def update_video_schedule(
         video.scheduled_at = stored
 
     db.commit()
+    if was_waiting or video.schedule_enabled:
+        notification_events.content_published(db, "reel", video.id)     # now, or at the scheduled time
     return schemas.VideoScheduleResponse(
         message="Schedule updated" if video.schedule_enabled else "Schedule cleared",
         reel_uid=video.video_uid,
@@ -683,9 +688,12 @@ def delete_video_schedule(
     unaffected. Idempotent. Owner only.
     """
     video = _get_owned_video_or_404(db, video_id, current_user)
+    was_waiting = vss.is_schedule_pending(video)
     video.schedule_enabled = False
     video.scheduled_at = None
     db.commit()
+    if was_waiting:
+        notification_events.content_published(db, "reel", video.id)     # it just went live
     return schemas.VideoScheduleResponse(
         message="Schedule cleared",
         reel_uid=video.video_uid,
@@ -1162,6 +1170,7 @@ def publish_reel_draft(draft_id: int, db: Session = Depends(get_db), current_use
     if new_tags:
         from app.services import tag_service
         tag_service.notify_new_tags_sync(db, "reel", reel.id, current_user, new_tags)
+    notification_events.content_published(db, "reel", reel.id)
     return schemas.ReelDraftPublishResponse(message="Draft published", draft_id=draft_id_value, reel=_to_reel_detail(db, reel, current_user.id))
 
 
