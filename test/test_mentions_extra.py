@@ -813,6 +813,54 @@ def test_brand_offer_and_answer_push(client, db, fcm, phones):
     assert [p["data"]["type"] for p in fcm.to(brand)] == ["brand_collaboration_accepted", "brand_collaboration_rejected"]
 
 
+def _brand_offer(client, brand, creator):
+    client.login(brand)
+    r = client.post("/api/brand-collaborations", json={"creator_user_id": creator.id, "brand_name": "Acme",
+                                                       "campaign_title": "Diwali", "offer_amount_cents": 1000})
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+def test_cancelled_brand_offer_tells_the_creator_once(client, db, fcm, phones):
+    brand, creator = phones("bc_brand", "android"), phones("bc_creator", "ios")
+    offer = _brand_offer(client, brand, creator)
+    client.login(creator)
+    assert client.post(f"/api/brand-collaborations/{offer}/cancel").status_code == 403
+    client.login(brand)
+    r = client.post(f"/api/brand-collaborations/{offer}/cancel")
+    assert r.status_code == 200 and r.json()["status"] == "cancelled"
+    assert client.post(f"/api/brand-collaborations/{offer}/cancel").status_code == 409
+
+    _, p = fcm.to(creator)
+    assert p["notification"] == {"title": "bc_brand", "body": "bc_brand cancelled their brand collaboration offer"}
+    data = p["data"]
+    assert (data["event"], data["type"], data["screen"]) == ("brand_collaboration_cancelled", "other", "brand_collaboration_offer")
+    assert (data["target_type"], data["target_id"]) == ("brand_collab_offer", str(offer))
+    assert fcm.to(brand) == [] and _notes(db, brand) == []
+    client.login(creator)
+    item = client.get("/api/notifications").json()["items"][0]
+    assert (item["event"], item["target_id"], item["is_read"]) == ("brand_collaboration_cancelled", offer, False)
+
+
+def test_an_answered_brand_offer_cannot_be_cancelled(client, db, fcm, phones):
+    brand, creator = phones("ba_brand"), phones("ba_creator", "android")
+    offer = _brand_offer(client, brand, creator)
+    client.login(creator)
+    assert client.post(f"/api/brand-collaborations/{offer}/accept").status_code == 200
+    client.login(brand)
+    assert client.post(f"/api/brand-collaborations/{offer}/cancel").status_code == 409
+    assert [p["data"]["event"] for p in fcm.to(creator)] == ["brand_collaboration_offer"]
+
+
+def test_cancelled_brand_offer_respects_the_collaboration_switch(client, db, fcm, phones):
+    brand, creator = phones("bs_brand"), phones("bs_creator", "android")
+    client.login(creator)
+    client.put("/api/notifications/preferences", json={"collaboration_requests_enabled": False})
+    offer = _brand_offer(client, brand, creator)
+    assert client.post(f"/api/brand-collaborations/{offer}/cancel").status_code == 200
+    assert fcm.to(creator) == [] and _notes(db, creator) == []
+
+
 def test_notifications_of_the_same_second_are_newest_first(client, db, make_user):
     me, other = make_user("or_me"), make_user("or_other")
     same = _dt(2026, 12, 30, 9, 0, tzinfo=_tz.utc)

@@ -1,5 +1,6 @@
 """Regression tests for the bugs confirmed in the 31 Dec 2026 backend audit.
 Each test failed on the code before the fix."""
+import asyncio
 import io
 import json
 import uuid
@@ -462,7 +463,7 @@ def test_offer_accepted_meanwhile_cannot_be_cancelled(db, make_user, monkeypatch
     assert offer.status == models.BrandCollaborationStatus.pending
     db.query(models.BrandCollaboration).update({"status": models.BrandCollaborationStatus.accepted}, synchronize_session=False)
     with pytest.raises(HTTPException) as err:
-        service.cancel_offer(db, offer, brand.id)
+        asyncio.run(service.cancel_offer(db, offer, brand))
     assert err.value.status_code == 409
 
 
