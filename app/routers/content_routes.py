@@ -727,6 +727,14 @@ async def update_post(
         )
 
     updates = payload.model_dump(exclude_unset=True)
+    # Before anything is changed: the mention notifications below commit.
+    own_media = {item.id for item in post.media_items}
+    for media_update in updates.get("media") or []:
+        if media_update["id"] not in own_media:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Media item {media_update['id']} was not found on this post",
+            )
 
     if "caption" in updates:
         post.caption = updates["caption"]
@@ -751,12 +759,7 @@ async def update_post(
         # Apply captions only to matching media rows; omitted items stay unchanged.
         media_by_id = {item.id: item for item in post.media_items}
         for media_update in updates["media"]:
-            media_item = media_by_id.get(media_update["id"])
-            if media_item is None:
-                raise HTTPException(
-                    status_code=status.HTTP_404_NOT_FOUND,
-                    detail=f"Media item {media_update['id']} was not found on this post",
-                )
+            media_item = media_by_id[media_update["id"]]
             if "caption" in media_update:
                 media_item.caption = media_update["caption"]
 

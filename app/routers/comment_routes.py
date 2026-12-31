@@ -709,6 +709,7 @@ def get_reel_likes_by_uid(
 ):
     reel = _get_reel_by_uid_or_404(db, reel_uid)
     viewer_id = current_user.id if current_user else None
+    _require_author_visible_for(db, reel.user, viewer_id)
     require_reel_viewable(db, reel, viewer_id)
 
     if likes_hidden_from(reel, viewer_id):

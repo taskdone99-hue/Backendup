@@ -1,4 +1,4 @@
-"""Video views/insights: permissions on every route (numeric + UID), event
+"""Video views/insights by UID: permissions on every route, event
 ingestion (duplicates, validation, visibility), empty data and retention."""
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -41,8 +41,13 @@ def add_event(db, video, viewer, event_type="view", **kw):
 @pytest.mark.parametrize("by_uid", [False, True])
 def test_every_get_route_permissions(client, scene, suffix, by_uid):
     owner, viewer, video = scene
-    base = f"/api/videos/uid/{video.video_uid}" if by_uid else f"/api/videos/{video.id}"
-    missing = "/api/videos/uid/does-not-exist" if by_uid else "/api/videos/999999"
+    if not by_uid:      # numeric ids were retired on 29 Dec: gone for the owner too
+        for who in (owner, viewer, None):
+            client.login(who)
+            assert client.get(f"/api/videos/{video.id}{suffix}").status_code == 404
+        return
+    base = f"/api/videos/uid/{video.video_uid}"
+    missing = "/api/videos/uid/does-not-exist"
     client.login(owner)
     assert client.get(base + suffix).status_code == 200
     assert client.get(missing + suffix).status_code == 404
@@ -55,20 +60,20 @@ def test_every_get_route_permissions(client, scene, suffix, by_uid):
 def test_empty_video_insights(client, scene):
     owner, _, video = scene
     client.login(owner)
-    o = client.get(f"/api/videos/{video.id}/insights").json()
+    o = client.get(f"/api/videos/uid/{video.video_uid}/insights").json()
     assert (o["views"], o["reach"], o["total_watch_time_seconds"]) == (0, 0, 0)
     assert o["average_watch_time_seconds"] is None
-    r = client.get(f"/api/videos/{video.id}/insights/retention").json()
+    r = client.get(f"/api/videos/uid/{video.video_uid}/insights/retention").json()
     assert r["samples"] == 0 and r["average_progress_percent"] is None and r["items"] == []
-    assert client.get(f"/api/videos/{video.id}/insights/timeline").json()["items"] == []
-    assert client.get(f"/api/videos/{video.id}/insights/sources").json()["items"] == []
+    assert client.get(f"/api/videos/uid/{video.video_uid}/insights/timeline").json()["items"] == []
+    assert client.get(f"/api/videos/uid/{video.video_uid}/insights/sources").json()["items"] == []
 
 
 @pytest.mark.parametrize("period", ["", "1h", "forever"])
 def test_invalid_period_rejected(client, scene, period):
     owner, _, video = scene
     client.login(owner)
-    assert client.get(f"/api/videos/{video.id}/insights", params={"period": period}).status_code == 400
+    assert client.get(f"/api/videos/uid/{video.video_uid}/insights", params={"period": period}).status_code == 400
 
 
 def test_event_recording_counts_views_reach_and_watch_time(client, db, scene, make_user):
@@ -76,36 +81,32 @@ def test_event_recording_counts_views_reach_and_watch_time(client, db, scene, ma
     other = make_user("vv_other")
     for who, secs in ((viewer, 10), (viewer, 5), (other, 3)):
         client.login(who)
-        r = client.post(f"/api/videos/{video.id}/insights/events",
+        r = client.post(f"/api/videos/uid/{video.video_uid}/insights/events",
                         json={"event_type": "view", "source": "feed", "watched_seconds": secs})
         assert r.status_code == 201 and r.json()["recorded"] is True
     client.login(owner)
-    o = client.get(f"/api/videos/{video.id}/insights").json()
+    o = client.get(f"/api/videos/uid/{video.video_uid}/insights").json()
     assert o["views"] == 3 and o["reach"] == 2 and o["total_watch_time_seconds"] == 18
     assert o["average_watch_time_seconds"] == 6.0
-    assert client.get(f"/api/videos/{video.id}/insights/sources").json()["items"] == [{"source": "feed", "views": 3}]
-    assert sum(p["views"] for p in client.get(f"/api/videos/{video.id}/insights/timeline").json()["items"]) == 3
+    assert client.get(f"/api/videos/uid/{video.video_uid}/insights/sources").json()["items"] == [{"source": "feed", "views": 3}]
+    assert sum(p["views"] for p in client.get(f"/api/videos/uid/{video.video_uid}/insights/timeline").json()["items"]) == 3
 
 
 def test_duplicate_client_event_id_is_idempotent_and_not_500(client, db, scene):
     owner, viewer, video = scene
     client.login(viewer)
     body = {"event_type": "view", "client_event_id": "evt-1"}
-    assert client.post(f"/api/videos/{video.id}/insights/events", json=body).json()["recorded"] is True
-    # Same event again through the UID route: still a duplicate. ID and UID
-    # routes give the same answer (both ids).
-    duplicate = {"recorded": False, "duplicate": True, "video_id": video.id, "video_uid": video.video_uid}
+    assert client.post(f"/api/videos/uid/{video.video_uid}/insights/events", json=body).json()["recorded"] is True
+    # Same event again: still a duplicate.
+    duplicate = {"recorded": False, "duplicate": True, "video_uid": video.video_uid}
     again = client.post(f"/api/videos/uid/{video.video_uid}/insights/events", json=body)
     assert again.status_code == 201
     assert again.json() == duplicate
-    # ...and through the numeric route: the same duplicate answer.
-    numeric_again = client.post(f"/api/videos/{video.id}/insights/events", json=body)
-    assert numeric_again.status_code == 201 and numeric_again.json() == duplicate
     # the duplicate never created another row
     assert db.query(models.VideoInsightEvent).filter_by(
         video_id=video.id, viewer_id=viewer.id, client_event_id="evt-1").count() == 1
     client.login(owner)
-    assert client.get(f"/api/videos/{video.id}/insights").json()["views"] == 1
+    assert client.get(f"/api/videos/uid/{video.video_uid}/insights").json()["views"] == 1
 
 
 @pytest.mark.parametrize("body", [
@@ -116,21 +117,21 @@ def test_duplicate_client_event_id_is_idempotent_and_not_500(client, db, scene):
 def test_event_payload_validation(client, scene, body):
     _, viewer, video = scene
     client.login(viewer)
-    assert client.post(f"/api/videos/{video.id}/insights/events", json=body).status_code == 400
+    assert client.post(f"/api/videos/uid/{video.video_uid}/insights/events", json=body).status_code == 400
 
 
 def test_event_permissions_visibility_and_not_found(client, db, scene, make_video, make_user):
     owner, viewer, video = scene
     ok = {"event_type": "view"}
     client.login(None)
-    assert client.post(f"/api/videos/{video.id}/insights/events", json=ok).status_code == 401
+    assert client.post(f"/api/videos/uid/{video.video_uid}/insights/events", json=ok).status_code == 401
     client.login(viewer)
-    assert client.post("/api/videos/999999/insights/events", json=ok).status_code == 404
+    assert client.post(f"/api/videos/uid/{uuid.uuid4()}/insights/events", json=ok).status_code == 404
     client.login(owner)
-    assert client.post(f"/api/videos/{video.id}/insights/events", json=ok).status_code == 400   # creator not counted
+    assert client.post(f"/api/videos/uid/{video.video_uid}/insights/events", json=ok).status_code == 400   # creator not counted
     db.add(models.UserBlock(blocker_id=owner.id, blocked_id=viewer.id)); db.commit()
     client.login(viewer)
-    assert client.post(f"/api/videos/{video.id}/insights/events", json=ok).status_code in (403, 404)
+    assert client.post(f"/api/videos/uid/{video.video_uid}/insights/events", json=ok).status_code in (403, 404)
     assert db.query(models.VideoInsightEvent).count() == 0
 
 
@@ -141,7 +142,7 @@ def test_retention_returns_latest_100_in_stable_order_with_sql_aggregates(client
         add_event(db, video, viewer, "progress", progress_percent=float(i % 100),
                   created_at=base + timedelta(seconds=i))
     client.login(owner)
-    r = client.get(f"/api/videos/{video.id}/insights/retention").json()
+    r = client.get(f"/api/videos/uid/{video.video_uid}/insights/retention").json()
     assert r["samples"] == 120 and len(r["items"]) == 100
     assert r["average_progress_percent"] == round(sum(i % 100 for i in range(120)) / 120, 2)
     pcts = [it["progress_percent"] for it in r["items"]]
@@ -161,19 +162,16 @@ def test_video_uid_from_detail_drives_views_apis(client, scene, make_user):
     r = client.post(f"/api/videos/uid/{uid}/insights/events",
                     json={"event_type": "view", "source": "feed", "watched_seconds": 4})
     assert r.status_code == 201, r.text
-    assert r.json()["video_uid"] == uid and r.json()["video_id"] == video.id
+    assert r.json()["video_uid"] == uid and "video_id" not in r.json()
 
     # public count on the video screen, for anyone who can see the video
     assert client.get(f"/api/videos/uid/{uid}").json()["views_count"] == 1
-    numeric = client.get(f"/api/videos/{video.id}").json()
-    assert numeric["video_uid"] == uid and numeric["views_count"] == 1
+    assert client.get(f"/api/videos/{video.id}").status_code == 404
 
     client.login(owner)
     views = client.get(f"/api/videos/uid/{uid}/insights/views").json()
-    assert views["total_views"] == 1 and views["video_uid"] == uid and views["video_id"] == video.id
+    assert views["total_views"] == 1 and views["video_uid"] == uid and "video_id" not in views
     for suffix in SUFFIXES:
         body = client.get(f"/api/videos/uid/{uid}{suffix}").json()
         assert body["video_uid"] == uid, suffix
-    # numeric and UID insights return the same body (both carry video_id and video_uid)
-    assert client.get(f"/api/videos/{video.id}/insights/views").json() == views
     assert client.get(f"/api/videos/uid/{uid}").json()["views_count"] == 1

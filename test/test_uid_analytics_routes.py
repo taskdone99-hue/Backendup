@@ -151,5 +151,5 @@ def test_uid_and_numeric_analytics_payloads_match(client, make_user, make_reel, 
     reel_id = client.get(f"/api/reels/uid/{reel.video_uid}/insights").json()
     assert reel_uid == reel_id
     video_uid = client.get(f"/api/videos/uid/{video.video_uid}/insights").json()
-    video_id = client.get(f"/api/videos/{video.id}/insights").json()
-    assert video_uid == video_id
+    assert video_uid["video_uid"] == video.video_uid
+    assert client.get(f"/api/videos/{video.id}/insights").status_code == 404   # UID only since 29 Dec

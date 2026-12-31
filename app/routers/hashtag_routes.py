@@ -13,7 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy import case, func
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import get_db, retry_on_conflict
 from app import models, schemas
 from app.auth import get_current_user, get_current_user_optional
 from app.routers.content_routes import _to_post_detail, _visible_authors_clause
@@ -202,6 +202,7 @@ def get_hashtag_posts(
 
 
 @router.post("/{name}/follow", response_model=schemas.HashtagFollowActionResponse)
+@retry_on_conflict
 def follow_hashtag(
     name: str,
     db: Session = Depends(get_db),

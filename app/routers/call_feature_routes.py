@@ -1,5 +1,6 @@
 """Call REST APIs, WebRTC signaling WebSocket, Not Interested, and Theme preferences."""
-from datetime import datetime, timezone
+import os
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status
@@ -9,9 +10,11 @@ from sqlalchemy.exc import IntegrityError
 
 from app import models
 from app.auth import get_current_user, get_user_from_raw_token
-from app.database import get_db, SessionLocal
+from app.database import get_db, SessionLocal, retry_on_conflict
 from app.schemas import ContentTarget
 from app.services import engagement
+from app.services.privacy_service import is_blocked
+from app.ws_manager import receive_object
 
 router = APIRouter(tags=["Calls", "Not Interested", "Theme"])
 
@@ -36,6 +39,19 @@ def _call_or_404(db: Session, call_id: int) -> models.Call:
 
 def _participant(call: models.Call, user_id: int) -> bool:
     return user_id in (call.caller_id, call.receiver_id)
+
+# An unanswered call is missed after this long. Without it one lost "end"
+# request kept both people "already in a call" for ever.
+RING_TIMEOUT = timedelta(seconds=int(os.getenv("CALL_RING_TIMEOUT_SECONDS", "120")))
+
+def _expire_ringing(db: Session, user_id: int) -> None:
+    now = datetime.now(timezone.utc)
+    changed = db.query(models.Call).filter(
+        (models.Call.caller_id == user_id) | (models.Call.receiver_id == user_id),
+        models.Call.status == models.CallStatus.ringing, models.Call.created_at < now - RING_TIMEOUT,
+    ).update({"status": models.CallStatus.missed, "ended_at": now}, synchronize_session=False)
+    if changed:
+        db.commit()
 
 def _call_json(call: models.Call) -> dict:
     return {"id": call.id, "caller_id": call.caller_id, "receiver_id": call.receiver_id,
@@ -65,6 +81,9 @@ async def create_call(data: CallCreate, db: Session = Depends(get_db), user: mod
         raise HTTPException(status_code=404, detail="Receiver not found")
     if receiver.id == user.id:
         raise HTTPException(status_code=400, detail="You cannot call yourself")
+    if is_blocked(db, user.id, receiver.id):
+        raise HTTPException(status_code=403, detail="You can't call this user")
+    _expire_ringing(db, user.id)
     active = db.query(models.Call).filter(
         ((models.Call.caller_id == user.id) | (models.Call.receiver_id == user.id)),
         models.Call.status.in_([models.CallStatus.ringing, models.CallStatus.accepted])
@@ -79,6 +98,7 @@ async def create_call(data: CallCreate, db: Session = Depends(get_db), user: mod
 
 @router.get("/api/calls")
 def list_calls(limit: int = Query(30, ge=1, le=100), db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    _expire_ringing(db, user.id)
     rows = db.query(models.Call).filter((models.Call.caller_id == user.id) | (models.Call.receiver_id == user.id)).order_by(models.Call.id.desc()).limit(limit).all()
     return {"calls": [_call_json(c) for c in rows]}
 
@@ -90,6 +110,7 @@ def get_call(call_id: int, db: Session = Depends(get_db), user: models.User = De
 
 @router.post("/api/calls/{call_id}/action")
 async def call_action(call_id: int, data: CallAction, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
+    _expire_ringing(db, user.id)
     call = _call_or_404(db, call_id)
     if not _participant(call, user.id): raise HTTPException(status_code=403, detail="Not a call participant")
     now = datetime.now(timezone.utc)
@@ -118,11 +139,14 @@ async def call_signaling_ws(websocket: WebSocket, token: str = Query(...)):
     if user is None:
         db.close(); await websocket.close(code=4401); return
     user_id = user.id
+    db.close()  # give the connection back: a socket can stay open for hours
     _call_sockets.setdefault(user_id, set()).add(websocket)
     try:
         await websocket.send_json({"type": "connected", "user_id": user_id})
         while True:
-            data = await websocket.receive_json()
+            data = await receive_object(websocket)
+            if data is None:
+                await websocket.send_json({"type": "error", "message": "Messages must be JSON objects"}); continue
             event_type = data.get("type")
             if event_type == "ping":
                 await websocket.send_json({"type": "pong"}); continue
@@ -131,7 +155,10 @@ async def call_signaling_ws(websocket: WebSocket, token: str = Query(...)):
             try: call_id = int(data.get("call_id"))
             except (TypeError, ValueError):
                 await websocket.send_json({"type": "error", "message": "call_id is required"}); continue
+            # Closed again right away, so every message sees the current state
+            # of the call (MySQL: one long transaction keeps seeing the old one).
             call = db.query(models.Call).filter(models.Call.id == call_id).first()
+            db.close()
             if call is None or not _participant(call, user_id):
                 await websocket.send_json({"type": "error", "message": "Call not found or access denied"}); continue
             if call.status not in (models.CallStatus.ringing, models.CallStatus.accepted) and event_type != "hangup":
@@ -188,6 +215,7 @@ def get_my_theme(db: Session = Depends(get_db), user: models.User = Depends(get_
     return {"theme": row.theme if row else "system"}
 
 @router.put("/api/users/me/theme")
+@retry_on_conflict
 def set_my_theme(data: ThemeIn, db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
     row = db.query(models.UserThemePreference).filter_by(user_id=user.id).first()
     if row: row.theme = data.theme; row.updated_at = datetime.now(timezone.utc)

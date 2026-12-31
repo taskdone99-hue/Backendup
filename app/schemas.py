@@ -3350,7 +3350,8 @@ class CreateOrderRequest(BaseModel):
 
 
 class CreateOrderResponse(BaseModel):
-    order_id: str
+    order_id: str  # the provider's id, for its checkout
+    payment_order_id: int | None = None  # ours, for POST /api/membership/subscribe
     amount: int
     currency: str
     provider: PaymentProvider

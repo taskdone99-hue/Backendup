@@ -120,6 +120,18 @@ class VideoUpdate(BaseModel):
         return list(dict.fromkeys(v.strip().lstrip("#") for v in values if v.strip()))
 
 
+def _check_location(db: Session, location_id: int | None) -> None:
+    if location_id is not None and (location_id > 2**31 - 1 or db.get(models.Location, location_id) is None):
+        raise HTTPException(status_code=404, detail="Location not found")
+
+
+def _check_coordinates(coordinates: dict | None) -> None:
+    for name, limit in (("latitude", 90), ("longitude", 180)):
+        value = (coordinates or {}).get(name)
+        if value is not None and (isinstance(value, bool) or not isinstance(value, (int, float)) or not -limit <= value <= limit):
+            raise HTTPException(status_code=400, detail=f"location_coordinates.{name} must be a number from -{limit} to {limit}")
+
+
 def _validate_video_asset(url: str) -> tuple[Path, dict]:
     path = _local_path_from_url(url)
     if path is None:
@@ -389,6 +401,8 @@ def create_video(
                 raise ValueError
         except (json.JSONDecodeError, ValueError):
             raise HTTPException(status_code=422, detail="location_coordinates must be a JSON object")
+        _check_coordinates(parsed_coordinates)
+    _check_location(db, location_id)
 
     video_url = None
     thumbnail_url = None
@@ -565,7 +579,12 @@ def update_video_by_uid(
         updates["filter_id"] = editor_filters.require_valid(updates["filter_id"])   # 400 on unknown ids
     if "audio_id" in updates:
         _check_audio(db, updates["audio_id"], current_user, row.audio_id)
+    for name in ("title", "visibility", "allow_comments", "allow_sharing"):
+        if name in updates and updates[name] is None:
+            raise HTTPException(status_code=400, detail=f"{name} can't be null")
+    _check_location(db, updates.get("location_id"))
     coordinates = updates.pop("location_coordinates", None)
+    _check_coordinates(coordinates)
     new_tags = _apply_tag_update(db, row, current_user, updates)
 
     if "editor_state" in updates and updates["editor_state"] is not None:

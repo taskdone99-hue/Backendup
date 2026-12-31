@@ -11,11 +11,11 @@ from sqlalchemy import and_, exists, func, not_, or_, select
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from pydantic import BaseModel, Field
 
-from app.database import get_db, SessionLocal
+from app.database import get_db, SessionLocal, retry_on_conflict
 from app import models, schemas
 from app.services.long_video_visibility import can_view_video
 from app.auth import get_current_user, get_user_from_raw_token
-from app.ws_manager import manager
+from app.ws_manager import manager, receive_object
 from app.services.notification_service import deliver, notify_user
 from app.services.privacy_service import is_blocked, is_conversation_muted, is_restricted, mute_active_clause
 from app.services.media_service import save_upload_file
@@ -1334,6 +1334,7 @@ def get_conversation_notification_settings(
     "/conversations/{conversation_id}/notification-settings",
     response_model=schemas.ConversationNotificationSettingsOut,
 )
+@retry_on_conflict
 def update_conversation_notification_settings(
     conversation_id: int,
     payload: schemas.ConversationNotificationSettingsUpdate,
@@ -2605,6 +2606,7 @@ async def chat_websocket(websocket: WebSocket, token: str = Query(...)):
         partner_ids = _user_conversation_partner_ids(db, user_id)
         just_came_online = await manager.connect(user_id, websocket)
         chat_read_service.touch_last_seen(db, user_id)
+        db.close()  # give the connection back: a socket can stay open for hours
 
         if just_came_online and partner_ids:
             await manager.send_to_users(
@@ -2613,7 +2615,10 @@ async def chat_websocket(websocket: WebSocket, token: str = Query(...)):
 
         try:
             while True:
-                data = await websocket.receive_json()
+                data = await receive_object(websocket)
+                if data is None:
+                    await websocket.send_json({"type": "error", "detail": "Messages must be JSON objects"})
+                    continue
                 event_type = data.get("type")
 
                 if event_type == "ping":
@@ -2633,12 +2638,13 @@ async def chat_websocket(websocket: WebSocket, token: str = Query(...)):
                         .first()
                         is not None
                     )
-                    if not is_participant:
-                        await websocket.send_json({"type": "error", "detail": "Not a participant in that conversation"})
-                        continue
                     others = [
                         uid for uid in _conversation_participant_ids(db, conversation_id) if uid != user_id
                     ]
+                    db.close()
+                    if not is_participant:
+                        await websocket.send_json({"type": "error", "detail": "Not a participant in that conversation"})
+                        continue
                     await manager.send_to_users(
                         others,
                         {"type": "typing", "conversation_id": conversation_id, "user_id": user_id},
@@ -2702,13 +2708,16 @@ async def forward_message(
         # votes belong to the original chat; create a new poll instead
         raise HTTPException(status_code=400, detail="Polls cannot be forwarded")
 
-    forwarded = []
+    # Every chat is checked before the first message is sent.
     for target_id in payload.target_chat_ids:
         _get_conversation_or_404(db, target_id)
         _get_participant_or_403(db, target_id, current_user.id)
         _reject_if_blocked_in_conversation(db, target_id, current_user.id)
         if target_id == original.conversation_id:
             raise HTTPException(status_code=400, detail="Cannot forward a message to its same conversation")
+
+    forwarded = []
+    for target_id in payload.target_chat_ids:
         clone = models.Message(
             conversation_id=target_id,
             sender_id=current_user.id,

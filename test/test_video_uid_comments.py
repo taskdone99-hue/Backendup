@@ -38,7 +38,7 @@ def test_add_and_list_comments_by_uid(client, make_user, make_video):
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["content"] == "great video"
-    assert body["video_uid"] == video.video_uid and body["video_id"] == video.id
+    assert body["video_uid"] == video.video_uid and "video_id" not in body
     assert body["user"]["username"] == "fan"
     assert body["media_url"] is None and body["media_type"] is None
 

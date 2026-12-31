@@ -24,7 +24,7 @@ from datetime import datetime, timedelta, timezone
 
 from app.database import SessionLocal
 from app import models
-from app.services.media_service import delete_media_file
+from app.services.story_extras_service import delete_unused_story_media
 
 ARCHIVE_RETENTION_DAYS = int(os.getenv("STORY_ARCHIVE_RETENTION_DAYS", "90"))
 
@@ -35,11 +35,12 @@ def cleanup_expired_stories() -> int:
         cutoff = datetime.now(timezone.utc) - timedelta(days=ARCHIVE_RETENTION_DAYS)
         expired = db.query(models.Story).filter(models.Story.expires_at <= cutoff).all()
 
+        media_urls = [story.media_url for story in expired]
         for story in expired:
-            delete_media_file(story.media_url)
             db.delete(story)
 
         db.commit()
+        delete_unused_story_media(db, media_urls)
         return len(expired)
     finally:
         db.close()

@@ -198,11 +198,9 @@ async def reject_offer(db: Session, offer: models.BrandCollaboration, responder:
 def cancel_offer(db: Session, offer: models.BrandCollaboration, current_user_id: int) -> models.BrandCollaboration:
     if offer.created_by_id != current_user_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the offer's creator (brand rep) can cancel it")
-    if offer.status != models.BrandCollaborationStatus.pending:
+    if not claim_pending(db, offer, models.BrandCollaborationStatus.cancelled):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Offer is already {offer.status.value}")
 
-    offer.status = models.BrandCollaborationStatus.cancelled
-    offer.responded_at = _now()
     db.commit()
     db.refresh(offer)
     return offer

@@ -1,7 +1,7 @@
 """
 What a shared link opens. GET /api/share/{post_id}/link and
 /api/share/reels/uid/{reel_uid}/link hand out `{PUBLIC_BASE_URL}/p/{id}` and
-`/r/{reel_uid}`, and /api/share/videos/{video_id}/link hands out `/v/{video_id}`;
+`/r/{reel_uid}`, and /api/share/videos/uid/{video_uid}/link hands out `/v/{video_uid}`;
 these are the routes that answer those URLs.
 
 Each returns a small, self-contained HTML page for people who don't have the
@@ -231,11 +231,11 @@ def reel_landing(reel_uid: str, db: Session = Depends(get_db)):
     ))
 
 
-@router.get("/v/{video_id}", response_class=HTMLResponse)
-def video_landing(video_id: int, db: Session = Depends(get_db)):
-    """Public long-video page, by the numeric video id."""
-    open_url = _deep_link("v", video_id)
-    video = db.query(models.Video).filter(models.Video.id == video_id).first()
+@router.get("/v/{video_uid}", response_class=HTMLResponse)
+def video_landing(video_uid: str, db: Session = Depends(get_db)):
+    """Public long-video page, by video_uid (UID only, like every long-video API)."""
+    open_url = _deep_link("v", video_uid)
+    video = db.query(models.Video).filter(models.Video.video_uid == video_uid).first() if len(video_uid) <= 64 else None
     if video is None:
         return _unavailable(404, None, open_url)
     if not _author_publicly_visible(video.user):
@@ -247,7 +247,7 @@ def video_landing(video_id: int, db: Session = Depends(get_db)):
     name = _app_name()
     title = video.title or f"{_who(video.user)} on {name}"
     description = _snippet(video.description, f"Watch this video by {_who(video.user)} on {name}")
-    canonical = f"{_base_url()}/v/{video.id}" if _base_url() else None
+    canonical = f"{_base_url()}/v/{video.video_uid}" if _base_url() else None
     return HTMLResponse(_page(
         title=title,
         description=description,

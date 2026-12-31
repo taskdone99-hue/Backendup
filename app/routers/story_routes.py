@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
-from app.database import get_db
+from app.database import get_db, retry_on_conflict
 from app import models, schemas
 from app.auth import get_current_user
 from app.services.media_service import (
@@ -139,13 +139,25 @@ def _to_story_out(
 
 
 def _viewer_can_see_story(db: Session, story: "models.Story", viewer_id: int) -> bool:
-    """False only for a close_friends-only story viewed by someone who
-    isn't the owner and isn't on the owner's Close Friends list."""
-    if story.visibility != models.StoryVisibility.close_friends:
-        return True
+    """The owner always sees it. Nobody blocked (either way) does. A
+    close_friends-only story needs the owner's Close Friends list, and a
+    private account's story needs a follower, or someone it mentions or tags."""
     if story.user_id == viewer_id:
         return True
-    return is_close_friend(db, story.user_id, viewer_id)
+    if is_blocked(db, story.user_id, viewer_id):
+        return False
+    if story.visibility == models.StoryVisibility.close_friends:
+        return is_close_friend(db, story.user_id, viewer_id)
+    if not story.user.is_private:
+        return True
+    return any(
+        db.query(row.id).filter_by(**match).first() is not None
+        for row, match in (
+            (models.Follow, {"follower_id": viewer_id, "following_id": story.user_id}),
+            (models.StoryMention, {"story_id": story.id, "user_id": viewer_id}),
+            (models.StoryTag, {"story_id": story.id, "user_id": viewer_id}),
+        )
+    )
 
 
 def _get_active_story_or_404(
@@ -1335,12 +1347,10 @@ def delete_story(
             ),
         )
 
-    delete_media_file(
-        story.media_url
-    )
-
+    media_url = story.media_url
     db.delete(story)
     db.commit()
+    story_extras_service.delete_unused_story_media(db, [media_url])
 
     return schemas.MessageResponse(
         message="Story deleted"
@@ -1355,6 +1365,7 @@ def delete_story(
     "/{story_id}/view",
     response_model=schemas.StoryViewResponse,
 )
+@retry_on_conflict
 def view_story(
     story_id: int,
     db: Session = Depends(get_db),
@@ -1472,6 +1483,7 @@ def get_story_viewers(
     "/{story_id}/react",
     response_model=schemas.StoryOut,
 )
+@retry_on_conflict
 def react_to_story(
     story_id: int,
     payload: schemas.StoryReactionCreate,
@@ -1740,6 +1752,7 @@ def reply_to_story(
 # -------------------------------------------------------------------
 
 @router.post("/{story_id}/poll/vote", response_model=schemas.StoryPollOut)
+@retry_on_conflict
 def vote_story_poll(
     story_id: int,
     payload: schemas.StoryPollVoteRequest,

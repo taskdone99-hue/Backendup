@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 from app import models
 from app.auth import get_current_user
-from app.database import get_db
+from app.database import get_db, retry_on_conflict
 
 router = APIRouter(prefix="/api/chat/conversations", tags=["Chat Settings"])
 DURATIONS = {"off": 0, "24h": 86400, "7d": 604800, "90d": 7776000}
@@ -412,6 +412,7 @@ def get_wallpaper(conversation_id: int, db: Session = Depends(get_db), user: mod
 
 
 @router.put("/{conversation_id}/wallpaper")
+@retry_on_conflict
 def select_wallpaper(conversation_id: int, payload: WallpaperSelect, db: Session = Depends(get_db),
                      user: models.User = Depends(get_current_user)):
     """Select a preset wallpaper, or send {"preset": null} to remove it (only for you)."""
