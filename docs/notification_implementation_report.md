@@ -3,7 +3,7 @@
 Priority 1 and Priority 2 push notifications, built on the existing `notifications` table,
 `push_deliveries` queue and Firebase (FCM) service. No second table or service was added.
 
-**Status:** done on a local copy. Not committed, pushed or deployed.
+**Status:** done, on a branch. Not merged or deployed.
 **Not proven yet:** delivery to a real phone. No Firebase credentials were available, so Google's side was mocked.
 
 ## What works now
