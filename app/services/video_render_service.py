@@ -1841,11 +1841,29 @@ def _swap_file(row, new_url: str, original_url: str) -> None:
         media_service.delete_media_file(old)  # previous render, not the upload
 
 
+def make_playable(row, keep_original_in: Path | None = None) -> None:
+    """Nothing to render, so the upload itself is what gets played: convert it
+    if phones can't play it (HEVC / HDR / 4K...). The URL stays the same."""
+    try:
+        changed = media_service.ensure_playable(row.video_url, keep_original_in)
+    except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+        raise RenderError(f"The video could not be converted for playback: {str(exc)[:200]}") from exc
+    if changed is None:
+        return
+    row.duration_seconds = changed["duration_seconds"]
+    if _kind(row) == "video":
+        row.width, row.height, row.mime_type = changed["width"], changed["height"], "video/mp4"
+        row.aspect_ratio = f"{row.width}:{row.height}"
+        row.orientation = "horizontal" if row.width > row.height else "vertical"
+        row.file_size = media_service._local_path_from_url(row.video_url).stat().st_size
+
+
 def apply_to_row(db: Session, row, *, source_url: str | None = None, regenerate_thumbnail: bool = False,
                  force: bool = False) -> dict | None:
     """Render this row's saved settings into its playable file. Returns the
     render result (None when nothing needs rendering). Raises RenderError."""
     if not enabled():
+        make_playable(row)
         return None
     kind = _kind(row)
     source_url = source_url or original_source(db, row)
@@ -1858,14 +1876,17 @@ def apply_to_row(db: Session, row, *, source_url: str | None = None, regenerate_
         if row.video_url != source_url and Path(str(row.video_url or "")).name.startswith("r_"):
             # Edits were removed: play the original upload again.
             _swap_file(row, source_url, source_url)
+            make_playable(row)
             return {"render": True, "video_url": source_url, "restored_original": True,
                     "applied": [], "skipped": settings.skipped, "fingerprint": None}
+        make_playable(row)
         return None
     if not ffmpeg_available():
         raise RenderError("FFmpeg is not installed on the server")
     source_path = media_service._local_path_from_url(source_url)
     source_info = probe(source_path) if source_path is not None and source_path.is_file() else None
     if settings.mobile and source_info is not None and mobile_is_noop(settings, source_info) and row.video_url == source_url:
+        make_playable(row)
         return None
     if source_info is None:
         # Same leniency as before for files ffprobe can't read (the upload

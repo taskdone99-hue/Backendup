@@ -508,7 +508,8 @@ async def create_post(
         }
         editor_state_service.check_object(parsed_editor_state)
 
-    saved = [save_upload_file(f, "posts", allow_video=True) for f in upload_files]
+    saved = [await run_in_threadpool(save_upload_file, f, "posts", allow_video=True, playable=True)
+             for f in upload_files]
     first_url, first_kind = saved[0]
     post = models.Post(
         user_id=current_user.id,
@@ -854,7 +855,7 @@ def update_post_media(
     old_urls = [post.media_url] + [m.media_url for m in post.media_items]
     old_urls = list(dict.fromkeys(old_urls))  # de-dupe (media_items[0] often == media_url)
 
-    saved = [save_upload_file(f, "posts", allow_video=True) for f in upload_files]
+    saved = [save_upload_file(f, "posts", allow_video=True, playable=True) for f in upload_files]
     first_url, first_kind = saved[0]
     post.media_url = first_url
     post.media_type = models.MediaType.video if first_kind == "video" else models.MediaType.image

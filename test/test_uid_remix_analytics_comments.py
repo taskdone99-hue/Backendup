@@ -643,7 +643,7 @@ def test_post_comments_numeric_id_keeps_visibility_rules(client, db, make_user, 
 def fake_post_upload(monkeypatch):
     from app.routers import content_routes
     monkeypatch.setattr(content_routes, "save_upload_file",
-                        lambda f, folder, allow_video=False: (f"/static/{folder}/fake.jpg", "image"))
+                        lambda f, folder, allow_video=False, **_: (f"/static/{folder}/fake.jpg", "image"))
 
 
 def test_post_responses_carry_numeric_id_only(client, db, make_user, fake_post_upload):

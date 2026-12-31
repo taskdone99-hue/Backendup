@@ -1,12 +1,15 @@
 import os
 import re
 
+import anyio
+
 from fastapi import Depends, FastAPI, HTTPException, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.requests import HTTPConnection
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.database import Base, engine
@@ -255,7 +258,44 @@ async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     )
 
 
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+class MediaFiles(StaticFiles):
+    """Static files that answer Range requests (206). iPhones refuse to play
+    a video without them, and Android has to download it all to jump ahead.
+    (Built into Starlette only from 0.39, which this FastAPI doesn't allow.)"""
+
+    def file_response(self, full_path, stat_result, scope, status_code=200):
+        response = super().file_response(full_path, stat_result, scope, status_code)
+        response.headers["accept-ranges"] = "bytes"
+        headers = Headers(scope=scope)
+        wanted = re.fullmatch(r"bytes=(\d*)-(\d*)", headers.get("range", "").replace(" ", ""))
+        if response.status_code != 200 or wanted is None or wanted[1] == wanted[2] == "":
+            return response
+        same = headers.get("if-range")
+        if same and same not in (response.headers.get("etag"), response.headers.get("last-modified")):
+            return response     # the file changed since: send all of it
+        size = stat_result.st_size
+        if wanted[1]:
+            start, end = int(wanted[1]), min(int(wanted[2] or size - 1), size - 1)
+        else:                   # the last n bytes
+            start, end = max(0, size - int(wanted[2])), size - 1
+        if start >= size or start > end:
+            return Response(status_code=416, headers={"content-range": f"bytes */{size}", "accept-ranges": "bytes"})
+        kept = {k: v for k, v in response.headers.items() if k != "content-length"}
+
+        async def part():
+            async with await anyio.open_file(full_path, "rb") as fh:
+                await fh.seek(start)
+                left = end - start + 1
+                while left > 0 and (chunk := await fh.read(min(left, 256 * 1024))):
+                    left -= len(chunk)
+                    yield chunk
+
+        body = iter(()) if scope["method"] == "HEAD" else part()
+        return StreamingResponse(body, status_code=206, headers={
+            **kept, "content-range": f"bytes {start}-{end}/{size}", "content-length": str(end - start + 1)})
+
+
+app.mount("/static", MediaFiles(directory=STATIC_DIR), name="static")
 
 app.include_router(auth_routes.router)
 app.include_router(privacy_routes.router)  # Privacy routes, including /api/privacy/blocked

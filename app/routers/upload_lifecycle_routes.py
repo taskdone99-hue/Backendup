@@ -1,5 +1,6 @@
 """Stable-ID upload lifecycle endpoints for separate Reel and Video records."""
 import json
+import subprocess
 import uuid
 from types import SimpleNamespace
 
@@ -14,7 +15,7 @@ from app.services.video_settings_service import normalize_age_restriction
 from app import models
 from app.auth import get_current_user
 from app.database import get_db
-from app.services import clip_service, editor_state_service, media_jobs, video_render_service
+from app.services import clip_service, editor_state_service, media_jobs, media_service, video_render_service
 from app.routers.media_job_routes import accepted_upload_response
 from app.services.media_service import (
     delete_media_file,
@@ -264,6 +265,12 @@ def _upload(db, model, uid, file, user, folder, request=None, clip_files=None, c
                 400,
                 "Could not read video metadata; ensure ffprobe is installed",
             )
+        try:
+            changed = media_service.ensure_playable(url)     # HEVC / HDR / 4K... -> what every phone plays
+        except (RuntimeError, OSError, subprocess.SubprocessError):
+            raise HTTPException(422, "The video could not be converted for playback. Please try another file")
+        if changed:
+            meta = changed
     except HTTPException:
         db.rollback()
         if url:
@@ -286,7 +293,7 @@ def _upload(db, model, uid, file, user, folder, request=None, clip_files=None, c
     if model is models.Reel:
         row.duration_seconds = meta["duration_seconds"]
     else:
-        row.mime_type = (file.content_type if file is not None else None) or "video/mp4"  # clips: the joined MP4
+        row.mime_type = "video/mp4"
         row.file_size = path.stat().st_size if path else 0
         row.duration_seconds = meta["duration_seconds"]
         row.width = meta["width"]
@@ -496,6 +503,9 @@ def _complete(db, model, uid, user):
             "Upload a video file before completing",
         )
     _require_processed(db, model, row)
+    path = _local_path_from_url(row.video_url)
+    if path is not None and not path.is_file():
+        raise HTTPException(409, "The uploaded video file is missing. Upload it again")
 
     row.upload_status = "READY"
     row.upload_progress = 100

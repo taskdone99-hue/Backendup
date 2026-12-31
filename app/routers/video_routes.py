@@ -205,6 +205,17 @@ def upload_video(
         job = media_jobs.enqueue(db, user_id=current_user.id, target_type="reel", target_id=video.id,
                                  kind="reel_create", source_url=url)
         return accepted_upload_response(db, job, reel=_to_reel_detail(db, video, current_user.id))
+    # Same as POST /api/reels: apply the edits, or convert what phones can't play.
+    try:
+        video_render_service.render_now(db, video, regenerate_thumbnail=True)
+    except video_render_service.RenderError as exc:
+        for leftover in {url, video.video_url, video.thumbnail_url} - {None}:
+            delete_media_file(leftover)
+        db.query(models.MediaProcessingJob).filter_by(target_type="reel", target_id=video.id).delete()
+        db.delete(video)
+        db.commit()
+        raise HTTPException(status_code=422, detail=f"Video could not be rendered: {exc}")
+    db.refresh(video)
     return _to_reel_detail(db, video, current_user.id)
 
 

@@ -9,10 +9,13 @@ S3 `put_object` call and return the resulting object URL/CDN URL instead —
 callers only care about getting a URL back, so nothing else needs to change.
 """
 
+import functools
 import logging
 import os
 import json
+import shutil
 import subprocess
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -109,12 +112,17 @@ def save_upload_file(
     max_video_bytes: int = MAX_VIDEO_BYTES,
     verify_image_content: bool = False,
     max_image_bytes: int | None = None,
+    playable: bool = False,
 ) -> tuple[str, str]:
     """
     Validates and saves an uploaded file. Returns (public_url, kind) where
     kind is "image", "video", or "audio" (only reachable when allow_audio=True
     — used for DM voice notes, see chat_routes.send_media_message).
     Raises HTTPException(400) on anything invalid.
+
+    `playable=True` also converts a video every phone can't play (see
+    ensure_playable). Reels and long videos don't need it: they are converted
+    when they are rendered / published.
     """
     content_type = (file.content_type or "").lower().split(";")[0].strip()
     sniffed_ext = None
@@ -153,6 +161,10 @@ def save_upload_file(
             _IMAGE_TYPE_DEFAULT_EXT.get(content_type, ".jpg") if kind == "image"
             else ".mp4" if kind == "video" else ".m4a"
         )
+    if kind == "video":
+        # Always published as MP4 (ensure_playable), under the URL the app
+        # gets now: a MOV / WebM name would stop matching the file.
+        ext = ".mp4"
     filename = f"{uuid.uuid4().hex}{ext}"
 
     target_dir = STATIC_ROOT / subfolder
@@ -204,6 +216,20 @@ def save_upload_file(
             "save_upload_file: %s (%.1f MB) written to disk in %.2fs (%s)",
             filename, size / (1024 * 1024), write_seconds, subfolder,
         )
+
+    if kind == "video":
+        try:
+            if is_cut_off_video(target_path):
+                raise ValueError("The video file is incomplete or damaged. Please upload it again")
+            if playable:
+                ensure_playable(_public_url(f"{subfolder}/{filename}"))
+        except ValueError as exc:
+            target_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+        except (RuntimeError, OSError, subprocess.SubprocessError) as exc:
+            logger.error("video %s could not be converted: %s", filename, exc)
+            target_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=422, detail="The video could not be converted. Please try another file") from exc
 
     if verify_image_content and kind == "image":
         # Check both the file signature and a full decoder pass. A matching
@@ -573,7 +599,9 @@ def probe_raw_video(path: Path) -> dict:
     if round(float(turn)) % 180:
         width, height = height, width
     audio = next((s for s in data["streams"] if s["codec_type"] == "audio"), None)
-    return {"width": width, "height": height, "duration": duration, "rotated": bool(round(float(turn)) % 360),
+    top, _, bottom = (video.get("avg_frame_rate") or "0/1").partition("/")
+    return {"fps": float(top) / float(bottom or 1) if float(bottom or 1) else 0.0,
+            "hdr": video.get("color_transfer") in ("smpte2084", "arib-std-b67"), "width": width, "height": height, "duration": duration, "rotated": bool(round(float(turn)) % 360),
             "codec": video.get("codec_name"), "pix_fmt": video.get("pix_fmt"),
             "audio_codec": audio.get("codec_name") if audio else None,
             "bit_rate": int(data["format"].get("bit_rate") or 0), "mp4": head[8:12] != b"qt  " and head[4:8] == b"ftyp"}
@@ -600,20 +628,127 @@ def compress_image(path: Path, mime_type: str) -> tuple[Path, str]:
     return out, _IMAGE_FORMAT_TO_MIME[kind]
 
 
-def compress_video(path: Path, info: dict, timeout: int = 1500) -> tuple[Path, str]:
+def _phone_plays_video(info: dict) -> bool:
+    """8-bit H.264 up to 1080p60: decoded by every Android and iPhone. HEVC,
+    10-bit / HDR, VP9, AV1 and 4K are not (black screen, sound at most)."""
+    return (info["codec"] == "h264" and info["pix_fmt"] in ("yuv420p", "yuvj420p")
+            and min(info["width"], info["height"]) <= MAX_VIDEO_SHORT_SIDE + 8 and info["fps"] <= 61)
+
+
+def _boxes(path: Path) -> tuple[list[bytes], bool]:
+    """Top-level MP4 boxes in file order, and whether the last one is complete."""
+    size, at, names = path.stat().st_size, 0, []
+    with open(path, "rb") as fh:
+        while at + 8 <= size and len(names) < 10_000:
+            fh.seek(at)
+            head = fh.read(16)
+            length = int.from_bytes(head[:4], "big")
+            if length == 1:
+                length = int.from_bytes(head[8:16], "big")
+            elif length == 0:
+                length = size - at
+            if length < 8:
+                return names, False
+            names.append(head[4:8])
+            at += length
+    return names, at == size
+
+
+def is_cut_off_video(path: Path) -> bool:
+    """An MP4 / MOV whose upload stopped half way: it starts like a video but
+    its index (moov) never arrived, so no player can open it."""
+    with open(path, "rb") as fh:
+        if fh.read(12)[4:8] != b"ftyp":
+            return False
+    names, complete = _boxes(path)
+    return not complete and b"moov" not in names
+
+
+def playback_problem(public_url: str) -> str | None:
+    """Why phones can't play this stored video, None when they can."""
+    path = _local_path_from_url(public_url)
+    if path is None or not path.is_file():
+        return "file missing (404)"
+    try:
+        info = probe_raw_video(path)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError):
+        return "not a readable video"
+    if not _phone_plays_video(info):
+        return f"needs converting: {info['codec']} {info['pix_fmt']} {info['width']}x{info['height']} {info['fps']:.0f} fps"
+    if info["audio_codec"] not in (None, "aac", "mp3"):
+        return f"needs converting: {info['audio_codec']} sound"
+    names, _ = _boxes(path) if info["mp4"] else ([], True)
+    if not (b"moov" in names and b"mdat" in names and names.index(b"moov") < names.index(b"mdat")):
+        return "needs re-packing: not an MP4 with its index at the start"
+    return None
+
+
+def ensure_playable(public_url: str, keep_original_in: Path | None = None) -> dict | None:
+    """Make a stored video one that every phone plays: MP4, H.264 8-bit, at
+    most 1080p60, AAC, index at the start. Converted in place, so its URL stays
+    the same. Returns the new width / height / duration_seconds when it was
+    changed, None when it was fine already (or isn't readable at all: those
+    uploads are accepted as before). RuntimeError when it can't be converted."""
+    path = _local_path_from_url(public_url)
+    if path is None or not path.is_file() or path.suffix.lower() not in (".mp4", ".mov"):
+        return None
+    try:
+        info = probe_raw_video(path)
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        logger.warning("video %s can't be checked: %s", path.name, exc)
+        return None
+    if playback_problem(public_url) is None:
+        return None
+    started = time.perf_counter()
+    with tempfile.TemporaryDirectory(prefix=".playable-", dir=path.parent) as folder:   # same disk: the swap is atomic
+        work = Path(folder) / path.name
+        out, _ = compress_video(path, info, keep_video=_phone_plays_video(info), out=work.with_suffix(".mp4"))
+        done = probe_raw_video(out)
+        if not _phone_plays_video(done) or abs(done["duration"] - info["duration"]) > max(1.0, info["duration"] * 0.05):
+            raise RuntimeError("the converted video is not valid")
+        if keep_original_in is not None:
+            keep_original_in.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, keep_original_in / path.name)
+        os.replace(out, path)
+    logger.info("video %s: %s %s %sx%s made playable in %.1fs", path.name, info["codec"], info["pix_fmt"],
+                info["width"], info["height"], time.perf_counter() - started)
+    return {"width": done["width"], "height": done["height"], "duration_seconds": done["duration"]}
+
+
+# HDR phone video to normal colours; without it the picture looks grey.
+_HDR_TO_SDR = ("zscale=t=linear:npl=203,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,"
+               "zscale=t=bt709:m=bt709:r=tv,format=yuv420p,")
+
+
+@functools.lru_cache(maxsize=1)
+def _has_tonemap() -> bool:
+    try:
+        text = subprocess.run(["ffmpeg", "-hide_banner", "-filters"], capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return " zscale " in text and " tonemap " in text
+
+
+def compress_video(path: Path, info: dict, timeout: int = 1500, *, keep_video: bool | None = None,
+                   out: Path | None = None) -> tuple[Path, str]:
     """An MP4 every phone plays (H.264 / AAC, short side at most 1080).
     Files that already are one are only re-packed, without quality loss."""
     short = min(info["width"], info["height"])
-    keep_video = (info["codec"] == "h264" and info["pix_fmt"] in ("yuv420p", "yuvj420p") and not info["rotated"]
-                  and short <= MAX_VIDEO_SHORT_SIDE and info["bit_rate"] <= MAX_VIDEO_BITRATE)
-    out = path.with_name(path.name + ".mp4")
+    if keep_video is None:
+        keep_video = _phone_plays_video(info) and not info["rotated"] and info["bit_rate"] <= MAX_VIDEO_BITRATE
+    out = out or path.with_name(path.name + ".mp4")
     cmd = ["ffmpeg", "-y", "-v", "error", "-i", str(path), "-map", "0:v:0", "-map", "0:a:0?", "-map_metadata", "-1"]
     if keep_video:
         cmd += ["-c:v", "copy"]
     else:
         ratio = min(1.0, MAX_VIDEO_SHORT_SIDE / short)
         width, height = (2 * round(n * ratio / 2) for n in (info["width"], info["height"]))
-        cmd += ["-vf", f"scale={width}:{height},setsar=1", "-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
+        hdr = info["hdr"] and _has_tonemap()
+        rate = ",fps=60" if info["fps"] > 61 else ""
+        cmd += ["-vf", f"{_HDR_TO_SDR if hdr else ''}scale={width}:{height},setsar=1{rate}"]
+        if hdr:
+            cmd += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]
+        cmd += ["-c:v", "libx264", "-preset", "veryfast", "-crf", "21",
                 "-maxrate", "8M", "-bufsize", "16M", "-pix_fmt", "yuv420p"]
     cmd += ["-c:a", "copy"] if info["audio_codec"] == "aac" else ["-c:a", "aac", "-b:a", "160k"]
     result = subprocess.run(cmd + ["-movflags", "+faststart", "-f", "mp4", str(out)], capture_output=True, text=True, timeout=timeout)

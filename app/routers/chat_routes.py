@@ -2138,7 +2138,7 @@ async def send_media_message(
     if content_type.startswith("audio/"):
         url, kind = save_upload_file(file, "chat_voice", allow_audio=True)
     else:
-        url, kind = save_upload_file(file, "chat_media", allow_video=True)
+        url, kind = save_upload_file(file, "chat_media", allow_video=True, playable=True)
 
     media_type = {
         "image": models.MediaType.image,

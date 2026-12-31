@@ -47,7 +47,7 @@ def fake_uploads(monkeypatch):
     """No files are written; records every attempted save."""
     saved = []
 
-    def fake_save(f, folder, allow_video=False):
+    def fake_save(f, folder, allow_video=False, **_):
         saved.append(folder)
         return (f"/static/{folder}/fake.mp4", "video") if folder == "reels" else (f"/static/{folder}/fake.jpg", "image")
 

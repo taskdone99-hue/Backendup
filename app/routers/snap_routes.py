@@ -69,7 +69,7 @@ def upload_snap(
             detail=f"Unknown filter_id '{filter_id}'. See GET /api/filters for valid ids.",
         )
 
-    url, kind = save_upload_file(file, "snaps", allow_video=True)
+    url, kind = save_upload_file(file, "snaps", allow_video=True, playable=True)
 
     snap = models.Snap(
         user_id=current_user.id,

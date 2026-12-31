@@ -321,7 +321,12 @@ def _run(db: Session, job: models.MediaProcessingJob, target) -> dict:
         # work; the app calls POST .../complete to make it READY (complete
         # refuses while the job is still queued/processing, see
         # upload_lifecycle_routes._require_processed).
-        pass
+        # READY must mean "phones can play it", so convert it here.
+        from app.services import video_render_service
+        try:
+            video_render_service.make_playable(target)
+        except video_render_service.RenderError as exc:
+            raise RenderFailed(str(exc)) from exc
 
     target.upload_progress = 100
     render = None
@@ -342,6 +347,8 @@ def _run(db: Session, job: models.MediaProcessingJob, target) -> dict:
             meta = {**meta, "duration_seconds": target.duration_seconds,
                     "width": getattr(target, "width", None) or rendered.get("width") or meta.get("width"),
                     "height": getattr(target, "height", None) or rendered.get("height") or meta.get("height")}
+    if render is None:      # the upload itself is played, maybe converted: report the real file
+        meta = media_service.get_video_metadata(target.video_url) or meta
     if job.kind in ("reel_create", "video_create"):
         target.upload_status = "PUBLISHED"
     db.commit()

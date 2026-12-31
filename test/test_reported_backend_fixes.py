@@ -114,7 +114,11 @@ def test_search_treats_percent_and_underscore_literally(client, db, make_user, m
     assert _search(client, "#") == []
 
 
-def test_published_reel_hashtags_become_searchable(client, db, make_user):
+def test_published_reel_hashtags_become_searchable(client, db, make_user, tmp_path, monkeypatch):
+    from app.services import media_service
+    monkeypatch.setattr(media_service, "STATIC_ROOT", tmp_path)
+    (tmp_path / "reels").mkdir()
+    (tmp_path / "reels" / "x.mp4").write_bytes(b"video")     # complete needs the uploaded file to exist
     owner = make_user()
     client.login(owner)
     r = client.post("/api/reels/initiate", data={"hashtags": '["#Music", "Dance"]'})
