@@ -36,6 +36,20 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
     # Notification settings: Stories toggle.
     "notification_preferences": [
         ("stories_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("posts_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("shares_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("groups_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("polls_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("remixes_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+        ("engagement_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+    ],
+    # Exact event, deep-link ids, duplicate protection and grouping.
+    "notifications": [
+        ("event", "VARCHAR(40) NULL"),
+        ("data", "JSON NULL"),
+        ("dedupe_key", "VARCHAR(120) NULL"),
+        ("actor_count", "INTEGER NOT NULL DEFAULT 1"),
+        ("actor_ids", "JSON NULL"),
     ],
     # Chat settings: Shot Replay Allowance (shared per chat).
     "conversation_disappearing_settings": [
@@ -164,7 +178,16 @@ _REQUIRED_INDEXES: list[tuple[str, str, str]] = [
 # so fresh and migrated databases end up with an identical index.
 _REQUIRED_UNIQUE_INDEXES: list[tuple[str, str, str]] = [
     ("posts", "ix_posts_post_uid", "post_uid"),
+    ("notifications", "uq_notifications_user_dedupe", "user_id, dedupe_key"),
 ]
+
+# Run once, right after the column was added to an existing table.
+_AFTER_ADDING: dict[tuple[str, str], str] = {
+    # Group chats used to follow the Messages toggle: whoever had it off
+    # must not start getting group notifications.
+    ("notification_preferences", "groups_enabled"):
+        "UPDATE notification_preferences SET groups_enabled = 0 WHERE messages_enabled = 0",
+}
 
 # MySQL native ENUM columns whose value set grew in models.py.
 _REQUIRED_ENUMS: dict[tuple[str, str], tuple[list[str], bool]] = {
@@ -210,6 +233,8 @@ def sync_schema(engine: Engine) -> list[str]:
         for name, ddl_type in columns:
             if name not in existing:
                 run(f"ALTER TABLE {table} ADD COLUMN {name} {ddl_type}")
+                if (table, name) in _AFTER_ADDING:
+                    run(_AFTER_ADDING[table, name])
 
     inspector = inspect(engine)  # refresh after ALTERs
     for table, index_name, column in _REQUIRED_INDEXES:

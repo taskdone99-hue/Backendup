@@ -56,7 +56,10 @@ WORKER_ID = f"{socket.gethostname()}:{os.getpid()}"
 
 LANGUAGE_JOB = content_audio_service.LANGUAGE_JOB
 PUSH_JOB = "story_push"     # notification_service.notify_new_story
+CONTENT_JOB = "content_push"    # notification_events.run_content_job (new post / reel)
+NOTIFICATION_JOBS = (PUSH_JOB, CONTENT_JOB)     # no media work, run by their own thread
 _push_wakeup = threading.Event()
+_fan_out_wakeup = threading.Event()
 
 _wakeup = threading.Event()
 
@@ -106,11 +109,12 @@ def _target_model(target_type: str):
 # ---------------------------------------------------------------------------
 
 def enqueue(db: Session, *, user_id: int, target_type: str, target_id: int, kind: str,
-            source_url: str, custom_thumbnail_url: str | None = None) -> models.MediaProcessingJob:
+            source_url: str, custom_thumbnail_url: str | None = None,
+            not_before: datetime | None = None) -> models.MediaProcessingJob:
     job = models.MediaProcessingJob(
         upload_id=str(uuid.uuid4()), user_id=user_id, target_type=target_type,
         target_id=target_id, kind=kind, source_url=source_url,
-        custom_thumbnail_url=custom_thumbnail_url, status="queued", progress=0,
+        custom_thumbnail_url=custom_thumbnail_url, status="queued", progress=0, next_attempt_at=not_before,
     )
     db.add(job)
     db.commit()
@@ -128,7 +132,7 @@ def latest_job_for(db: Session, target_type: str, target_id: int) -> models.Medi
         db.query(models.MediaProcessingJob)
         .filter_by(target_type=target_type, target_id=target_id)
         # language tracks are extras: they don't change the video's own status
-        .filter(models.MediaProcessingJob.kind != LANGUAGE_JOB)
+        .filter(models.MediaProcessingJob.kind.notin_((LANGUAGE_JOB, *NOTIFICATION_JOBS)))
         .order_by(models.MediaProcessingJob.id.desc())
         .first()
     )
@@ -140,14 +144,14 @@ def last_language_job(db: Session, target_type: str, target_id: int) -> models.M
 
 
 def claim_next(db: Session, kind: str | None = None) -> int | None:
-    """The next media job, or the next one of `kind` (story pushes have their
-    own thread, so a long render never delays them)."""
+    """The next media job, or the next one of `kind` (notifications to
+    followers have their own thread, so a long render never delays them)."""
     now = _now()
     candidates = (
         db.query(models.MediaProcessingJob.id)
         .filter(
             models.MediaProcessingJob.status == "queued",
-            models.MediaProcessingJob.kind == kind if kind else models.MediaProcessingJob.kind != PUSH_JOB,
+            models.MediaProcessingJob.kind == kind if kind else models.MediaProcessingJob.kind.notin_(NOTIFICATION_JOBS),
             or_(models.MediaProcessingJob.next_attempt_at.is_(None),
                 models.MediaProcessingJob.next_attempt_at <= now),
         )
@@ -352,6 +356,9 @@ def _run(db: Session, job: models.MediaProcessingJob, target) -> dict:
     if job.kind in ("reel_create", "video_create"):
         target.upload_status = "PUBLISHED"
     db.commit()
+    if job.kind in ("reel_create", "video_create"):
+        from app.services import notification_events
+        notification_events.content_published(db, job.target_type, job.target_id)
     out = {
         "video_url": target.video_url if render else job.source_url, "thumbnail_url": thumbnail_url,
         "duration_seconds": meta.get("duration_seconds"),
@@ -493,7 +500,7 @@ def recover_stale(db: Session) -> int:
             job.status, job.locked_at, job.locked_by = "queued", None, None
             job.error = "worker stopped while processing; re-queued"
         else:
-            target = None if job.kind in (UPLOAD_JOB, PUSH_JOB) else (
+            target = None if job.kind in (UPLOAD_JOB, *NOTIFICATION_JOBS) else (
                 db.query(_target_model(job.target_type)).filter_by(id=job.target_id).first())
             _fail(db, job, target, "worker stopped while processing", permanent=False)
     db.commit()
@@ -1294,23 +1301,53 @@ def notify_push() -> None:
     _push_wakeup.set()
 
 
+def notify_fan_out() -> None:
+    _fan_out_wakeup.set()
+
+
+def push_worker_running() -> bool:
+    """Whether this process has a thread that sends prepared pushes."""
+    return _worker is not None and _worker.is_running()
+
+
 def run_push(session_factory) -> int:
-    """New-story notifications that are queued, then pushes due for another
-    try. Returns how much was done (used by the worker and tests)."""
-    from app.services import notification_service, push_service
+    """Everything there is to do for notifications: queued fan-outs, then the
+    pushes that are due. Returns how much was done."""
+    return run_fan_out(session_factory) + run_due_pushes(session_factory)
+
+
+def run_due_pushes(session_factory) -> int:
+    from app.services import push_service
+
+    db = session_factory()
+    try:
+        done = 0
+        while (count := push_service.run_due(db)):
+            done += count
+        return done
+    finally:
+        db.close()
+
+
+def run_fan_out(session_factory) -> int:
+    """Queued notifications to followers: new stories, posts and reels."""
+    from app.services import notification_events, notification_service
 
     done = 0
     db = session_factory()
     try:
-        while (job_id := claim_next(db, PUSH_JOB)) is not None:
+        while (job_id := next((i for kind in NOTIFICATION_JOBS if (i := claim_next(db, kind))), None)) is not None:
             job = db.get(models.MediaProcessingJob, job_id)
             try:
-                count = notification_service.notify_new_story(db, job.target_id)
+                if job.kind == PUSH_JOB:
+                    count = notification_service.notify_new_story(db, job.target_id)
+                else:
+                    count = notification_events.run_content_job(db, job.target_type, job.target_id)
                 job.status, job.progress, job.completed_at, job.result = "completed", 100, _now(), {"notified": count}
                 db.commit()
             except Exception as exc:  # noqa: BLE001
                 db.rollback()
-                logger.exception("new-story notifications failed (job %s)", job_id)
+                logger.exception("notifications to followers failed (job %s)", job_id)
                 job = db.get(models.MediaProcessingJob, job_id)
                 if job.attempts < job.max_attempts:     # goes on with whoever wasn't notified yet
                     job.status, job.error = "queued", str(exc)[:500]
@@ -1319,7 +1356,6 @@ def run_push(session_factory) -> int:
                 else:
                     _fail(db, job, None, str(exc), permanent=False)
             done += 1
-        done += push_service.run_due(db)
     finally:
         db.close()
     return done
@@ -1354,24 +1390,32 @@ class MediaWorker:
             t = threading.Thread(target=self._loop, name=f"media-worker-{i}", daemon=True)
             t.start()
             self._pool.append(t)
-        t = threading.Thread(target=self._push_loop, name="push-worker", daemon=True)
-        t.start()
-        self._pool.append(t)
+        # Two threads: a post by someone with many followers must not hold up
+        # the push of a direct message.
+        for name, run, wakeup in (("push-worker", run_due_pushes, _push_wakeup),
+                                  ("fan-out-worker", run_fan_out, _fan_out_wakeup)):
+            t = threading.Thread(target=self._notification_loop, args=(run, wakeup), name=name, daemon=True)
+            t.start()
+            self._pool.append(t)
         logger.info("media worker started with %s thread(s)", self.threads)
 
     def stop(self) -> None:
         self._stop.set()
         _wakeup.set()
         _push_wakeup.set()
+        _fan_out_wakeup.set()
 
-    def _push_loop(self) -> None:
+    def is_running(self) -> bool:
+        return bool(self._pool) and not self._stop.is_set()
+
+    def _notification_loop(self, run, wakeup: threading.Event) -> None:
         while not self._stop.is_set():
+            wakeup.clear()      # before the work: what is added meanwhile wakes it again
             try:
-                run_push(self.session_factory)
+                run(self.session_factory)
             except Exception:  # noqa: BLE001 - a worker thread must never die
-                logger.exception("push worker loop error")
-            _push_wakeup.wait(POLL_SECONDS)
-            _push_wakeup.clear()
+                logger.exception("notification worker loop error")
+            wakeup.wait(POLL_SECONDS)
 
     def _housekeeping(self) -> None:
         if time.monotonic() - self._housekeeping_at < 300:

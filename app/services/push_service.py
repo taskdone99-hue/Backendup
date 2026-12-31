@@ -209,23 +209,76 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+MAX_PAYLOAD_BYTES = 3800     # FCM refuses more than 4096 bytes in all
+
+
+def _cut(text: str, max_bytes: int) -> str:
+    raw = text.encode()
+    return text if len(raw) <= max_bytes else raw[:max(max_bytes - 3, 0)].decode(errors="ignore") + "\u2026"
+
+
+def fit_payload(title: str, body: str, data: dict) -> dict:
+    """The push as stored and sent: strings only and within FCM's limit. Ids
+    are never cut, only what is shown (the app can load the rest)."""
+    p = {"title": _cut(title, 200), "body": body, "data": {str(k): str(v) for k, v in data.items()}}
+
+    def size() -> int:
+        return sum(len(k.encode()) + len(v.encode()) for k, v in p["data"].items()) + len((p["title"] + p["body"]).encode())
+
+    if size() > MAX_PAYLOAD_BYTES:
+        p["body"] = _cut(body, 800)
+        if "message" in p["data"]:
+            p["data"]["message"] = _cut(p["data"]["message"], 500)
+    if size() > MAX_PAYLOAD_BYTES:
+        p["data"].pop("actor_avatar", None)
+    return p
+
+
 def prepare(db: Session, notification: models.Notification, *, title: str, body: str, data: dict,
-            push_enabled: bool = True) -> list[int]:
+            push_enabled: bool = True, background: bool = False) -> list[int]:
     """Adds one row per device of the recipient (no commit). Returns the ids
-    to pass to deliver(); with push switched off the rows say "skipped"."""
-    rows = [
-        models.PushDelivery(
-            notification_id=notification.id, device_token_id=device.id, user_id=notification.user_id,
-            platform=device.platform.value if device.platform else None,
-            **({"status": "pending", "attempts": 1, "next_attempt_at": _now() + LEASE,
-                "payload": {"title": title, "body": body, "data": {str(k): str(v) for k, v in data.items()}}}
-               if push_enabled else {"status": "skipped", "error_code": "push_disabled"}),
-        )
-        for device in db.query(models.DeviceToken).filter(models.DeviceToken.user_id == notification.user_id)
-    ]
-    db.add_all(rows)
+    to pass to deliver(); with push switched off the rows say "skipped". With
+    `background` the push worker sends them and nothing is returned."""
+    return prepare_many(db, [(notification, title, body, data, push_enabled)], background=background)
+
+
+def prepare_many(db: Session, items: list[tuple], *, background: bool = False) -> list[int]:
+    """prepare() for many recipients with one query for their devices. Each
+    item is (notification, title, body, data, push_enabled)."""
+    P = models.PushDelivery
+    devices: dict[int, list] = {}
+    for device in db.query(models.DeviceToken).filter(
+            models.DeviceToken.user_id.in_({item[0].user_id for item in items})):
+        devices.setdefault(device.user_id, []).append(device)
+    # A grouped notification is pushed again with its new text (same rows).
+    again = [n.id for n, *_ in items if (n.actor_count or 1) > 1]
+    known = {(r.notification_id, r.device_token_id): r
+             for r in db.query(P).filter(P.notification_id.in_(again))} if again else {}
+    now, rows = _now(), []
+    for notification, title, body, data, push_enabled in items:
+        for device in devices.get(notification.user_id, []):
+            row = known.get((notification.id, device.id))
+            if row is not None and row.status == "pending" and row.attempts:
+                continue        # being sent right now
+            if row is None:
+                row = P(notification_id=notification.id, device_token_id=device.id, user_id=notification.user_id,
+                        platform=device.platform.value if device.platform else None)
+                db.add(row)
+            if push_enabled:
+                row.status, row.error_code, row.error_message = "pending", None, None
+                row.payload = fit_payload(title, body, data)
+                # background: due at once (a second back: MySQL rounds up)
+                row.attempts, row.next_attempt_at = (0, now - timedelta(seconds=1)) if background else (1, now + LEASE)
+            else:
+                row.status, row.error_code, row.payload = "skipped", "push_disabled", None
+            rows.append(row)
     db.flush()
-    return [r.id for r in rows if r.status == "pending"]
+    return [] if background else [r.id for r in rows if r.status == "pending"]
+
+
+def pushed_since(db: Session, notification_id: int, since: datetime) -> bool:
+    return db.query(models.PushDelivery.id).filter(
+        models.PushDelivery.notification_id == notification_id, models.PushDelivery.sent_at > since).first() is not None
 
 
 def deliver(db: Session, delivery_ids: list[int]) -> None:

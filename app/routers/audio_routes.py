@@ -23,7 +23,7 @@ from app.database import get_db
 from app import models, schemas
 from app.routers.content_routes import _require_author_visible, _to_reel_detail, _visible_authors_clause
 from app.services import content_audio_service as cas
-from app.services import engagement, remix_rules, remix_service, video_render_service
+from app.services import engagement, notification_events, remix_rules, remix_service, video_render_service
 from app.services.long_video_visibility import can_view_video
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.video_settings_service import require_reel_viewable, visible_reels_clause
@@ -517,7 +517,9 @@ def _apply_audio(db: Session, kind: str, row, audio: models.Audio, start: float 
     row.audio_start_seconds = cas.validate_start(audio, start)
     db.commit()
     db.refresh(row)
-    return _with_render(db, kind, row, request)
+    out = _with_render(db, kind, row, request)
+    notification_events.audio_used(db, kind, row, audio.id, row.user)    # a draft is announced on publish
+    return out
 
 
 def _register_content_audio(kind: str, base: str, uid_name: str):

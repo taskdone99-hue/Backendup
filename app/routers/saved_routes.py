@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app import models, schemas
-from app.services import engagement
+from app.services import engagement, notification_events
 from app.services.long_video_visibility import visible_videos_clause
 from app.auth import get_current_user
 from app.services.video_settings_service import require_reel_viewable, viewer_can_view, visible_reels_clause
@@ -84,9 +84,13 @@ def _get_or_create(db: Session, model, **key):
 
 def _save(db: Session, user_id: int, target_type: models.SavedItemType, numeric_id: int) -> None:
     if target_type == models.SavedItemType.video:
-        _get_or_create(db, models.VideoSavedItem, video_id=numeric_id, user_id=user_id)
+        model, key = models.VideoSavedItem, {"video_id": numeric_id, "user_id": user_id}
     else:
-        _get_or_create(db, models.SavedItem, user_id=user_id, target_type=target_type, target_id=numeric_id)
+        model, key = models.SavedItem, {"user_id": user_id, "target_type": target_type, "target_id": numeric_id}
+    is_new = db.query(model.id).filter_by(**key).first() is None
+    _get_or_create(db, model, **key)
+    if is_new:
+        notification_events.saved(db, target_type.value, numeric_id, db.get(models.User, user_id))
 
 
 def _unsave(db: Session, user_id: int, target_type: models.SavedItemType, numeric_id: int) -> None:

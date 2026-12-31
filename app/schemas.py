@@ -3228,6 +3228,12 @@ class NotificationOut(BaseModel):
     target_uid: str | None = None
     is_read: bool
     created_at: datetime
+    event: str | None = Field(default=None, description="What exactly happened, e.g. post_like; null on older notifications")
+    actor_username: str | None = None
+    actor_avatar_url: str | None = None
+    actor_count: int = Field(default=1, description="People in a grouped notification; actor_id is the latest one")
+    screen: str | None = Field(default=None, description="App screen to open")
+    data: dict[str, str] | None = Field(default=None, description="More ids for that screen, e.g. comment_id")
 
     class Config:
         from_attributes = True
@@ -3243,6 +3249,10 @@ class PaginatedNotificationsResponse(BaseModel):
     limit: int
     offset: int
     items: list[NotificationOut]
+
+
+class UnreadCountResponse(BaseModel):
+    unread_count: int
 
 
 class NotificationReadResponse(BaseModel):
@@ -4070,6 +4080,12 @@ class NotificationPreferencesOut(BaseModel):
     collaboration_requests_enabled: bool
     push_enabled: bool
     stories_enabled: bool = True
+    posts_enabled: bool = True
+    shares_enabled: bool = True
+    groups_enabled: bool = True
+    polls_enabled: bool = True
+    remixes_enabled: bool = True
+    engagement_enabled: bool = True
 
     class Config:
         from_attributes = True
@@ -4085,6 +4101,12 @@ class NotificationPreferencesUpdate(BaseModel):
     collaboration_requests_enabled: bool | None = None
     push_enabled: bool | None = None
     stories_enabled: bool | None = None
+    posts_enabled: bool | None = None
+    shares_enabled: bool | None = None
+    groups_enabled: bool | None = None
+    polls_enabled: bool | None = None
+    remixes_enabled: bool | None = None
+    engagement_enabled: bool | None = None
 
     @model_validator(mode="after")
     def _no_nulls(self):

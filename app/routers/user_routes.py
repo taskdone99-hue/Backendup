@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app import models, schemas
 from app.auth import get_current_user, get_current_user_optional
-from app.services import engagement
+from app.services import engagement, notification_events
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.notification_service import notify_user
 from app.services.privacy_service import is_blocked
@@ -636,6 +636,9 @@ async def follow_user(
                 message=f"{current_user.username} requested to follow you",
                 target_type="follow_request",
                 target_id=follow_request.id,
+                event="follow_request",
+                dedupe_key=f"follow_request:{current_user.id}",
+                quiet=notification_events.FOLLOW_QUIET,
             )
         return schemas.FollowStatusResponse(
             message=f"Follow request sent to {target.username}",
@@ -653,6 +656,9 @@ async def follow_user(
         message=f"{current_user.username} started following you",
         target_type="user",
         target_id=current_user.id,
+        event="new_follower",
+        dedupe_key=f"new_follower:{current_user.id}",
+        quiet=notification_events.FOLLOW_QUIET,
     )
     return schemas.FollowStatusResponse(message=f"Now following {target.username}", following=True)
 
@@ -797,6 +803,9 @@ async def accept_follow_request(
             message=f"{current_user.username} accepted your follow request",
             target_type="user",
             target_id=current_user.id,
+            event="follow_accepted",
+            dedupe_key=f"follow_accepted:{current_user.id}",
+            quiet=notification_events.FOLLOW_QUIET,
         )
 
     return schemas.FollowStatusResponse(message="Follow request accepted", following=True)

@@ -6,8 +6,6 @@ thumbnail / metadata / collaborators / revenue-split" flow lives in
 video_routes.py (it operates on the same Reel rows created here, since this
 app has a rom asingle video-content type).
 """
-import asyncio
-import functools
 import json
 import uuid
 
@@ -21,7 +19,6 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import and_, func, or_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-import anyio.from_thread
 from pydantic import ValidationError
 
 from app.database import get_db
@@ -38,7 +35,7 @@ from app.services.media_service import (
     get_video_duration,
     save_upload_file,
 )
-from app.services import editor_state_service, engagement, tag_service
+from app.services import editor_state_service, engagement, notification_events, tag_service
 from app.services.video_settings_service import (
     as_utc,
     comments_hidden,
@@ -52,7 +49,6 @@ from app.services.hashtag_service import extract_hashtags, register_hashtags, sy
 from app.services.mention_service import sync_mentions
 from app.services import remix_rules, remix_service
 from app.services import clip_service, content_audio_service, editor_filters, video_render_service
-from app.services.notification_service import notify_user
 from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_blocked
 
 router = APIRouter(prefix="/api/posts", tags=["posts"])
@@ -547,24 +543,15 @@ async def create_post(
 
     sync_post_hashtags(db, post, caption)
 
-    newly_mentioned = sync_mentions(db, models.MentionTargetType.post, post.id, caption, current_user.id)
-    for user in newly_mentioned:
-        await notify_user(
-            db,
-            user_id=user.id,
-            actor=current_user,
-            notif_type=models.NotificationType.mention,
-            message=f"{current_user.username} mentioned you in a post",
-            target_type="post",
-            target_id=post.id,
-        )
-
+    sync_mentions(db, models.MentionTargetType.post, post.id, caption, current_user.id)
     new_tags = _replace_post_tags(db, post, tag_ids, current_user) if tag_ids else []
     if member_ids:
         _replace_post_members(db, post, member_ids)
 
     db.commit()
     await tag_service.notify_new_tags(db, "post", post.id, current_user, new_tags)
+    # mentions now, followers from the background worker
+    await notification_events.in_thread(notification_events.content_published, db, "post", post.id)
     db.refresh(post)
     return _to_post_detail(db, post, current_user.id)
 
@@ -728,7 +715,7 @@ async def update_post(
         )
 
     updates = payload.model_dump(exclude_unset=True)
-    # Before anything is changed: the mention notifications below commit.
+    newly_mentioned: list[models.User] = []
     own_media = {item.id for item in post.media_items}
     for media_update in updates.get("media") or []:
         if media_update["id"] not in own_media:
@@ -745,16 +732,6 @@ async def update_post(
         newly_mentioned = sync_mentions(
             db, models.MentionTargetType.post, post.id, post.caption, current_user.id
         )
-        for user in newly_mentioned:
-            await notify_user(
-                db,
-                user_id=user.id,
-                actor=current_user,
-                notif_type=models.NotificationType.mention,
-                message=f"{current_user.username} mentioned you in a post",
-                target_type="post",
-                target_id=post.id,
-            )
 
     if "media" in updates and updates["media"] is not None:
         # Apply captions only to matching media rows; omitted items stay unchanged.
@@ -814,6 +791,9 @@ async def update_post(
 
     db.commit()
     await tag_service.notify_new_tags(db, "post", post.id, current_user, new_tags)
+    if newly_mentioned:
+        await notification_events.in_thread(
+            notification_events.mentioned, db, "post", post.id, current_user, [u.id for u in newly_mentioned])
     db.refresh(post)
     return _to_post_detail(db, post, current_user.id)
 
@@ -1238,17 +1218,7 @@ async def create_reel(
             raise HTTPException(status_code=422, detail=f"Video could not be rendered: {exc}")
         db.refresh(reel)
 
-    newly_mentioned = sync_mentions(db, models.MentionTargetType.reel, reel.id, caption, current_user.id)
-    for user in newly_mentioned:
-        await notify_user(
-            db,
-            user_id=user.id,
-            actor=current_user,
-            notif_type=models.NotificationType.mention,
-            message=f"{current_user.username} mentioned you in a reel",
-            target_type="reel",
-            target_id=reel.id,
-        )
+    sync_mentions(db, models.MentionTargetType.reel, reel.id, caption, current_user.id)
 
     new_tags = (
         tag_service.add_tags(
@@ -1267,6 +1237,8 @@ async def create_reel(
             custom_thumbnail_url=thumbnail_url if custom_thumbnail else None,
         )
         return accepted_upload_response(db, job, reel=_to_reel_detail(db, reel, current_user.id))
+    # (an async upload is announced by the media job, once it is published)
+    await notification_events.in_thread(notification_events.content_published, db, "reel", reel.id)
     return _to_reel_detail(db, reel, current_user.id)
 
 
@@ -1665,11 +1637,15 @@ async def update_reel(
     await tag_service.notify_new_tags(db, "reel", reel.id, current_user, new_tags)
     if "caption" in updates and (reel.upload_status or "PUBLISHED").upper() == "PUBLISHED":
         # @mentions in an edited caption are recorded + notified (newly mentioned only)
-        for user in sync_mentions(db, models.MentionTargetType.reel, reel.id, reel.caption, current_user.id):
-            await notify_user(
-                db, user_id=user.id, actor=current_user, notif_type=models.NotificationType.mention,
-                message=f"{current_user.username} mentioned you in a reel", target_type="reel", target_id=reel.id,
-            )
+        newly_mentioned = sync_mentions(db, models.MentionTargetType.reel, reel.id, reel.caption, current_user.id)
+        db.commit()
+        await notification_events.in_thread(
+            notification_events.mentioned, db, "reel", reel.id, current_user, [u.id for u in newly_mentioned])
+    if updates.get("collaborator_user_ids"):
+        await notification_events.in_thread(notification_events.collaborators_added, db, reel.id, current_user)
+    if updates.get("audio_id"):
+        await notification_events.in_thread(
+            notification_events.audio_used, db, "reel", reel, reel.audio_id, current_user)
     db.refresh(reel)
     return _to_reel_detail(db, reel, current_user.id)
 
@@ -1969,37 +1945,20 @@ def _validate_remix_details(
     return {"updates": updates, "collaborator_ids": collaborator_ids, "location": location}
 
 
-def _run_async(fn, *args, **kwargs) -> None:
-    """Await a notification coroutine from the sync remix handlers (they run in
-    FastAPI's worker threads)."""
-    call = functools.partial(fn, *args, **kwargs)
-    try:
-        anyio.from_thread.run(call)
-    except RuntimeError:  # not inside a worker thread (direct call)
-        asyncio.run(call())
-
-
 def _apply_remix_details(db: Session, remix: models.Reel, details: dict, current_user: models.User) -> None:
-    """Store the validated caption-screen fields on the new remix, then send
-    tag / mention notifications."""
+    """Store the validated caption-screen fields on the new remix. Everyone
+    named in it is told by content_published, once it is rendered and saved."""
     location = details.get("location")
     if location is not None:
         remix.location_id = location.id
         remix.location_name = location.name
         remix.location_latitude = location.latitude
         remix.location_longitude = location.longitude
-    new_tags = _apply_reel_updates(db, remix, details.get("updates") or {}, current_user)
+    _apply_reel_updates(db, remix, details.get("updates") or {}, current_user)
     for uid in details.get("collaborator_ids") or []:
         db.add(models.ReelCollaborator(reel_id=remix.id, user_id=uid))
+    sync_mentions(db, models.MentionTargetType.reel, remix.id, remix.caption, current_user.id)
     db.commit()
-    newly_mentioned = sync_mentions(db, models.MentionTargetType.reel, remix.id, remix.caption, current_user.id)
-    for user in newly_mentioned:
-        _run_async(notify_user, db, user_id=user.id, actor=current_user,
-                   notif_type=models.NotificationType.mention,
-                   message=f"{current_user.username} mentioned you in a reel",
-                   target_type="reel", target_id=remix.id)
-    if new_tags:
-        _run_async(tag_service.notify_new_tags, db, "reel", remix.id, current_user, new_tags)
 
 
 def remix_reel_audio(
@@ -2222,6 +2181,7 @@ def _create_audio_remix(
     if render is not None:
         video_render_service.record_job(db, remix, source_url=url, status="completed", result=render)
         db.commit()
+    notification_events.content_published(db, "reel", remix.id)
     db.refresh(remix)
     return _to_reel_detail(db, remix, current_user.id)
 
@@ -2548,6 +2508,7 @@ async def _long_video_audio_remix(db: Session, video: models.Video, request: Req
         row.audio_start_seconds = start
         db.commit()
         db.refresh(row)
+        notification_events.audio_used(db, "video", video, audio.id, current_user)
         return row
 
     return await run_in_threadpool(_work)

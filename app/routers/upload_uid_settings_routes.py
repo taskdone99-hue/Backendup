@@ -15,7 +15,7 @@ from app.schemas import AudioTrackUpdate, UserSummaryOut
 from app.auth import get_current_user
 from app.services import video_settings_service as vss
 from app.database import get_db
-from app.services import clip_service, content_audio_service, engagement, long_video_visibility, video_render_service
+from app.services import clip_service, content_audio_service, engagement, long_video_visibility, notification_events, video_render_service
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.privacy_service import is_blocked
 
@@ -296,6 +296,8 @@ def _register(kind: str, model, uid_name: str, base: str):
             # stored in the settings JSON and the video went live on publish.
             row.scheduled_at = stored_at
             db.commit()
+        if enabled:
+            notification_events.content_published(db, kind, row.id)     # announced at that time
 
         return _settings_response(kind, uid, data)
 
@@ -309,6 +311,7 @@ def _register(kind: str, model, uid_name: str, base: str):
         row = get_row(db, uid, user, after_publish=True)
 
         value = {"schedule_enabled": False, "scheduled_at": None}
+        was_waiting = not notification_events.is_live(kind, row)
         data = _save(db, kind, row, "schedule", value)
 
         if kind == "reel":
@@ -319,6 +322,8 @@ def _register(kind: str, model, uid_name: str, base: str):
             # A published video that was still waiting goes live now.
             row.scheduled_at = None
             db.commit()
+        if was_waiting:
+            notification_events.content_published(db, kind, row.id)
 
         return _settings_response(kind, uid, data)
 
@@ -406,6 +411,8 @@ def _register(kind: str, model, uid_name: str, base: str):
             current.append(collaborator_id)
 
         data = _save(db, kind, row, "collaborators", current)
+        if kind == "reel":
+            notification_events.collaborator_added(db, row.id, collaborator_id, user)     # a draft: told on publish
         return _settings_response(kind, uid, data)
 
     if kind == "video":

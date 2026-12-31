@@ -259,7 +259,17 @@ async def notify_new_tags(
     db: Session, content_type: str, content_id: int, actor: models.User, new_tags: list
 ) -> None:
     """Call after committing add_tags(). Goes through notify_user, so the
-    tagged user's mention-notification preference applies."""
+    tagged user's mention-notification preference applies. People tagged in
+    an upload that isn't published yet are told when it is
+    (notification_events.content_published -> notify_all_tags); only the
+    request to approve a tag is sent right away, so it can be answered first."""
+    from app.services import notification_events
+    if content_type in notification_events.CONTENT and any(t.user_id != actor.id for t in new_tags):
+        content = db.get(notification_events.CONTENT[content_type], content_id)
+        if content is None:
+            return
+        if not notification_events.is_live(content_type, content):
+            new_tags = [t for t in new_tags if not t.is_approved]
     for tag in new_tags:
         if tag.user_id == actor.id:
             continue
@@ -280,7 +290,16 @@ async def notify_new_tags(
             message=message,
             target_type=content_type,
             target_id=content_id,
+            event=f"{content_type}_{notif_type.value}",
+            dedupe_key=f"{content_type}_tag:{content_id}",
         )
+
+
+def notify_all_tags(db: Session, content_type: str, content, actor: models.User) -> None:
+    """Everyone tagged in content that just went live (nobody twice)."""
+    Tag = TAG_MODEL[content_type]
+    notify_new_tags_sync(db, content_type, content.id, actor,
+                         db.query(Tag).filter(fk_column(content_type) == content.id).order_by(Tag.id).all())
 
 
 def visible_tags(db: Session, content_type: str, content, viewer_id: int | None) -> list:

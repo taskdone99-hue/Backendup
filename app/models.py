@@ -2271,6 +2271,10 @@ class ChatStreak(Base):
 
 class Notification(Base):
     __tablename__ = "notifications"
+    __table_args__ = (
+        # one row per recipient and event, also when a request is repeated
+        Index("uq_notifications_user_dedupe", "user_id", "dedupe_key", unique=True),
+    )
 
     id = Column(Integer, primary_key=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
@@ -2284,6 +2288,16 @@ class Notification(Base):
     target_id = Column(Integer, nullable=True)
     is_read = Column(Boolean, default=False, nullable=False, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
+    # What exactly happened (post_like, new_reel, group_mention ... - see
+    # notification_service.EVENTS); `type` is the broad kind. NULL on rows
+    # saved before this column existed.
+    event = Column(String(40), nullable=True)
+    # Ids the app needs to open the right screen (comment_id, content_uid ...).
+    data = Column(JSON(none_as_null=True), nullable=True)
+    dedupe_key = Column(String(120), nullable=True)
+    # "asha and 4 others liked your post": actor_id is the latest of them.
+    actor_count = Column(Integer, nullable=False, default=1, server_default="1")
+    actor_ids = Column(JSON(none_as_null=True), nullable=True)
 
     user = relationship("User", foreign_keys=[user_id])
     actor = relationship("User", foreign_keys=[actor_id])
@@ -2843,6 +2857,15 @@ class NotificationPreference(Base):
     # Story notifications (story likes / replies / mentions / tags / question
     # answers — anything with target_type "story").
     stories_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
+    # New posts and reels of people you follow.
+    posts_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
+    shares_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
+    # Group chats; one-to-one chats and requests stay under messages_enabled.
+    groups_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
+    polls_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
+    remixes_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
+    # Saves and other engagement.
+    engagement_enabled = Column(Boolean, default=True, nullable=False, server_default=expression.true())
 
     user = relationship("User", foreign_keys=[user_id])
 

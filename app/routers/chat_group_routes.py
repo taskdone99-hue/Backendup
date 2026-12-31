@@ -28,6 +28,7 @@ from app.auth import get_current_user
 from app.database import get_db
 from app.routers.chat_routes import _get_conversation_or_404, _get_participant_or_403, request_state
 from app.routers.user_routes import _content_counts
+from app.services import notification_events
 from app.services import chat_read_service as reads
 from app.services import chat_streak_service as streaks
 from app.services.media_service import save_upload_file
@@ -382,6 +383,7 @@ async def update_group(
         conversation.avatar_url = None
     db.commit()
     await _notify_group_updated(db, conversation_id, current_user.id, "info")
+    await notification_events.in_thread(notification_events.group_changed, db, conversation_id, current_user, "info")
     return _action(db, conversation, current_user, "Group updated")
 
 
@@ -399,6 +401,7 @@ async def upload_group_avatar(
     conversation.avatar_url = url
     db.commit()
     await _notify_group_updated(db, conversation_id, current_user.id, "avatar")
+    await notification_events.in_thread(notification_events.group_changed, db, conversation_id, current_user, "avatar")
     return _action(db, conversation, current_user, "Group avatar updated")
 
 
@@ -438,6 +441,9 @@ async def add_group_members(
                   status=models.ParticipantStatus.accepted, role=reads.ROLE_MEMBER))
     db.commit()
     await _notify_group_updated(db, conversation_id, current_user.id, "members_added", user_ids=new_ids)
+    await notification_events.in_thread(notification_events.added_to_group, db, conversation_id, current_user, new_ids)
+    await notification_events.in_thread(
+        notification_events.group_changed, db, conversation_id, current_user, "members_added", new_ids)
     return _action(db, conversation, current_user, f"Added {len(new_ids)} member(s)")
 
 

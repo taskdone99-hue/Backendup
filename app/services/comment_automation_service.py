@@ -396,6 +396,10 @@ async def _execute(db, automation, content_type, content_id, comment_id, comment
             mark_sender_read=_owner_is_up_to_date(db, conversation.id, owner.id),
             accept_pending=False,  # an automatic DM is not the creator accepting a request
         )
+        if log.reply_comment_id:
+            from app.services import notification_events
+            reply = db.get(models.VideoComment if content_type == "video" else models.Comment, log.reply_comment_id)
+            await notification_events.in_thread(notification_events.comment_created, db, reply, owner)
         log.conversation_id, log.dm_message_id = conversation.id, out.id
         log.status = "completed"
     except HTTPException as exc:  # blocked, can't message, ...
