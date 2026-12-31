@@ -219,7 +219,7 @@ def test_location_reels_endpoint_lists_tagged_reels(seeded_user):
     assert resp.status_code == 200
     body = resp.json()
     assert body["total"] >= 1
-    assert any(item["video_uid"] == created["video_uid"] for item in body["items"])
+    assert any(item["reel_uid"] == created["video_uid"] for item in body["items"])
 
 
 def test_location_reels_endpoint_404_for_unknown_location():

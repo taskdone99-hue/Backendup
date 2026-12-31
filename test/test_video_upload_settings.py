@@ -360,7 +360,7 @@ def test_hide_like_count_applies_in_feeds(client, make_user, make_reel, db):
     _set(client, reel.video_uid, "engagement-settings", {"hide_like_count": True})
     client.login(fan)
     item = client.get("/api/reels/feed").json()["items"][0]
-    assert item["video_uid"] == reel.video_uid and item["likes_count"] is None
+    assert item["reel_uid"] == reel.video_uid and item["likes_count"] is None
 
 
 def test_like_count_of_other_reels_and_posts_unaffected(client, make_user, make_reel, make_post):
@@ -559,7 +559,7 @@ def test_restricted_reel_is_hidden_everywhere_from_other_users(
         page = client.get(f"/r/{rid}").text
         assert "secret-caption" not in page and "test.mp4" not in page
 
-        feed_ids = [i["video_uid"] for i in client.get("/api/reels/feed").json()["items"]]
+        feed_ids = [i["reel_uid"] for i in client.get("/api/reels/feed").json()["items"]]
         assert reel.video_uid not in feed_ids and plain.video_uid in feed_ids
         # The profile reels list identifies reels by `reel_uid` (no numeric reel id).
         profile_uids = [i["reel_uid"] for i in client.get(f"/api/users/{owner.id}/reels").json()["items"]]
@@ -651,7 +651,7 @@ def test_trending_excludes_private_reels(client, make_user, make_reel, db):
     client.login(owner)
     _set(client, hidden.video_uid, "visibility", {"visibility": "private"})
     client.login(fan)
-    ids = [i["video_uid"] for i in client.get("/api/reels/trending").json()["items"]]
+    ids = [i["reel_uid"] for i in client.get("/api/reels/trending").json()["items"]]
     assert shown.video_uid in ids and hidden.video_uid not in ids
 
 
@@ -666,8 +666,8 @@ def test_audio_and_location_lists_exclude_private_reels(client, make_user, make_
     client.login(owner)
     _set(client, hidden.video_uid, "visibility", {"visibility": "private"})
     client.login(fan)
-    a = [i["video_uid"] for i in client.get(f"/api/audio/{audio.id}/reels").json()["items"]]
-    l = [i["video_uid"] for i in client.get(f"/api/locations/{place.id}/reels").json()["items"]]
+    a = [i["reel_uid"] for i in client.get(f"/api/audio/{audio.id}/reels").json()["items"]]
+    l = [i["reel_uid"] for i in client.get(f"/api/locations/{place.id}/reels").json()["items"]]
     assert a == [shown.video_uid] and l == [shown.video_uid]
 
 
@@ -681,7 +681,7 @@ def test_tagged_feed_excludes_private_reels(client, make_user, make_reel, db):
     _set(client, hidden.video_uid, "visibility", {"visibility": "private"})
     client.login(fan)
     items = client.get(f"/api/users/{tagged.id}/tagged").json()["items"]
-    assert [i["reel"]["video_uid"] for i in items] == [shown.video_uid]
+    assert [i["reel"]["reel_uid"] for i in items] == [shown.video_uid]
 
 
 def test_saved_reel_disappears_when_made_private(client, make_user, make_reel):
@@ -883,7 +883,7 @@ def test_scheduled_reel_goes_live_when_its_time_arrives(client, make_user, make_
     monkeypatch.setattr(vss, "utcnow", lambda: when + timedelta(seconds=1))
 
     assert client.get(f"/api/reels/uid/{reel.video_uid}").status_code == 200
-    assert [i["video_uid"] for i in client.get("/api/reels/feed").json()["items"]] == [reel.video_uid]
+    assert [i["reel_uid"] for i in client.get("/api/reels/feed").json()["items"]] == [reel.video_uid]
     assert client.get("/api/reels/home").json()["total"] == 1
     assert client.get(f"/api/users/{owner.id}/reels").json()["total"] == 1
     assert client.post(f"/api/reels/uid/{reel.video_uid}/comments", json={"content": "first"}).status_code == 201
@@ -948,7 +948,7 @@ def test_new_fields_appear_on_every_reel_listing(client, make_user, make_reel):
     for url in ("/api/reels/feed", "/api/reels/home", f"/api/users/{owner.id}/reels"):
         item = client.get(url).json()["items"][0]
         # GET /api/users/{user_id}/reels returns `reel_uid` and no numeric reel id.
-        uid = item["reel_uid"] if url.startswith("/api/users/") else item["video_uid"]
+        uid = item["reel_uid"]
         assert uid == reel.video_uid and NEW_FIELDS <= item.keys(), url
 
 

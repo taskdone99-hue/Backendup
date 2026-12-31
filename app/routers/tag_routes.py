@@ -28,7 +28,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.routers.content_routes import (
     _require_author_visible,
     _to_post_detail,
-    _to_reel_detail,
+    to_reel_feed_item,
     _visible_authors_clause,
 )
 from app.routers.story_routes import _active_story_query, _get_active_story_or_404
@@ -285,7 +285,7 @@ def get_user_tagged(
         elif ctype == "reel":
             items.append(schemas.TaggedItemOut(
                 content_type="reel", tagged_at=tagged_at,
-                reel=_to_reel_detail(db, reels[cid], viewer_id),
+                reel=to_reel_feed_item(db, reels[cid], viewer_id),
             ))
         else:
             video = videos[cid]

@@ -84,6 +84,7 @@ _PREFERENCE_FIELDS_BY_EVENT = {
     "video_save": ("engagement_enabled",),
     "message_reaction": ("messages_enabled",),
     "reel_collaborator": ("collaboration_requests_enabled",),
+    "brand_collaboration_cancelled": ("collaboration_requests_enabled",),
 }
 
 # The app screen a notification opens, by target_type (or by event).

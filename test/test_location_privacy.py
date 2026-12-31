@@ -32,7 +32,7 @@ def test_location_reels_public_and_respects_visibility(client, db, make_user, ma
     db.add(models.UserBlock(blocker_id=public_owner.id, blocked_id=blocked.id))
     db.commit()
 
-    ids = lambda: [i["video_uid"] for i in client.get(f"/api/locations/{place.id}/reels").json()["items"]]  # noqa: E731
+    ids = lambda: [i["reel_uid"] for i in client.get(f"/api/locations/{place.id}/reels").json()["items"]]  # noqa: E731
 
     client.login(None)  # logged out: public accounts' public reels only
     assert ids() == [shown.video_uid]

@@ -1382,7 +1382,7 @@ def _assert_phones_play(url: str, root: Path, size: tuple[int, int] | None = Non
 
 
 def _home(client, kind):
-    return {i["video_uid"]: i for i in client.get(f"/api/{kind}s/home").json()["items"]}
+    return {i["reel_uid" if kind == "reel" else "video_uid"]: i for i in client.get(f"/api/{kind}s/home").json()["items"]}
 
 
 @pytest.mark.parametrize("name", ["hdr", "hevc", "index_end", "fine"])

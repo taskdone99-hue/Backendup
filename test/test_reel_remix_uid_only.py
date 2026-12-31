@@ -343,12 +343,13 @@ def test_user_reels_list_returns_reel_uid_instead_of_video_uid(client, db, make_
             if key in numeric_reel_ids:
                 continue
             if key == "remix_of" and value is not None:
-                assert item[key] == value and "id" not in value
+                assert item[key] == {**{k: v for k, v in value.items() if k != "video_uid"}, "reel_uid": value["video_uid"]}
+                assert "id" not in value
             else:
                 assert item[key] == value, key
     assert items[with_sound.video_uid]["audio"]["id"] == sound.id       # audio / user ids are not reel ids
     assert items[with_sound.video_uid]["user"]["id"] == owner.id
-    assert items[remix.video_uid]["remix_of"]["video_uid"] == plain.video_uid
+    assert items[remix.video_uid]["remix_of"]["reel_uid"] == plain.video_uid
     assert "id" not in items[remix.video_uid]["remix_of"]
     assert db.get(models.Reel, remix.id).remixed_from_id == plain.id   # the DB row is unchanged
     client.login(None)
@@ -356,7 +357,7 @@ def test_user_reels_list_returns_reel_uid_instead_of_video_uid(client, db, make_
     assert anonymous and all("reel_uid" in i and "video_uid" not in i and "id" not in i for i in anonymous)
 
 
-def test_other_reel_endpoints_keep_video_uid(client, make_user, make_reel):
+def test_feeds_return_reel_uid_and_the_single_reel_keeps_video_uid(client, make_user, make_reel):
     owner, viewer = make_user("ku_owner"), make_user("ku_viewer")
     reel = make_reel(owner)
     client.login(viewer)
@@ -366,7 +367,7 @@ def test_other_reel_endpoints_keep_video_uid(client, make_user, make_reel):
         assert body["video_uid"] == reel.video_uid and "reel_uid" not in body
     for path in ("/api/reels/feed", f"/api/users/{viewer.id}/saved/reels", "/api/reels/trending"):
         for item in client.get(path).json()["items"]:
-            assert "video_uid" in item and "reel_uid" not in item, path
+            assert item["reel_uid"] == reel.video_uid and "video_uid" not in item, path
             assert "id" not in item, path   # no list returns the numeric id
 
 

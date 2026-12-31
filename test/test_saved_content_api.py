@@ -53,7 +53,7 @@ def test_all_mixes_posts_reels_videos_newest_first(client, world):
     }
     assert reel["preview"]["thumbnail_url"] == "/static/thumbnails/r.jpg"
     assert reel["preview"]["media_url"] == "/static/reels/r.mp4"
-    assert reel["preview"]["uid"] == "reel-uid-1" and reel["reel"]["video_uid"] == "reel-uid-1"
+    assert reel["preview"]["uid"] == "reel-uid-1" and reel["reel"]["reel_uid"] == "reel-uid-1"
     assert "id" not in reel["preview"] and "id" not in reel["reel"]
     assert post["preview"]["media_url"] == post["preview"]["thumbnail_url"] == "/static/posts/p.jpg"
     assert post["preview"]["media_type"] == "image" and post["post"]["id"] == world["post"].id
@@ -300,7 +300,7 @@ def test_one_collection_holds_reel_video_and_post_without_duplicates(client, db,
     assert body["total"] == 3
     assert {(i["target_type"], i["target_id"]) for i in body["items"]} == set(items["ids"].items())
     by_type = {i["type"]: i for i in body["items"]}
-    assert by_type["reel"]["reel"]["video_uid"] == by_type["reel"]["preview"]["uid"] == items["ids"]["reel"]
+    assert by_type["reel"]["reel"]["reel_uid"] == by_type["reel"]["preview"]["uid"] == items["ids"]["reel"]
     assert by_type["video"]["video"]["video_uid"] == by_type["video"]["preview"]["uid"] == items["ids"]["video"]
     assert by_type["post"]["post"]["id"] == by_type["post"]["preview"]["id"] == POST_ID
     assert db.query(models.SavedCollectionItem).count() == 3

@@ -119,13 +119,13 @@ async def reject_brand_collaboration(
 
 
 @router.post("/{offer_id}/cancel", response_model=schemas.BrandCollaborationOut)
-def cancel_brand_collaboration(
+async def cancel_brand_collaboration(
     offer_id: int,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     offer = brand_collaboration_service.get_offer_or_404(db, offer_id)
-    offer = brand_collaboration_service.cancel_offer(db, offer, current_user.id)
+    offer = await brand_collaboration_service.cancel_offer(db, offer, current_user)
     return _to_out(offer)
 
 

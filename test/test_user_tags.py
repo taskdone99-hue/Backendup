@@ -486,7 +486,7 @@ def test_tagged_feed_mixes_posts_and_reels_newest_first(
     assert body["total"] == 3
     assert [i["content_type"] for i in body["items"]] == ["post", "reel", "post"]
     assert body["items"][0]["post"]["caption"] == "new" and body["items"][0]["reel"] is None
-    assert body["items"][1]["reel"]["video_uid"] == r1.video_uid
+    assert body["items"][1]["reel"]["reel_uid"] == r1.video_uid
 
     page = client.get(f"/api/users/{me.id}/tagged", params={"limit": 1, "offset": 1}).json()
     assert page["total"] == 3 and [i["content_type"] for i in page["items"]] == ["reel"]

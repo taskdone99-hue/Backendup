@@ -90,8 +90,12 @@ def _search(client, **params):
 
 
 def _ids(section):
-    # long videos are identified by video_uid (they have no numeric id in responses)
-    return [i["id"] if "id" in i else i["video_uid"] for i in section["items"]]
+    # reels by reel_uid, long videos by video_uid (no numeric id in responses)
+    return [_ref(i) for i in section["items"]]
+
+
+def _ref(item):
+    return item[{"post": "id", "reel": "reel_uid", "video": "video_uid"}[item["content_type"]]]
 
 
 # ------------------------------------------------------------------ accounts
@@ -152,7 +156,7 @@ def test_reels_sort_by(client, world):
         [w["r_today"].video_uid, w["r_week_liked"].video_uid, w["r_old_popular"].video_uid]
     item = top["items"][0]
     assert (item["likes_count"], item["views_count"], item["comments_count"]) == (4, 1, 0)
-    assert item["user"]["username"] == "kaito.motion" and item["video_uid"]
+    assert item["user"]["username"] == "kaito.motion" and item["reel_uid"]
 
 
 @pytest.mark.parametrize("upload_time,expected", [
@@ -232,7 +236,7 @@ def test_all_tab_returns_every_section_with_counts(client, world):
 def test_browse_without_query(client, world):
     client.login(world["viewer"])
     body = _search(client, tab="reels", sort="latest")
-    assert body["query"] is None and body["reels"]["items"][0]["video_uid"] == world["r_today"].video_uid
+    assert body["query"] is None and body["reels"]["items"][0]["reel_uid"] == world["r_today"].video_uid
 
 
 def test_pagination(client, world):
@@ -304,8 +308,8 @@ def meta_world(db, make_user, make_reel):
 ])
 def test_search_matches_hashtags_and_metadata(client, meta_world, q, tab, expect):
     body = _search(client, q=q, tab=tab)
-    ref = "id" if tab == "posts" else "video_uid"      # reels and long videos: UID only
-    assert [i[ref] for i in body[tab]["items"]] == [getattr(meta_world[expect], ref)], body[tab]
+    ref = {"posts": "id", "reels": "reel_uid", "videos": "video_uid"}[tab]      # reels and long videos: UID only
+    assert [i[ref] for i in body[tab]["items"]] == [getattr(meta_world[expect], ref.replace("reel_", "video_"))], body[tab]
     assert body["counts"][tab] == 1
 
 
@@ -316,7 +320,7 @@ def test_account_search_matches_business_category(client, meta_world):
 
 def test_result_metadata_and_media_urls(client, meta_world):
     body = _search(client, q="ravi", tab="all")
-    reels = {r["video_uid"]: r for r in body["reels"]["items"]}
+    reels = {r["reel_uid"]: r for r in body["reels"]["items"]}
     r = reels[meta_world["reel_audio"].video_uid]
     assert r["content_type"] == "reel" and r["video_url"] and r["title"] == "Ghat road"
     assert r["audio"] == {"id": meta_world["reel_audio"].audio_id, "title": "Monsoon Drive", "artist": "DJ Kiran"}
@@ -343,7 +347,7 @@ def test_pagination_fields(client, world):
     assert first["total"] == 3 and first["total_pages"] == 2 and first["next_page"] == 2 and first["has_more"] is True
     last = _search(client, q="neon", tab="reels", limit=2, page=2)["reels"]
     assert last["page"] == 2 and last["next_page"] is None and len(last["items"]) == 1
-    ids = {i["video_uid"] for i in first["items"]} | {i["video_uid"] for i in last["items"]}
+    ids = {i["reel_uid"] for i in first["items"]} | {i["reel_uid"] for i in last["items"]}
     assert len(ids) == 3                                   # no overlap between pages
     empty = _search(client, q="zzzz-no-match", tab="reels")["reels"]
     assert empty == {"total": 0, "has_more": False, "page": 1, "total_pages": 0, "next_page": None, "items": []}
@@ -373,7 +377,7 @@ def test_filters_endpoint(client):
 # ------------------------------------------------------------------ videos alongside posts and reels (tab=all)
 
 def _content(body):
-    return [(i["content_type"], i["id"] if "id" in i else i["video_uid"]) for i in body["content"]["items"]]
+    return [(i["content_type"], _ref(i)) for i in body["content"]["items"]]
 
 
 def test_all_tab_mixes_videos_with_posts_and_reels(client, world):
@@ -397,7 +401,7 @@ def test_all_tab_content_sort_and_pagination(client, world):
     assert liked[:3] == [("reel", w["r_week_liked"].video_uid), ("post", w["p_liked"].id), ("video", w["v_likes"].video_uid)]
     pages = [_search(client, q="neon", sort="latest", limit=3, page=p)["content"] for p in (1, 2, 3)]
     assert [len(p["items"]) for p in pages] == [3, 3, 1] and pages[0]["has_more"] and not pages[2]["has_more"]
-    flat = [(i["content_type"], i["id"] if "id" in i else i["video_uid"]) for p in pages for i in p["items"]]
+    flat = [(i["content_type"], _ref(i)) for p in pages for i in p["items"]]
     assert flat == _content(_search(client, q="neon", sort="latest"))      # no gaps, no repeats
     viewed = _search(client, q="neon", sort="most_viewed")
     assert _content(viewed)[0] == ("reel", w["r_old_popular"].video_uid) and "content" in viewed["sort_basis"]

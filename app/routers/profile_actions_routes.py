@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 from app import models
 from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
+from app.services.profile_counts import profile_counts
 
 router = APIRouter(prefix="/api", tags=["profile-actions"])
 
@@ -57,12 +58,10 @@ def _profile_url(user: models.User) -> str:
 @router.get("/users/{user_id}/share-profile")
 def share_profile(user_id: int, db: Session = Depends(get_db), current_user: models.User | None = Depends(get_current_user_optional)):
     user = _user_or_404(db, user_id)
-    followers = db.query(models.Follow).filter(models.Follow.following_id == user.id).count()
-    following = db.query(models.Follow).filter(models.Follow.follower_id == user.id).count()
-    posts = db.query(models.Post).filter(models.Post.user_id == user.id).count()
+    counts = profile_counts(db, user.id)
     return {"user_id": user.id, "username": user.username, "display_name": user.full_name or user.username,
             "profile_picture": user.avatar_url, "profile_url": _profile_url(user),
-            "followers_count": followers, "following_count": following, "posts_count": posts,
+            "followers_count": counts.followers, "following_count": counts.following, "posts_count": counts.posts,
             "share_text": f"Check out @{user.username}'s profile"}
 
 

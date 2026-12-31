@@ -1540,26 +1540,25 @@ class ReelDetailOut(ReelOut):
     )
 
 
-class PaginatedReelDetailResponse(BaseModel):
-    total: int
-    limit: int
-    offset: int
-    items: list[ReelDetailOut]
-
-
-class UserReelOut(ReelDetailOut):
-    """Item of GET /api/users/{user_id}/reels: the reel detail with its UID
-    returned as `reel_uid` (same value) instead of `video_uid`. Every other
-    field is unchanged (user / audio ids included)."""
+class ReelFeedRemixOriginalOut(RemixOriginalOut):
     video_uid: str | None = Field(default=None, exclude=True)
     reel_uid: str | None = None
 
 
-class PaginatedUserReelResponse(BaseModel):
+class ReelFeedItemOut(ReelDetailOut):
+    """A reel in any feed or list. The reel detail, but every reel is named by
+    `reel_uid` (itself and the original it remixes), never `video_uid`: that
+    is a long video's UID."""
+    video_uid: str | None = Field(default=None, exclude=True)
+    reel_uid: str
+    remix_of: ReelFeedRemixOriginalOut | None = None
+
+
+class PaginatedReelFeedResponse(BaseModel):
     total: int
     limit: int
     offset: int
-    items: list[UserReelOut]
+    items: list[ReelFeedItemOut]
 
 
 # ---- Tag controls, tagged feed, pending tags ----
@@ -1620,7 +1619,7 @@ class TaggedItemOut(BaseModel):
     content_type: str
     tagged_at: datetime
     post: PostDetailOut | None = None
-    reel: ReelDetailOut | None = None
+    reel: ReelFeedItemOut | None = None
     video: dict[str, Any] | None = None
 
 
@@ -2117,7 +2116,7 @@ class SavedItemOut(BaseModel):
     target_id: int | str | None = None
     saved_at: datetime
     post: PostDetailOut | None = None
-    reel: ReelDetailOut | None = None
+    reel: ReelFeedItemOut | None = None
     video: dict | None = None
     audio: AudioOut | None = None
     series: SeriesOut | None = None
@@ -4691,7 +4690,7 @@ class ExploreReelOut(BaseModel):
     content_type: str = "reel"
     # Used internally to break ties when ranking; never serialized.
     id: int = Field(exclude=True)
-    video_uid: str | None = None
+    reel_uid: str | None = None
     thumbnail_url: str | None = None
     video_url: str | None = None
     caption: str | None = None

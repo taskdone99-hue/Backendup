@@ -195,13 +195,27 @@ async def reject_offer(db: Session, offer: models.BrandCollaboration, responder:
     return offer
 
 
-def cancel_offer(db: Session, offer: models.BrandCollaboration, current_user_id: int) -> models.BrandCollaboration:
-    if offer.created_by_id != current_user_id:
+async def cancel_offer(db: Session, offer: models.BrandCollaboration, canceller: models.User) -> models.BrandCollaboration:
+    if offer.created_by_id != canceller.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the offer's creator (brand rep) can cancel it")
     if not claim_pending(db, offer, models.BrandCollaborationStatus.cancelled):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Offer is already {offer.status.value}")
 
     db.commit()
+    db.refresh(offer)
+
+    # The creator was told about the offer, so tell them that it's gone.
+    await notify_user(
+        db,
+        user_id=offer.creator_id,
+        actor=canceller,
+        notif_type=models.NotificationType.other,
+        event="brand_collaboration_cancelled",
+        message=f"{canceller.username} cancelled their brand collaboration offer",
+        target_type="brand_collab_offer",
+        target_id=offer.id,
+    )
+
     db.refresh(offer)
     return offer
 

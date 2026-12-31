@@ -179,6 +179,21 @@ def _replace_post_members(db: Session, post: models.Post, user_ids: list[int]) -
             db.add(models.PostMember(post_id=post.id, user_id=uid))
 
 
+def to_reel_feed_item(db: Session, reel: models.Reel, viewer_id: int | None) -> schemas.ReelFeedItemOut:
+    """_to_reel_detail for feeds and lists: UIDs are called `reel_uid`. Built
+    from the detail's own (already validated) values: a dump-and-revalidate
+    round trip fails on nested objects that hide fields when serialized
+    (e.g. audio.created_at)."""
+    detail = _to_reel_detail(db, reel, viewer_id)
+    fields = {k: getattr(detail, k) for k in type(detail).model_fields}
+    if detail.remix_of is not None:
+        original = detail.remix_of
+        fields["remix_of"] = schemas.ReelFeedRemixOriginalOut(
+            reel_uid=original.video_uid, title=original.title, caption=original.caption,
+            thumbnail_url=original.thumbnail_url, user=original.user)
+    return schemas.ReelFeedItemOut.model_construct(**fields, reel_uid=detail.video_uid)
+
+
 def _to_reel_detail(
     db: Session, reel: models.Reel, viewer_id: int | None
 ) -> schemas.ReelDetailOut:
@@ -1245,7 +1260,7 @@ async def create_reel(
 # NOTE: /feed and /trending must stay registered before /{reel_id} for the
 # same route-ordering reason as posts above.
 
-@reels_router.get("/home", response_model=schemas.PaginatedReelDetailResponse)
+@reels_router.get("/home", response_model=schemas.PaginatedReelFeedResponse)
 def get_reels_home_feed(
     limit: int = Query(10, ge=1, le=50),
     offset: int = Query(0, ge=0),
@@ -1272,11 +1287,11 @@ def get_reels_home_feed(
     )
     total = query.count()
     reels = query.order_by(models.Reel.created_at.desc()).offset(offset).limit(limit).all()
-    items = [_to_reel_detail(db, r, current_user.id) for r in reels]
-    return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
+    items = [to_reel_feed_item(db, r, current_user.id) for r in reels]
+    return schemas.PaginatedReelFeedResponse(total=total, limit=limit, offset=offset, items=items)
 
 
-@reels_router.get("/feed", response_model=schemas.PaginatedReelDetailResponse)
+@reels_router.get("/feed", response_model=schemas.PaginatedReelFeedResponse)
 def get_reels_feed(
     limit: int = Query(10, ge=1, le=50),
     offset: int = Query(0, ge=0),
@@ -1301,11 +1316,11 @@ def get_reels_feed(
     )
     total = query.count()
     reels = query.order_by(models.Reel.created_at.desc()).offset(offset).limit(limit).all()
-    items = [_to_reel_detail(db, r, viewer_id) for r in reels]
-    return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
+    items = [to_reel_feed_item(db, r, viewer_id) for r in reels]
+    return schemas.PaginatedReelFeedResponse(total=total, limit=limit, offset=offset, items=items)
 
 
-@reels_router.get("/trending", response_model=schemas.PaginatedReelDetailResponse)
+@reels_router.get("/trending", response_model=schemas.PaginatedReelFeedResponse)
 def get_trending_reels(
     limit: int = Query(20, ge=1, le=100),
     offset: int = Query(0, ge=0),
@@ -1369,8 +1384,8 @@ def get_trending_reels(
 
     total = query.count()
     rows = query.offset(offset).limit(limit).all()
-    items = [_to_reel_detail(db, reel, viewer_id) for reel, _score in rows]
-    return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
+    items = [to_reel_feed_item(db, reel, viewer_id) for reel, _score in rows]
+    return schemas.PaginatedReelFeedResponse(total=total, limit=limit, offset=offset, items=items)
 
 
 def get_reel_audience_options(
@@ -2192,7 +2207,7 @@ def _get_remixes_for_original(
     limit: int,
     offset: int,
     viewer_id: int | None,
-) -> schemas.PaginatedReelDetailResponse:
+) -> schemas.PaginatedReelFeedResponse:
     _require_author_visible(db, original.user, viewer_id)  # private / blocked original
     require_reel_viewable(db, original, viewer_id)
     query = db.query(models.Reel).join(models.User, models.Reel.user_id == models.User.id).filter(
@@ -2202,8 +2217,8 @@ def _get_remixes_for_original(
     )
     total = query.count()
     reels = query.order_by(models.Reel.created_at.desc()).offset(offset).limit(limit).all()
-    items = [_to_reel_detail(db, reel, viewer_id) for reel in reels]
-    return schemas.PaginatedReelDetailResponse(
+    items = [to_reel_feed_item(db, reel, viewer_id) for reel in reels]
+    return schemas.PaginatedReelFeedResponse(
         total=total, limit=limit, offset=offset, items=items
     )
 
@@ -2244,7 +2259,7 @@ def remix_reel_audio_by_uid(
 
 @reels_router.get(
     "/uid/{reel_uid}/remixes",
-    response_model=schemas.PaginatedReelDetailResponse,
+    response_model=schemas.PaginatedReelFeedResponse,
 )
 def get_reel_remixes_by_uid(
     reel_uid: str,

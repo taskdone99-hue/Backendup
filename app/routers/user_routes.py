@@ -11,6 +11,7 @@ from app.services import engagement, notification_events
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.notification_service import notify_user
 from app.services.privacy_service import is_blocked
+from app.services.profile_counts import profile_counts
 from app.routers.content_routes import _to_post_detail
 from app.services.video_settings_service import visible_reels_clause
 
@@ -70,30 +71,15 @@ def _to_summary(db: Session, user: models.User, viewer_id: int | None) -> schema
     return summary
 
 
-def _content_counts(
-    db: Session, user_id: int, viewer_id: int | None = None
-) -> tuple[int, int, int, int]:
-    """Returns (posts_count, reels_count, followers_count, following_count).
-    posts_count is total content — normal posts + reels — matching how a
-    profile's post count is usually shown on Instagram (reels count toward
-    the grid total too); reels_count stays as just reels, for whatever
-    surface shows that separately (e.g. a Reels tab count)."""
-    normal_posts_count = db.query(models.Post).filter(models.Post.user_id == user_id).count()
-    # Only reels this viewer could actually open — a private, members-only or
-    # not-yet-published reel must not show up in someone else's count.
-    reels_count = (
-        db.query(models.Reel)
-        .filter(models.Reel.user_id == user_id, visible_reels_clause(db, viewer_id))
-        .count()
-    )
-    posts_count = normal_posts_count + reels_count
-    followers_count = (
-        db.query(models.Follow).filter(models.Follow.following_id == user_id).count()
-    )
-    following_count = (
-        db.query(models.Follow).filter(models.Follow.follower_id == user_id).count()
-    )
-    return posts_count, reels_count, followers_count, following_count
+def _profile_out(db: Session, user: models.User, viewer_id: int | None) -> schemas.UserProfileOut:
+    profile = schemas.UserProfileOut.model_validate(user)
+    (
+        profile.posts_count,
+        profile.reels_count,
+        profile.followers_count,
+        profile.following_count,
+    ) = profile_counts(db, user.id, viewer_id)
+    return profile
 
 
 # ==========================================================================
@@ -254,13 +240,7 @@ def get_user_profile(
                 profile_user_id=user_id, viewer_user_id=current_user.id
             ))
             db.commit()
-    profile = schemas.UserProfileOut.model_validate(user)
-    (
-        profile.posts_count,
-        profile.reels_count,
-        profile.followers_count,
-        profile.following_count,
-    ) = _content_counts(db, user_id, current_user.id if current_user else None)
+    profile = _profile_out(db, user, current_user.id if current_user else None)
     if current_user is not None and current_user.id != user_id:
         profile.is_following = _is_following(db, current_user.id, user_id)
         profile.is_followed_by = _is_following(db, user_id, current_user.id)
@@ -379,7 +359,7 @@ def update_user_profile(
 
     db.commit()
     db.refresh(current_user)
-    return current_user
+    return _profile_out(db, current_user, current_user.id)
 
 
 @router.post("/api/users/{user_id}/avatar", response_model=schemas.AvatarUploadResponse)
@@ -449,7 +429,7 @@ def get_user_posts(
     return schemas.PaginatedPostDetailResponse(total=total, limit=limit, offset=offset, items=items)
 
 
-@router.get("/api/users/{user_id}/reels", response_model=schemas.PaginatedUserReelResponse)
+@router.get("/api/users/{user_id}/reels", response_model=schemas.PaginatedReelFeedResponse)
 def get_user_reels(
     user_id: int,
     limit: int = Query(20, ge=1, le=100),
@@ -461,7 +441,7 @@ def get_user_reels(
     viewer_id = current_user.id if current_user else None
     _require_content_visible(db, target, viewer_id)
 
-    from app.routers.content_routes import _to_reel_detail
+    from app.routers.content_routes import to_reel_feed_item
 
     # Own reels plus any reel where this user is a credited collaborator
     # (from an accepted creator-collaboration request or a direct
@@ -482,20 +462,12 @@ def get_user_reels(
     reels = (
         query.order_by(models.Reel.created_at.desc()).offset(offset).limit(limit).all()
     )
-    items = []
-    for r in reels:
-        detail = _to_reel_detail(db, r, viewer_id)
-        # This list returns the reel's UID as `reel_uid` (same value), not
-        # `video_uid`. Built from the detail's own (already validated)
-        # values: a dump-and-revalidate round trip fails on nested objects
-        # that hide fields when serialized (e.g. audio.created_at).
-        fields = {k: getattr(detail, k) for k in type(detail).model_fields}
-        items.append(schemas.UserReelOut.model_construct(**fields, reel_uid=detail.video_uid))
-    return schemas.PaginatedUserReelResponse(total=total, limit=limit, offset=offset, items=items)
+    items = [to_reel_feed_item(db, r, viewer_id) for r in reels]
+    return schemas.PaginatedReelFeedResponse(total=total, limit=limit, offset=offset, items=items)
 
 
 @router.get(
-    "/api/users/{user_id}/saved/reels", response_model=schemas.PaginatedReelDetailResponse
+    "/api/users/{user_id}/saved/reels", response_model=schemas.PaginatedReelFeedResponse
 )
 def get_saved_reels(
     user_id: int,
@@ -516,7 +488,7 @@ def get_saved_reels(
             detail="You can only view your own saved reels",
         )
 
-    from app.routers.content_routes import _to_reel_detail
+    from app.routers.content_routes import to_reel_feed_item
 
     query = (
         db.query(models.Reel, models.SavedItem.created_at)
@@ -531,8 +503,8 @@ def get_saved_reels(
     total = query.count()
     rows = query.order_by(models.SavedItem.created_at.desc()).offset(offset).limit(limit).all()
 
-    items = [_to_reel_detail(db, reel, current_user.id) for reel, _saved_at in rows]
-    return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
+    items = [to_reel_feed_item(db, reel, current_user.id) for reel, _saved_at in rows]
+    return schemas.PaginatedReelFeedResponse(total=total, limit=limit, offset=offset, items=items)
 
 
 @router.get("/api/users/{user_id}/saved", response_model=schemas.PaginatedSavedResponse)
@@ -568,7 +540,7 @@ def get_saved_posts(
 def get_user_stats(user_id: int, db: Session = Depends(get_db)):
     _get_user_or_404(db, user_id)
 
-    posts_count, reels_count, followers_count, following_count = _content_counts(db, user_id)
+    posts_count, reels_count, followers_count, following_count = profile_counts(db, user_id)
 
     return schemas.UserStatsOut(
         user_id=user_id,

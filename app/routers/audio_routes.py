@@ -21,7 +21,7 @@ from sqlalchemy.orm import Session
 from app.auth import get_current_user, get_current_user_optional
 from app.database import get_db
 from app import models, schemas
-from app.routers.content_routes import _require_author_visible, _to_reel_detail, _visible_authors_clause
+from app.routers.content_routes import _require_author_visible, _visible_authors_clause, to_reel_feed_item
 from app.services import content_audio_service as cas
 from app.services import engagement, notification_events, remix_rules, remix_service, video_render_service
 from app.services.long_video_visibility import can_view_video
@@ -390,7 +390,7 @@ def get_audio_details(
     return _audio_detail(db, audio, viewer_id)
 
 
-@router.get("/{audio_id}/reels", response_model=schemas.PaginatedReelDetailResponse)
+@router.get("/{audio_id}/reels", response_model=schemas.PaginatedReelFeedResponse)
 def get_reels_using_audio(
     audio_id: int,
     limit: int = Query(20, ge=1, le=100),
@@ -439,11 +439,11 @@ def get_reels_using_audio(
     plays = remix_service.reel_plays(db, [r.id for r in reels])
     items = []
     for r in reels:
-        item = _to_reel_detail(db, r, viewer_id)
+        item = to_reel_feed_item(db, r, viewer_id)
         item.plays_count = plays.get(r.id, 0)
         item.is_original_audio = r.id == audio.source_reel_id
         items.append(item)
-    return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
+    return schemas.PaginatedReelFeedResponse(total=total, limit=limit, offset=offset, items=items)
 
 
 # ---------------------------------------------------------------- per-content audio
