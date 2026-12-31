@@ -19,6 +19,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app import models
+from app.services.collaboration_service import claim_pending
 from app.services.monetization_service import record_earning
 from app.services.notification_service import notify_user
 
@@ -140,11 +141,9 @@ def list_offers(
 async def accept_offer(db: Session, offer: models.BrandCollaboration, responder: models.User) -> models.BrandCollaboration:
     if offer.creator_id != responder.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the targeted creator can accept this offer")
-    if offer.status != models.BrandCollaborationStatus.pending:
+    if not claim_pending(db, offer, models.BrandCollaborationStatus.accepted):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Offer is already {offer.status.value}")
 
-    offer.status = models.BrandCollaborationStatus.accepted
-    offer.responded_at = _now()
 
     record_earning(
         db,
@@ -176,11 +175,9 @@ async def accept_offer(db: Session, offer: models.BrandCollaboration, responder:
 async def reject_offer(db: Session, offer: models.BrandCollaboration, responder: models.User) -> models.BrandCollaboration:
     if offer.creator_id != responder.id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the targeted creator can reject this offer")
-    if offer.status != models.BrandCollaborationStatus.pending:
+    if not claim_pending(db, offer, models.BrandCollaborationStatus.rejected):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Offer is already {offer.status.value}")
 
-    offer.status = models.BrandCollaborationStatus.rejected
-    offer.responded_at = _now()
     db.commit()
     db.refresh(offer)
 

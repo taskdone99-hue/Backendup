@@ -2302,6 +2302,39 @@ class DeviceToken(Base):
 
     user = relationship("User", back_populates="device_tokens")
 
+
+class PushDelivery(Base):
+    """One push of one notification to one device: what was sent, the result,
+    and when to try again. Never holds the device token itself."""
+
+    __tablename__ = "push_deliveries"
+    __table_args__ = (
+        # the same notification is never sent twice to a device
+        UniqueConstraint("notification_id", "device_token_id", name="uq_push_notification_device"),
+        Index("ix_push_status_next", "status", "next_attempt_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    # Kept when the user deletes the notification or the device is removed.
+    notification_id = Column(Integer, ForeignKey("notifications.id", ondelete="SET NULL"), nullable=True, index=True)
+    device_token_id = Column(Integer, ForeignKey("device_tokens.id", ondelete="SET NULL"), nullable=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    platform = Column(String(10), nullable=True)
+    # pending (being sent) | retry | sent (accepted by FCM) | failed | skipped
+    status = Column(String(20), nullable=False, default="pending", server_default="pending")
+    error_code = Column(String(60), nullable=True)
+    error_message = Column(String(300), nullable=True)
+    provider_message_id = Column(String(255), nullable=True)
+    attempts = Column(Integer, nullable=False, default=0, server_default="0")
+    # pending: another worker may take over after this time; retry: next try
+    next_attempt_at = Column(DateTime(timezone=True), nullable=True)
+    # title / body / data, only until the push is finished
+    payload = Column(JSON(none_as_null=True), nullable=True)
+    sent_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at = Column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
 # ==========================================================================
 # Membership & Payments
 # ==========================================================================

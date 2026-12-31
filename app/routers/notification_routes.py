@@ -1,11 +1,12 @@
 from fastapi import (
     APIRouter, Depends, HTTPException, Query, WebSocket, WebSocketDisconnect, status,
 )
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.database import SessionLocal, get_db
 from app import models, schemas
-from app.services import notification_service
+from app.services import notification_service, push_service
 from app.auth import get_current_user, get_user_from_raw_token
 from app.ws_manager import notification_manager
 
@@ -23,7 +24,7 @@ def get_notifications(
     total = query.count()
     unread_count = query.filter(models.Notification.is_read.is_(False)).count()
     items = (
-        query.order_by(models.Notification.created_at.desc()).offset(offset).limit(limit).all()
+        query.order_by(models.Notification.created_at.desc(), models.Notification.id.desc()).offset(offset).limit(limit).all()
     )
     return schemas.PaginatedNotificationsResponse(
         total=total, unread_count=unread_count, limit=limit, offset=offset,
@@ -55,6 +56,42 @@ def mark_notification_read(
 
     return schemas.NotificationReadResponse(message="Notification marked as read",
                                             notification=notification_service.notification_out(db, notification))
+
+
+# Before DELETE /{notification_id}, which would read "device-token" as an id.
+@router.delete("/device-token", response_model=schemas.MessageResponse,
+               summary="Stop push on this device (call it before logging out)")
+def remove_device_token(
+    payload: schemas.DeviceTokenRemove,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Only removes your own token. An unknown one gives the same answer, so
+    logging out never fails because of it."""
+    db.query(models.DeviceToken).filter(
+        models.DeviceToken.token == payload.token, models.DeviceToken.user_id == current_user.id
+    ).delete(synchronize_session=False)
+    db.commit()
+    return schemas.MessageResponse(message="Device token removed")
+
+
+@router.get("/{notification_id}/push-status", response_model=schemas.PushStatusOut,
+            summary="What happened to the push of one of your notifications")
+def get_push_status(
+    notification_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """`status`: `sent` (Firebase accepted it for at least one device),
+    `pending`, `failed`, `skipped` or `no_device`. Firebase doesn't report
+    whether the phone showed it."""
+    found = db.query(models.Notification.id).filter(
+        models.Notification.id == notification_id, models.Notification.user_id == current_user.id).first()
+    if found is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Notification not found")
+    rows = db.query(models.PushDelivery).filter(
+        models.PushDelivery.notification_id == notification_id).order_by(models.PushDelivery.id).all()
+    return schemas.PushStatusOut(notification_id=notification_id, status=push_service.summary(rows), deliveries=rows)
 
 
 @router.delete("/{notification_id}", response_model=schemas.MessageResponse)
@@ -92,24 +129,25 @@ def register_device_token(
     to a different account (e.g. a shared/reset device), it's reassigned to
     the current user rather than rejected.
     """
-    existing = (
-        db.query(models.DeviceToken)
-        .filter(models.DeviceToken.token == payload.token)
-        .first()
-    )
-    if existing is not None:
-        existing.user_id = current_user.id
-        existing.platform = payload.platform
-        db.commit()
-    else:
-        db.add(
-            models.DeviceToken(
-                user_id=current_user.id,
-                token=payload.token,
-                platform=payload.platform,
-            )
+    user_id = current_user.id
+    for attempt in (1, 2):
+        existing = (
+            db.query(models.DeviceToken)
+            .filter(models.DeviceToken.token == payload.token)
+            .first()
         )
-        db.commit()
+        if existing is not None:
+            existing.user_id = user_id
+            existing.platform = payload.platform
+        else:
+            db.add(models.DeviceToken(user_id=user_id, token=payload.token, platform=payload.platform))
+        try:
+            db.commit()
+            break
+        except IntegrityError:      # the app sent the same token twice at once
+            db.rollback()
+            if attempt == 2:
+                raise
 
     return schemas.DeviceTokenResponse(
         message="Device token registered", token=payload.token, platform=payload.platform

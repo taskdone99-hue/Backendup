@@ -3251,8 +3251,43 @@ class NotificationReadResponse(BaseModel):
 
 
 class DeviceTokenRequest(BaseModel):
-    token: str = Field(..., min_length=1, max_length=255)
+    token: str = Field(..., min_length=1, max_length=255, description="The device's Firebase (FCM) token")
     platform: DevicePlatform | None = None
+
+    @field_validator("token")
+    @classmethod
+    def _is_an_fcm_token(cls, v: str) -> str:
+        v = v.strip()
+        if not v:
+            raise ValueError("token is required")
+        # These could be stored but never receive anything.
+        if v.startswith(("ExponentPushToken[", "ExpoPushToken[")):
+            raise ValueError("This is an Expo push token. Send the device's Firebase (FCM) token")
+        if re.fullmatch(r"[0-9A-Fa-f]{64}", v):
+            raise ValueError("This is an Apple (APNs) token. Send the device's Firebase (FCM) token")
+        return v
+
+
+class DeviceTokenRemove(BaseModel):
+    token: str = Field(..., min_length=1, max_length=255)
+
+
+class PushDeliveryOut(BaseModel):
+    platform: str | None
+    status: str = Field(description="pending, retry, sent, failed or skipped")
+    error_code: str | None
+    attempts: int
+    next_attempt_at: datetime | None
+    sent_at: datetime | None
+
+    class Config:
+        from_attributes = True
+
+
+class PushStatusOut(BaseModel):
+    notification_id: int
+    status: str
+    deliveries: list[PushDeliveryOut]
 
 
 class DeviceTokenResponse(BaseModel):

@@ -16,7 +16,7 @@ from app import models, schemas
 from app.services.long_video_visibility import can_view_video
 from app.auth import get_current_user, get_user_from_raw_token
 from app.ws_manager import manager
-from app.services.notification_service import notify_user
+from app.services.notification_service import deliver, notify_user
 from app.services.privacy_service import is_blocked, is_conversation_muted, is_restricted, mute_active_clause
 from app.services.media_service import save_upload_file
 from app.routers.content_routes import _require_author_visible
@@ -1958,6 +1958,7 @@ async def _create_and_dispatch_message(
     # (the thread itself is unaffected) — muting only suppresses the
     # Notification row + push below, same as Instagram's "mute
     # notifications for this chat".
+    deliveries: list[int] = []      # sent together below: a big group must not wait one by one
     for uid in offline_ids:
         # group chats: no message notification between two members who have
         # blocked each other (the message itself still reaches the group)
@@ -1973,8 +1974,10 @@ async def _create_and_dispatch_message(
             notif_type=models.NotificationType.message,
             target_type="conversation",
             target_id=conversation_id,
+            deliveries=deliveries,
             **plan,
         )
+    await deliver(db, deliveries)
 
     return message_out
 
@@ -2010,8 +2013,12 @@ def _notification_plan(db: Session, uid: int, conversation_id: int, sender: mode
     mode = (row.preview_mode if row is not None else None) or (
         "legacy_hidden" if row is not None and row.hide_message_previews else "name_and_message")
     text = f"{sender.username} sent you a message"
+    conversation = db.get(models.Conversation, conversation_id)
+    is_group = conversation is not None and conversation.is_group
     data = {
         "conversation_id": conversation_id,
+        "message_id": message.id,
+        "is_group": "true" if is_group else "false",
         "show_on_lock_screen": "false" if row is not None and row.show_on_lock_screen is False else "true",
         "sound": (row.notification_sound if row is not None else None) or "default",
         "vibrate": "false" if row is not None and row.vibrate is False else "true",
@@ -2021,6 +2028,9 @@ def _notification_plan(db: Session, uid: int, conversation_id: int, sender: mode
         return {"message": "New message", "push_title": "New message", "push_body": "", "push_data": data}
     if mode == "nothing":
         return {"message": text, "push_title": "New message", "push_body": "", "push_data": data}
+    if is_group and conversation.title:     # "Trip to Goa" / "asha: see you at 5"
+        body = {"name_only": "New message", "legacy_hidden": "sent a message"}.get(mode, preview)
+        return {"message": text, "push_title": conversation.title, "push_body": f"{sender.username}: {body}", "push_data": data}
     if mode == "name_only":
         return {"message": text, "push_body": "New message", "push_data": data}
     if mode == "legacy_hidden":

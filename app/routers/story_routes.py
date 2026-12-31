@@ -16,9 +16,8 @@ from app.services.media_service import (
     delete_media_file,
     save_upload_file,
 )
-from app.services.push_service import send_push
 from app.services.location_service import resolve_location_from_form
-from app.services import story_extras_service
+from app.services import notification_service, story_extras_service
 from app.services.privacy_service import blocked_user_ids, muted_user_ids, is_blocked, is_close_friend
 
 
@@ -281,55 +280,17 @@ def _notify_story_owner(
     notif_type: models.NotificationType,
     message: str,
     story_id: int,
+    **push,
 ) -> None:
-
     """
-    Best-effort notification + push to story owner.
-    No-op if actor == owner.
+    Best-effort notification (list, live socket and push) about a story.
+    No-op if actor == owner. `push`: push_body / push_title / push_data.
     """
-
-    if actor.id == owner_id:
-        return
-    # Respect the recipient's notification settings (Stories toggle plus the
-    # per-type toggle), same rule as notification_service.notify_user.
-    from app.services.notification_service import get_preferences, notification_allowed
-    prefs = get_preferences(db, owner_id)
-    if not notification_allowed(prefs, notif_type, "story"):
-        return
-
-    db.add(
-        models.Notification(
-            user_id=owner_id,
-            actor_id=actor.id,
-            type=notif_type,
-            message=message,
-            target_type="story",
-            target_id=story_id,
-        )
+    data = {"story_id": story_id, **push.pop("push_data", {})}
+    notification_service.notify_user_sync(
+        db, user_id=owner_id, actor=actor, notif_type=notif_type, message=message[:500],
+        target_type="story", target_id=story_id, push_type="story", push_data=data, **push,
     )
-
-    db.commit()
-
-    tokens = (
-        db.query(models.DeviceToken.token)
-        .filter(
-            models.DeviceToken.user_id == owner_id
-        )
-        .all()
-    )
-
-    token_list = [t[0] for t in tokens] if (prefs is None or prefs.push_enabled) else []
-
-    if token_list:
-        send_push(
-            token_list,
-            title=actor.username,
-            body=message,
-            data={
-                "type": "story",
-                "story_id": str(story_id),
-            },
-        )
 
 
 # -------------------------------------------------------------------
@@ -603,9 +564,12 @@ def create_story(
     db.commit()
     db.refresh(story)
 
-    for mentioned_id in parsed_mention_ids:
-        mentioned_user = db.query(models.User).filter(models.User.id == mentioned_id).first()
-        if mentioned_user is not None:
+    # Only people who were really added: attach_mentions drops repeats and
+    # users whose settings don't allow this author to mention them.
+    for (mentioned_id,) in db.query(models.StoryMention.user_id).filter(
+        models.StoryMention.story_id == story.id
+    ).all():
+        if not is_blocked(db, current_user.id, mentioned_id):
             _notify_story_owner(
                 db,
                 owner_id=mentioned_id,
@@ -613,20 +577,20 @@ def create_story(
                 notif_type=models.NotificationType.mention,
                 message=f"{current_user.username} mentioned you in their story",
                 story_id=story.id,
+                push_data={"event": "story_mention"},
             )
             # Also place a story card in the mentioned user's DM inbox.
-            # Respect blocks: a story mention must not bypass chat privacy.
-            if not is_blocked(db, current_user.id, mentioned_id):
-                conversation = _get_or_create_direct_conversation(
-                    db, current_user.id, mentioned_id
-                )
-                db.add(models.Message(
-                    conversation_id=conversation.id,
-                    sender_id=current_user.id,
-                    content=f"mentioned you in their story",
-                    shared_story_id=story.id,
-                ))
-                db.commit()
+            conversation = _get_or_create_direct_conversation(
+                db, current_user.id, mentioned_id
+            )
+            db.add(models.Message(
+                conversation_id=conversation.id,
+                sender_id=current_user.id,
+                content=f"mentioned you in their story",
+                shared_story_id=story.id,
+            ))
+            db.commit()
+    notification_service.queue_new_story(db, story)
 
     # Load relationships before serialization
     story = (
@@ -1193,6 +1157,7 @@ def publish_story_draft(
     db.delete(draft)
     db.commit()
     db.refresh(story)
+    notification_service.queue_new_story(db, story)
 
     story = _active_story_query(db).filter(models.Story.id == story.id).first()
     return _to_story_out(story, current_user.id)
@@ -1241,6 +1206,7 @@ def reshare_story(
     db.add(story)
     db.commit()
     db.refresh(story)
+    notification_service.queue_new_story(db, story)
     story = _active_story_query(db).filter(models.Story.id == story.id).first()
     return _to_story_out(story, current_user.id)
 
@@ -1530,6 +1496,8 @@ def react_to_story(
         .first()
     )
 
+    same_again = existing is not None and existing.emoji == payload.emoji
+
     if existing is not None:
 
         existing.emoji = payload.emoji
@@ -1547,18 +1515,19 @@ def react_to_story(
     db.commit()
     db.refresh(story)
 
-    _notify_story_owner(
-        db,
-        owner_id=story.user_id,
-        actor=current_user,
-        notif_type=models.NotificationType.like,
-        message=(
-            f"{current_user.username} "
-            f"reacted {payload.emoji} "
-            f"to your story"
-        ),
-        story_id=story.id,
-    )
+    if not same_again:      # a repeated tap isn't news
+        _notify_story_owner(
+            db,
+            owner_id=story.user_id,
+            actor=current_user,
+            notif_type=models.NotificationType.like,
+            message=(
+                f"{current_user.username} "
+                f"reacted {payload.emoji} "
+                f"to your story"
+            ),
+            story_id=story.id,
+        )
 
     return _to_story_out(
         story,
@@ -1744,18 +1713,24 @@ def reply_to_story(
         else payload.content[:77] + "..."
     )
 
-    _notify_story_owner(
-        db,
-        owner_id=story.user_id,
-        actor=current_user,
-        notif_type=models.NotificationType.message,
-        message=(
-            f"{current_user.username} "
-            f"replied to your story: "
-            f"{preview}"
-        ),
-        story_id=story.id,
-    )
+    # The reply is a chat message, so the owner's settings for this chat (mute,
+    # restrict, hidden previews, chat lock) apply as for any other message.
+    from app.routers.chat_routes import _notification_plan
+    text = f"{current_user.username} replied to your story: {preview}"
+    plan = _notification_plan(db, story.user_id, conversation.id, current_user, message, preview)
+    if plan is not None:
+        shows_preview = plan["push_body"] == preview
+        _notify_story_owner(
+            db,
+            owner_id=story.user_id,
+            actor=current_user,
+            notif_type=models.NotificationType.message,
+            message=text,
+            story_id=story.id,
+            push_title=plan.get("push_title"),
+            push_body=text if shows_preview else plan["push_body"],
+            push_data={**plan["push_data"], "event": "story_reply"},
+        )
 
     return message
 

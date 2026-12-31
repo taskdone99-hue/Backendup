@@ -449,7 +449,18 @@ def refresh_token(payload: schemas.RefreshTokenRequest, db: Session = Depends(ge
 def logout(payload: schemas.LogoutRequest, db: Session = Depends(get_db)):
     record = get_valid_refresh_token(db, payload.refresh_token)
     if record is not None:
+        user_id = record.user_id
         revoke_refresh_token(db, record)
+        # Logged out on the last device: none of them may show pushes any more.
+        # (Other sessions still open: the app removes its own token with
+        # DELETE /api/notifications/device-token.)
+        still_open = db.query(models.RefreshToken.id).filter(
+            models.RefreshToken.user_id == user_id, models.RefreshToken.revoked.is_(False),
+            models.RefreshToken.expires_at > datetime.now(timezone.utc),
+        ).first()
+        if still_open is None:
+            db.query(models.DeviceToken).filter(models.DeviceToken.user_id == user_id).delete(synchronize_session=False)
+            db.commit()
     # Always respond success — logout is idempotent and shouldn't leak whether
     # the token existed.
     return schemas.MessageResponse(message="Logged out successfully")

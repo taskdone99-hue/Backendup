@@ -30,6 +30,19 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def claim_pending(db: Session, row, new_status) -> bool:
+    """Move an invitation / offer out of `pending` with one conditional UPDATE
+    (not committed). Of two answers at the same moment only one gets True, so
+    nobody is notified or paid twice."""
+    Model, pending = type(row), type(row.status).pending
+    changed = db.query(Model).filter(Model.id == row.id, Model.status == pending).update(
+        {"status": new_status, "responded_at": _now()}, synchronize_session=False)
+    if not changed:
+        db.rollback()
+    db.refresh(row)
+    return bool(changed)
+
+
 def _assert_can_reach_partner(db: Session, requester: models.User, partner: models.User) -> None:
     """Who you're allowed to propose a collaboration to.
 
@@ -172,6 +185,11 @@ async def create_request(
                 detail="You can only propose a collaboration on a reel you own",
             )
 
+    # Two invitations at the same moment: the second waits here, then sees the
+    # first. (The commit starts a new transaction, so it can.)
+    db.commit()
+    db.query(models.User.id).filter(
+        models.User.id == min(requester_id, partner_user_id)).with_for_update().first()
     _assert_not_duplicate(
         db, requester_id=requester_id, partner_id=partner_user_id, reel_id=reel_id
     )
@@ -265,11 +283,9 @@ async def accept_request(
     current_user_id = responder.id
     if request.partner_id != current_user_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the invited partner can accept this request")
-    if request.status != models.CollaborationStatus.pending:
+    if not claim_pending(db, request, models.CollaborationStatus.accepted):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Request is already {request.status.value}")
 
-    request.status = models.CollaborationStatus.accepted
-    request.responded_at = _now()
 
     # Side effect 1: if this proposal referenced a reel, tag the partner as
     # a ReelCollaborator on it — reusing the existing table instead of a
@@ -321,11 +337,9 @@ async def reject_request(
     current_user_id = responder.id
     if request.partner_id != current_user_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the invited partner can reject this request")
-    if request.status != models.CollaborationStatus.pending:
+    if not claim_pending(db, request, models.CollaborationStatus.rejected):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Request is already {request.status.value}")
 
-    request.status = models.CollaborationStatus.rejected
-    request.responded_at = _now()
     db.commit()
     db.refresh(request)
 
@@ -349,11 +363,9 @@ async def cancel_request(
     current_user_id = canceller.id
     if request.requester_id != current_user_id:
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Only the requester can cancel this request")
-    if request.status != models.CollaborationStatus.pending:
+    if not claim_pending(db, request, models.CollaborationStatus.cancelled):
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=f"Request is already {request.status.value}")
 
-    request.status = models.CollaborationStatus.cancelled
-    request.responded_at = _now()
     db.commit()
     db.refresh(request)
 
