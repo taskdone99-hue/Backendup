@@ -186,7 +186,7 @@ def _reels(db, q, since, sort, page, limit, viewer_id):
     query = query.options(selectinload(R.user), selectinload(R.audio))
     rows = _page(query.order_by(*order, R.id.desc()), page, limit).all()
     items = [schemas.ExploreReelOut(
-        id=r.id, video_uid=r.video_uid, thumbnail_url=r.thumbnail_url, video_url=r.video_url, caption=r.caption,
+        id=r.id, reel_uid=r.video_uid, thumbnail_url=r.thumbnail_url, video_url=r.video_url, caption=r.caption,
         title=r.title, hashtags=_str_list(r.hashtags), location_name=r.location_name, language=r.language,
         audio=schemas.ExploreAudioOut(id=r.audio.id, title=r.audio.title, artist=r.audio.artist) if r.audio else None,
         is_remix=r.remixed_from_id is not None,

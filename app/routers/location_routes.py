@@ -340,7 +340,7 @@ def get_location_reels(
         "offset": offset,
         "items": [
             {
-                "video_uid": reel.video_uid,
+                "reel_uid": reel.video_uid,
                 "user_id": reel.user_id,
                 "location_id": reel.location_id,
                 "visibility": reel.visibility,

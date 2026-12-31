@@ -388,7 +388,7 @@ def test_smoke():
     r = check("GET /api/reels/feed (excludes private non-followed accounts)", client.get(
         "/api/reels/feed", headers=h3
     ), 200)
-    reel_uids_in_feed = {item["video_uid"] for item in r.json()["items"]}
+    reel_uids_in_feed = {item["reel_uid"] for item in r.json()["items"]}
     assert priv_reel.video_uid not in reel_uids_in_feed, "private reel leaked into global reels feed"
 
     r = check("GET /api/posts/explore (excludes private non-followed accounts)", client.get(

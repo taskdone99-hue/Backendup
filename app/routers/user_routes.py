@@ -449,7 +449,7 @@ def get_user_posts(
     return schemas.PaginatedPostDetailResponse(total=total, limit=limit, offset=offset, items=items)
 
 
-@router.get("/api/users/{user_id}/reels", response_model=schemas.PaginatedUserReelResponse)
+@router.get("/api/users/{user_id}/reels", response_model=schemas.PaginatedReelFeedResponse)
 def get_user_reels(
     user_id: int,
     limit: int = Query(20, ge=1, le=100),
@@ -461,7 +461,7 @@ def get_user_reels(
     viewer_id = current_user.id if current_user else None
     _require_content_visible(db, target, viewer_id)
 
-    from app.routers.content_routes import _to_reel_detail
+    from app.routers.content_routes import to_reel_feed_item
 
     # Own reels plus any reel where this user is a credited collaborator
     # (from an accepted creator-collaboration request or a direct
@@ -482,20 +482,12 @@ def get_user_reels(
     reels = (
         query.order_by(models.Reel.created_at.desc()).offset(offset).limit(limit).all()
     )
-    items = []
-    for r in reels:
-        detail = _to_reel_detail(db, r, viewer_id)
-        # This list returns the reel's UID as `reel_uid` (same value), not
-        # `video_uid`. Built from the detail's own (already validated)
-        # values: a dump-and-revalidate round trip fails on nested objects
-        # that hide fields when serialized (e.g. audio.created_at).
-        fields = {k: getattr(detail, k) for k in type(detail).model_fields}
-        items.append(schemas.UserReelOut.model_construct(**fields, reel_uid=detail.video_uid))
-    return schemas.PaginatedUserReelResponse(total=total, limit=limit, offset=offset, items=items)
+    items = [to_reel_feed_item(db, r, viewer_id) for r in reels]
+    return schemas.PaginatedReelFeedResponse(total=total, limit=limit, offset=offset, items=items)
 
 
 @router.get(
-    "/api/users/{user_id}/saved/reels", response_model=schemas.PaginatedReelDetailResponse
+    "/api/users/{user_id}/saved/reels", response_model=schemas.PaginatedReelFeedResponse
 )
 def get_saved_reels(
     user_id: int,
@@ -516,7 +508,7 @@ def get_saved_reels(
             detail="You can only view your own saved reels",
         )
 
-    from app.routers.content_routes import _to_reel_detail
+    from app.routers.content_routes import to_reel_feed_item
 
     query = (
         db.query(models.Reel, models.SavedItem.created_at)
@@ -531,8 +523,8 @@ def get_saved_reels(
     total = query.count()
     rows = query.order_by(models.SavedItem.created_at.desc()).offset(offset).limit(limit).all()
 
-    items = [_to_reel_detail(db, reel, current_user.id) for reel, _saved_at in rows]
-    return schemas.PaginatedReelDetailResponse(total=total, limit=limit, offset=offset, items=items)
+    items = [to_reel_feed_item(db, reel, current_user.id) for reel, _saved_at in rows]
+    return schemas.PaginatedReelFeedResponse(total=total, limit=limit, offset=offset, items=items)
 
 
 @router.get("/api/users/{user_id}/saved", response_model=schemas.PaginatedSavedResponse)

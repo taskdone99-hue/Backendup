@@ -236,7 +236,7 @@ def _to_saved_item_out(
     orphaned SavedItem row) — caller filters those out."""
     # Imported here (not at module scope) to avoid a circular import with
     # content_routes, which itself imports from this module's siblings.
-    from app.routers.content_routes import _to_post_detail, _to_reel_detail
+    from app.routers.content_routes import _to_post_detail, to_reel_feed_item
 
     if item.target_type == models.SavedItemType.video:
         return _to_saved_video_out(db, item.target_id, item.created_at, viewer_id)
@@ -257,7 +257,7 @@ def _to_saved_item_out(
         if reel is None or not viewer_can_view(db, reel, viewer_id):
             return None
         out.target_id = reel.video_uid
-        out.reel = _to_reel_detail(db, reel, viewer_id)
+        out.reel = to_reel_feed_item(db, reel, viewer_id)
         out.preview = _reel_preview(db, reel, viewer_id)
     elif item.target_type == models.SavedItemType.audio:
         audio = db.query(models.Audio).filter(models.Audio.id == item.target_id).first()

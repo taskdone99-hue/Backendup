@@ -1,0 +1,1047 @@
+{
+ "info": {
+  "name": "Backendup Reels feeds",
+  "description": "Every list of reels must name them by `reel_uid`. Set the access token and ids of a **test** account in the variables. The account needs a saved reel, a tagged reel and a remix, otherwise \"Has reels to check\" fails.",
+  "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+ },
+ "item": [
+  {
+   "name": "Feed",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/reels/feed?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "reels",
+      "feed"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [
+    {
+     "name": "Example (test data)",
+     "originalRequest": {
+      "method": "GET",
+      "header": [
+       {
+        "key": "Accept",
+        "value": "application/json"
+       }
+      ],
+      "url": {
+       "raw": "{{base_url}}/api/reels/feed?limit=20&offset=0",
+       "host": [
+        "{{base_url}}"
+       ],
+       "path": [
+        "api",
+        "reels",
+        "feed"
+       ],
+       "query": [
+        {
+         "key": "limit",
+         "value": "20"
+        },
+        {
+         "key": "offset",
+         "value": "0"
+        }
+       ]
+      },
+      "auth": {
+       "type": "bearer",
+       "bearer": [
+        {
+         "key": "token",
+         "value": "{{access_token}}",
+         "type": "string"
+        }
+       ]
+      }
+     },
+     "status": "OK",
+     "code": 200,
+     "_postman_previewlanguage": "json",
+     "header": [
+      {
+       "key": "Content-Type",
+       "value": "application/json"
+      }
+     ],
+     "cookie": [],
+     "body": "{\n  \"total\": 2,\n  \"limit\": 20,\n  \"offset\": 0,\n  \"items\": [\n    {\n      \"reel_uid\": \"40810f22-bedb-4dc8-b19f-d37cf4b73aff\",\n      \"upload_status\": \"PUBLISHED\",\n      \"upload_progress\": 100,\n      \"user_id\": 2,\n      \"caption\": \"Goa remix\",\n      \"video_url\": \"/static/reels/r_0bc36e58179b42e5a1bdcf1abbf92ea8.mp4\",\n      \"thumbnail_url\": \"/static/thumbnails/9d29ec65de5d4d0c81dadd959c6828fb.jpg\",\n      \"created_at\": \"2026-12-31T07:36:22Z\",\n      \"editor_state\": null,\n      \"source\": \"gallery\",\n      \"title\": \"Goa remix\",\n      \"hashtags\": [],\n      \"remixed_from_uid\": \"2b5dfcd9-d6ca-42e3-bfbc-58b3dcc88490\",\n      \"remix_of\": {\n        \"title\": \"Goa sunset\",\n        \"caption\": \"Goa sunset #goa\",\n        \"thumbnail_url\": \"/static/thumbnails/2c028cba0b8a4009b9d0acf4ad1217b7.jpg\",\n        \"user\": {\n          \"id\": 1,\n          \"username\": \"test_owner\",\n          \"full_name\": \"Test Owner\",\n          \"avatar_url\": null,\n          \"is_following\": false,\n          \"is_followed_by\": false\n        },\n        \"reel_uid\": \"2b5dfcd9-d6ca-42e3-bfbc-58b3dcc88490\"\n      },\n      \"user\": {\n        \"id\": 2,\n        \"username\": \"test_remixer\",\n        \"full_name\": \"Test Remixer\",\n        \"avatar_url\": null,\n        \"is_following\": false,\n        \"is_followed_by\": false\n      },\n      \"likes_count\": 1,\n      \"comments_count\": 0,\n      \"share_count\": 0,\n      \"share_count_hidden\": false,\n      \"saved_count\": 0,\n      \"save_count_hidden\": false,\n      \"is_liked\": true,\n      \"like_id\": 2,\n      \"is_saved\": true,\n      \"location_name\": null,\n      \"location_latitude\": null,\n      \"location_longitude\": null,\n      \"location\": null,\n      \"collaborators\": [],\n      \"tags_count\": 1,\n      \"tags\": [\n        {\n          \"id\": 1,\n          \"username\": \"test_owner\",\n          \"full_name\": \"Test Owner\",\n          \"avatar_url\": null,\n          \"is_following\": false,\n          \"is_followed_by\": false\n        }\n      ],\n      \"audio\": {\n        \"id\": 1,\n        \"title\": \"Goa sunset\",\n        \"artist\": null,\n        \"audio_url\": \"/static/audio_original/f567e1b2ffb3403382aab85c8605c0dd.m4a\",\n        \"audio_source\": \"original\"\n      },\n      \"audio_source\": \"original\",\n      \"language\": null,\n      \"ai_generated\": false,\n      \"comments_enabled\": true,\n      \"hide_like_count\": false,\n      \"hide_comments\": false,\n      \"audience\": \"everyone\",\n      \"age_restriction\": null,\n      \"remixing_enabled\": true,\n      \"remix_speed\": 1.0,\n      \"remix_filter\": \"natural\",\n      \"audio_start_seconds\": 0.0,\n      \"remix_seconds\": 4.0,\n      \"remix_max_duration_seconds\": 4,\n      \"plays_count\": null,\n      \"is_original_audio\": false,\n      \"downloads_enabled\": true,\n      \"visibility\": \"public\",\n      \"schedule_enabled\": false,\n      \"scheduled_at\": null,\n      \"like_count_hidden\": false,\n      \"comments_hidden\": false\n    },\n    {\n      \"reel_uid\": \"2b5dfcd9-d6ca-42e3-bfbc-58b3dcc88490\",\n      \"upload_status\": \"PUBLISHED\",\n      \"upload_progress\": 100,\n      \"user_id\": 1,\n      \"caption\": \"Goa sunset #goa\",\n      \"video_url\": \"/static/reels/f6b4ccea8c42463a8cb4c176e3896c22.mp4\",\n      \"thumbnail_url\": \"/static/thumbnails/2c028cba0b8a4009b9d0acf4ad1217b7.jpg\",\n      \"created_at\": \"2026-12-31T07:36:21Z\",\n      \"editor_state\": null,\n      \"source\": \"gallery\",\n      \"title\": \"Goa sunset\",\n      \"hashtags\": [],\n      \"remixed_from_uid\": null,\n      \"remix_of\": null,\n      \"user\": {\n        \"id\": 1,\n        \"username\": \"test_owner\",\n        \"full_name\": \"Test Owner\",\n        \"avatar_url\": null,\n        \"is_following\": false,\n        \"is_followed_by\": false\n      },\n      \"likes_count\": 1,\n      \"comments_count\": 0,\n      \"share_count\": 0,\n      \"share_count_hidden\": false,\n      \"saved_count\": 0,\n      \"save_count_hidden\": false,\n      \"is_liked\": true,\n      \"like_id\": 1,\n      \"is_saved\": true,\n      \"location_name\": \"Goa\",\n      \"location_latitude\": 15.29,\n      \"location_longitude\": 74.12,\n      \"location\": {\n        \"id\": 1,\n        \"name\": \"Goa\",\n        \"address\": null,\n        \"city\": null,\n        \"state\": null,\n        \"country\": null,\n        \"latitude\": 15.29,\n        \"longitude\": 74.12,\n        \"place_id\": \"test-goa\"\n      },\n      \"collaborators\": [],\n      \"tags_count\": 0,\n      \"tags\": [],\n      \"audio\": {\n        \"id\": 1,\n        \"title\": \"Goa sunset\",\n        \"artist\": null,\n        \"audio_url\": \"/static/audio_original/f567e1b2ffb3403382aab85c8605c0dd.m4a\",\n        \"audio_source\": \"original\"\n      },\n      \"audio_source\": \"original\",\n      \"language\": null,\n      \"ai_generated\": false,\n      \"comments_enabled\": true,\n      \"hide_like_count\": false,\n      \"hide_comments\": false,\n      \"audience\": \"everyone\",\n      \"age_restriction\": null,\n      \"remixing_enabled\": true,\n      \"remix_speed\": null,\n      \"remix_filter\": null,\n      \"audio_start_seconds\": null,\n      \"remix_seconds\": null,\n      \"remix_max_duration_seconds\": null,\n      \"plays_count\": null,\n      \"is_original_audio\": false,\n      \"downloads_enabled\": true,\n      \"visibility\": \"public\",\n      \"schedule_enabled\": false,\n      \"scheduled_at\": null,\n      \"like_count_hidden\": false,\n      \"comments_hidden\": false\n    }\n  ]\n}"
+    }
+   ],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));",
+       "if (reels.length) pm.environment.set(\"reel_uid\", reels[reels.length - 1].reel_uid);"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Feed without login",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/reels/feed?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "reels",
+      "feed"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "noauth"
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "The feed's reel_uid opens the reel",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/reels/uid/{{reel_uid}}",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "reels",
+      "uid",
+      "{{reel_uid}}"
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Feed: bad limit",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/reels/feed?limit=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "reels",
+      "feed"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 400\", () => pm.response.to.have.status(400));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Home",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/reels/home?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "reels",
+      "home"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Trending",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/reels/trending?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "reels",
+      "trending"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Remixes of a reel",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/reels/uid/{{original_reel_uid}}/remixes?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "reels",
+      "uid",
+      "{{original_reel_uid}}",
+      "remixes"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Remixes of a reel (old address)",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/videos/uid/{{original_reel_uid}}/remixes?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "videos",
+      "uid",
+      "{{original_reel_uid}}",
+      "remixes"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Reels with a sound",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/audio/{{audio_id}}/reels?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "audio",
+      "{{audio_id}}",
+      "reels"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "A user's reels",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/users/{{user_id}}/reels?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "users",
+      "{{user_id}}",
+      "reels"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Saved reels",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/users/{{user_id}}/saved/reels?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "users",
+      "{{user_id}}",
+      "saved",
+      "reels"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Everything saved",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/saved?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "saved"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items.filter(i => i.reel).map(i => i.reel));",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Tagged",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/users/{{user_id}}/tagged?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "users",
+      "{{user_id}}",
+      "tagged"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items.filter(i => i.reel).map(i => i.reel));",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Explore search",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/explore/search?query={{search}}",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "explore",
+      "search"
+     ],
+     "query": [
+      {
+       "key": "query",
+       "value": "{{search}}"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().reels.items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Reels at a location",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/locations/{{location_id}}/reels?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "locations",
+      "{{location_id}}",
+      "reels"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const UID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;",
+       "const reels = (pm.response.json().items);",
+       "pm.test(\"Has reels to check\", () => pm.expect(reels.length).to.be.above(0));",
+       "pm.test(\"Every reel has reel_uid\", () => reels.forEach(r => pm.expect(r.reel_uid).to.match(UID)));",
+       "pm.test(\"No video_uid in a reel, not even in remix_of\", () => reels.forEach(r => pm.expect(JSON.stringify(r)).to.not.include('\"video_uid\"')));",
+       "pm.test(\"No numeric reel id\", () => reels.forEach(r => pm.expect(r).to.not.have.any.keys(\"id\", \"reel_id\", \"remixed_from_id\")));"
+      ]
+     }
+    }
+   ]
+  },
+  {
+   "name": "Long videos keep video_uid",
+   "request": {
+    "method": "GET",
+    "header": [
+     {
+      "key": "Accept",
+      "value": "application/json"
+     }
+    ],
+    "url": {
+     "raw": "{{base_url}}/api/videos/feed?limit=20&offset=0",
+     "host": [
+      "{{base_url}}"
+     ],
+     "path": [
+      "api",
+      "videos",
+      "feed"
+     ],
+     "query": [
+      {
+       "key": "limit",
+       "value": "20"
+      },
+      {
+       "key": "offset",
+       "value": "0"
+      }
+     ]
+    },
+    "auth": {
+     "type": "bearer",
+     "bearer": [
+      {
+       "key": "token",
+       "value": "{{access_token}}",
+       "type": "string"
+      }
+     ]
+    }
+   },
+   "response": [],
+   "event": [
+    {
+     "listen": "test",
+     "script": {
+      "type": "text/javascript",
+      "exec": [
+       "pm.test(\"Status is 200\", () => pm.response.to.have.status(200));",
+       "const v = pm.response.json().items;",
+       "pm.test(\"Every video has video_uid, not reel_uid\", () => { pm.expect(v.length).to.be.above(0); v.forEach(x => { pm.expect(x.video_uid).to.be.a(\"string\"); pm.expect(x).to.not.have.property(\"reel_uid\"); }); });"
+      ]
+     }
+    }
+   ]
+  }
+ ],
+ "variable": [
+  {
+   "key": "base_url",
+   "value": "http://localhost:8000",
+   "type": "string"
+  },
+  {
+   "key": "access_token",
+   "value": "",
+   "type": "string"
+  },
+  {
+   "key": "user_id",
+   "value": "",
+   "type": "string"
+  },
+  {
+   "key": "original_reel_uid",
+   "value": "",
+   "type": "string"
+  },
+  {
+   "key": "audio_id",
+   "value": "",
+   "type": "string"
+  },
+  {
+   "key": "location_id",
+   "value": "",
+   "type": "string"
+  },
+  {
+   "key": "search",
+   "value": "",
+   "type": "string"
+  }
+ ]
+}

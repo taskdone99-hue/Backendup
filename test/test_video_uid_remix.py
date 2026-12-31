@@ -146,5 +146,5 @@ def test_reel_remix_complete_flow_real_media(client, db, make_user, monkeypatch,
     assert db.get(models.Audio, sound.id).duration_seconds              # track length filled in
 
     listed = client.get(f"/api/reels/uid/{original.video_uid}/remixes").json()
-    assert [i["video_uid"] for i in listed["items"]] == [body["video_uid"]]
+    assert [i["reel_uid"] for i in listed["items"]] == [body["video_uid"]]
     assert client.get(f"/api/audio/{sound.id}/reels").json()["total"] == 2

@@ -43,7 +43,7 @@ def test_audio_details_and_reels_using_it(client, db, make_user, make_reel):
 
     using = client.get(f"/api/audio/{audio.id}/reels")
     assert using.status_code == 200, using.text
-    ids = [r["video_uid"] for r in using.json()["items"]]
+    ids = [r["reel_uid"] for r in using.json()["items"]]
     assert reel.video_uid in ids
 
 
@@ -88,7 +88,7 @@ def test_remix_backfills_audio_and_lists_under_remixes(client, db, make_user, ma
 
     remixes = client.get(f"/api/reels/uid/{original.video_uid}/remixes")
     assert remixes.status_code == 200, remixes.text
-    ids = [r["video_uid"] for r in remixes.json()["items"]]
+    ids = [r["reel_uid"] for r in remixes.json()["items"]]
     assert remix_body["video_uid"] in ids
 
 

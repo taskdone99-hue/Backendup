@@ -238,7 +238,7 @@ def test_remix_grid_original_first_then_by_plays(client, make_user, original, db
     client.login(make_user("browser"))
     body = client.get(f"/api/audio/{audio_id}/reels", params={"sort": "popular", "include_original": "true"}).json()
     assert body["total"] == 5
-    ids = [i["video_uid"] for i in body["items"]]
+    ids = [i["reel_uid"] for i in body["items"]]
     assert ids == [r.video_uid for r in (original, remixes[1], remixes[3], remixes[0], remixes[2])]
     first = body["items"][0]
     assert first["is_original_audio"] is True and first["plays_count"] == 1
@@ -250,11 +250,11 @@ def test_remix_grid_original_first_then_by_plays(client, make_user, original, db
                     params={"sort": "popular", "include_original": "true", "limit": 2}).json()
     p2 = client.get(f"/api/audio/{audio_id}/reels",
                     params={"sort": "popular", "include_original": "true", "limit": 2, "offset": 2}).json()
-    assert [i["video_uid"] for i in p1["items"] + p2["items"]] == ids[:4]
+    assert [i["reel_uid"] for i in p1["items"] + p2["items"]] == ids[:4]
 
     # default call is unchanged: newest first, no original pinning
     plain = client.get(f"/api/audio/{audio_id}/reels").json()
-    assert plain["total"] == 5 and plain["items"][0]["video_uid"] == remixes[-1].video_uid
+    assert plain["total"] == 5 and plain["items"][0]["reel_uid"] == remixes[-1].video_uid
     assert client.get(f"/api/audio/{audio_id}/reels", params={"sort": "views"}).status_code == 400
 
 
@@ -352,7 +352,7 @@ def test_existing_rows_with_a_layout_are_kept_but_not_returned(client, make_user
     db.commit()
     audio_id = db.get(models.Reel, original.id).audio_id
     items = client.get(f"/api/audio/{audio_id}/reels").json()["items"]
-    item = next(i for i in items if i["video_uid"] == legacy.video_uid)
+    item = next(i for i in items if i["reel_uid"] == legacy.video_uid)
     assert "remix_layout" not in item
     assert db.get(models.Reel, legacy.id).remix_layout == "side_by_side"
 
