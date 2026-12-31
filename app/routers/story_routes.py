@@ -531,6 +531,7 @@ def create_story(
         file,
         "stories",
         allow_video=True,
+        playable=True,
     )
 
     # ---------------------------------------------------------------
@@ -988,7 +989,7 @@ def create_story_draft(
         location_place_id=location_place_id,
     )
 
-    url, kind = save_upload_file(file, "stories", allow_video=True)
+    url, kind = save_upload_file(file, "stories", allow_video=True, playable=True)
 
     draft = models.StoryDraft(
         user_id=current_user.id,
@@ -1092,7 +1093,7 @@ def update_story_draft(
     old_media_url = None
     new_media_url = None
     if file is not None and file.filename:
-        new_media_url, kind = save_upload_file(file, "stories", allow_video=True)
+        new_media_url, kind = save_upload_file(file, "stories", allow_video=True, playable=True)
         old_media_url = draft.media_url
         draft.media_url = new_media_url
         draft.media_type = models.MediaType.video if kind == "video" else models.MediaType.image

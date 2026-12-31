@@ -430,12 +430,12 @@ def test_account_search_without_text_never_orders_by_a_number(db, make_user, mon
 
 @pytest.mark.parametrize("value, code, body", [
     ("bytes=0-3", 206, b"0123"), ("bytes=6-", 206, b"6789"), ("bytes=-2", 206, b"89"), ("bytes=8-99", 206, b"89"),
-    ("bytes=10-", 416, b""), ("bytes=5-2", 200, b"0123456789"), ("bytes=0-1,4-5", 200, b"0123456789"), ("junk", 200, b"0123456789"),
+    ("bytes=10-", 416, b""), ("bytes=5-2", 416, b""), ("bytes=0-1,4-5", 200, b"0123456789"), ("junk", 200, b"0123456789"),
 ])
 def test_static_media_supports_ranges(tmp_path, value, code, body):
-    from app.range_static import RangeStaticFiles
+    from app.main import MediaFiles
     (tmp_path / "v.mp4").write_bytes(b"0123456789")
-    r = TestClient(RangeStaticFiles(directory=tmp_path)).get("/v.mp4", headers={"Range": value})
+    r = TestClient(MediaFiles(directory=tmp_path)).get("/v.mp4", headers={"Range": value})
     assert (r.status_code, r.content) == (code, body)
     assert r.headers["accept-ranges"] == "bytes" and int(r.headers["content-length"]) == len(body)
     if code == 206:
@@ -443,8 +443,8 @@ def test_static_media_supports_ranges(tmp_path, value, code, body):
 
 
 def test_app_serves_static_files_with_ranges():
-    from app.range_static import RangeStaticFiles
-    assert any(isinstance(getattr(route, "app", None), RangeStaticFiles) for route in app.routes)
+    from app.main import MediaFiles
+    assert any(isinstance(getattr(route, "app", None), MediaFiles) for route in app.routes)
 
 
 # ---------------------------------------------------------------- brand offers

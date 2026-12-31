@@ -112,7 +112,7 @@ async def send_gallery(
     try:
         for f in files:
             saved.append(await run_in_threadpool(
-                lambda f=f: save_upload_file(f, "chat_media", allow_video=True, verify_image_content=True)))
+                lambda f=f: save_upload_file(f, "chat_media", allow_video=True, verify_image_content=True, playable=True)))
     except HTTPException:
         for url, _ in saved:
             delete_media_file(url)

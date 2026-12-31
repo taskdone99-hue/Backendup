@@ -1306,3 +1306,260 @@ def test_wrong_audio_in_a_background_upload_is_refused_at_once(client, me, space
         r = _start(client, kind, files, m)
         assert r.status_code == 400 and text in r.json()["message"], (text, r.text)
     assert db.query(models.UploadSession).count() == 0
+
+
+# ---------------------------------------------------------------- 31 Dec: "Unable to play video" on Home after posting
+
+import json as _json  # noqa: E402
+
+
+def _phone_file(path: Path, w: int, h: int, *codec: str, seconds: float = 2) -> Path:
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi", "-i", f"testsrc2=size={w}x{h}:rate=30:duration={seconds}",
+                    "-f", "lavfi", "-i", f"sine=duration={seconds}", *codec, "-c:a", "aac", "-shortest", str(path)],
+                   check=True, capture_output=True)
+    return path
+
+
+def _index_to_end(src: Path, out: Path) -> Path:
+    """Phone cameras write the index (moov) after the video data."""
+    data, at, boxes = src.read_bytes(), 0, []
+    while at < len(data):
+        size = int.from_bytes(data[at:at + 4], "big")
+        boxes.append((data[at + 4:at + 8], data[at:at + size]))
+        at += size
+    moov = bytearray(dict(boxes)[b"moov"])
+    pos, length = moov.find(b"stco"), len(moov)
+    while pos > 0:
+        for k in range(int.from_bytes(moov[pos + 8:pos + 12], "big")):
+            o = pos + 12 + 4 * k
+            moov[o:o + 4] = (int.from_bytes(moov[o:o + 4], "big") - length).to_bytes(4, "big")
+        pos = moov.find(b"stco", pos + 4)
+    out.write_bytes(b"".join(d for name, d in boxes if name != b"moov") + bytes(moov))
+    return out
+
+
+@pytest.fixture(scope="module")
+def phone(tmp_path_factory):
+    """What phones really send: HEVC 10-bit HDR (iPhone), HEVC (Android), 4K, index at the end."""
+    d = tmp_path_factory.mktemp("phone")
+    hevc = ("-c:v", "libx265", "-preset", "ultrafast", "-x265-params", "log-level=error", "-tag:v", "hvc1")
+    hdr = (*hevc, "-pix_fmt", "yuv420p10le", "-color_primaries", "bt2020", "-color_trc", "arib-std-b67", "-colorspace", "bt2020nc")
+    h264 = ("-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-movflags", "+faststart")
+    fine = _phone_file(d / "fine.mp4", 180, 320, *h264)
+    return {
+        "hdr": _phone_file(d / "hdr.mov", 180, 320, *hdr),
+        "hevc": _phone_file(d / "hevc.mp4", 180, 320, *hevc, "-pix_fmt", "yuv420p"),
+        "wide_hdr": _phone_file(d / "wide.mov", 320, 180, *hdr),
+        "wide_4k": _phone_file(d / "wide4k.mp4", 3840, 2160, *h264, seconds=0.5),
+        "fine": fine,
+        "index_end": _index_to_end(fine, d / "index_end.mp4"),
+    }
+
+
+def _up(path: Path):
+    return (path.name, path.read_bytes(), "video/quicktime" if path.suffix == ".mov" else "video/mp4")
+
+
+def _assert_phones_play(url: str, root: Path, size: tuple[int, int] | None = None):
+    path = _file(url, root)
+    assert media_service.playback_problem(url) is None
+    streams = _json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_streams", "-of", "json", str(path)],
+                                         capture_output=True, text=True, check=True).stdout)["streams"]
+    video = next(s for s in streams if s["codec_type"] == "video")
+    assert (video["codec_name"], video["pix_fmt"]) == ("h264", "yuv420p")
+    assert [s["codec_name"] for s in streams if s["codec_type"] == "audio"] == ["aac"]
+    data = path.read_bytes()
+    assert data.find(b"moov") < data.find(b"mdat")
+    if size:
+        assert (video["width"], video["height"]) == size
+    assert not list(path.parent.glob(".playable-*"))        # nothing left behind
+
+
+def _home(client, kind):
+    return {i["video_uid"]: i for i in client.get(f"/api/{kind}s/home").json()["items"]}
+
+
+@pytest.mark.parametrize("name", ["hdr", "hevc", "index_end", "fine"])
+@pytest.mark.parametrize("path", ["/api/reels", "/api/reel-tools/upload"])
+def test_posted_reel_plays_from_home(client, make_user, media_root, phone, name, path):
+    client.login(make_user("pl_reel"))
+    r = client.post(path, files={"file": _up(phone[name])}, data={"title": "t"})
+    assert r.status_code == 201, r.text
+    item = _home(client, "reel")[r.json()["video_uid"]]
+    assert item["video_url"].endswith(".mp4") and _file(item["thumbnail_url"], media_root).is_file()
+    _assert_phones_play(item["video_url"], media_root, (180, 320))
+    if name == "fine":      # not touched: no quality loss, no extra waiting
+        assert _file(item["video_url"], media_root).read_bytes() == phone["fine"].read_bytes()
+
+
+@pytest.mark.parametrize("name, size", [("wide_hdr", (320, 180)), ("wide_4k", (1920, 1080))])
+def test_posted_long_video_plays_from_home(client, make_user, media_root, phone, name, size, monkeypatch):
+    from app.routers import long_video_routes
+    monkeypatch.setattr(long_video_routes, "STATIC_ROOT", media_root)
+    client.login(make_user("pl_vid"))
+    r = client.post("/api/videos", files={"file": _up(phone[name])}, data={"title": "t"})
+    assert r.status_code == 201, r.text
+    item = _home(client, "video")[r.json()["video_uid"]]
+    _assert_phones_play(item["video_url"], media_root, size)
+    assert (item["width"], item["height"], item["mime_type"], item["orientation"]) == (*size, "video/mp4", "horizontal")
+    assert item["file_size"] == _file(item["video_url"], media_root).stat().st_size
+
+
+@pytest.mark.parametrize("kind, name", [("reel", "hdr"), ("video", "wide_hdr")])
+def test_background_upload_is_in_home_only_when_it_plays(client, make_user, media_root, phone, run_jobs, kind, name):
+    client.login(make_user("pl_async"))
+    r = client.post(f"/api/{kind}s", files={"file": _up(phone[name])}, data={"title": "t"}, headers=ASYNC)
+    assert r.status_code == 202, r.text
+    first = r.json()[kind]
+    assert first["upload_status"] == "PROCESSING" and first["video_uid"] not in _home(client, kind)
+    run_jobs()
+    item = _home(client, kind)[first["video_uid"]]
+    assert item["upload_status"] == "PUBLISHED"
+    assert item["video_url"] == first["video_url"]      # the app may keep the first URL
+    _assert_phones_play(item["video_url"], media_root)
+
+
+@pytest.mark.parametrize("kind, name", [("reel", "hdr"), ("video", "wide_hdr")])
+@pytest.mark.parametrize("headers", [{}, ASYNC])
+def test_draft_upload_complete_publish_plays_from_home(client, make_user, media_root, phone, run_jobs, kind, name, headers):
+    client.login(make_user("pl_life"))
+    uid = client.post(f"/api/{kind}s/initiate", data={"title": "t"}).json()
+    uid = uid.get("video_uid") or uid["reel_uid"]
+    assert uid not in _home(client, kind)               # a draft without a file was shown to its owner
+    assert client.put(f"/api/{kind}s/{uid}/upload", files={"file": _up(phone[name])}, headers=headers).status_code in (200, 202)
+    assert uid not in _home(client, kind)
+    if headers:
+        assert client.post(f"/api/{kind}s/{uid}/complete").status_code == 409       # still processing
+        run_jobs()
+    assert client.post(f"/api/{kind}s/{uid}/publish").status_code == 409            # not READY yet
+    done = client.post(f"/api/{kind}s/{uid}/complete").json()
+    assert done["upload_status"] == "READY"
+    _assert_phones_play(done["video_url"], media_root)                              # READY means it plays
+    assert uid not in _home(client, kind)
+    assert client.post(f"/api/{kind}s/{uid}/publish").json()["upload_status"] == "PUBLISHED"
+    _assert_phones_play(_home(client, kind)[uid]["video_url"], media_root)
+    if kind == "video":
+        assert uid in {i["video_uid"] for i in client.get("/api/videos/mine").json()["items"]}
+
+
+def test_complete_refuses_when_the_file_is_gone(client, db, make_user, media_root, phone):
+    client.login(make_user("pl_gone"))
+    uid = client.post("/api/reels/initiate", data={"title": "t"}).json()
+    uid = uid.get("video_uid") or uid["reel_uid"]
+    url = client.put(f"/api/reels/{uid}/upload", files={"file": _up(phone["fine"])}).json()["video_url"]
+    _file(url, media_root).unlink()
+    r = client.post(f"/api/reels/{uid}/complete")
+    assert r.status_code == 409 and "missing" in r.json()["message"]
+
+
+@pytest.mark.parametrize("name", ["hdr", "index_end"])
+def test_video_in_a_post_plays_from_home(client, make_user, media_root, phone, name):
+    client.login(make_user("pl_post"))
+    r = client.post("/api/posts", files={"file": _up(phone[name])}, data={"caption": "t"})
+    assert r.status_code == 201, r.text
+    item = client.get("/api/posts/feed").json()["items"][0]
+    assert item["id"] == r.json()["id"] and item["media"][0]["media_type"] == "video"
+    _assert_phones_play(item["media"][0]["media_url"], media_root)
+    assert _file(item["media"][0]["thumbnail_url"], media_root).is_file()
+
+
+def test_story_video_plays(client, make_user, media_root, phone):
+    client.login(make_user("pl_story"))
+    r = client.post("/api/stories", files={"file": _up(phone["hdr"])})
+    assert r.status_code == 201, r.text
+    _assert_phones_play(r.json()["media_url"], media_root)
+
+
+@pytest.mark.parametrize("path, form", [("/api/reels", {"title": "t"}), ("/api/posts", {"caption": "t"})])
+def test_cut_off_upload_is_refused_and_not_published(client, db, make_user, media_root, phone, path, form):
+    client.login(make_user("pl_cut"))
+    data = phone["index_end"].read_bytes()
+    r = client.post(path, files={"file": ("v.mp4", data[:len(data) // 2], "video/mp4")}, data=form)
+    assert r.status_code == 400 and "incomplete" in r.json()["message"]
+    assert db.query(models.Reel).count() == 0 and db.query(models.Post).count() == 0
+    assert not [p for p in media_root.rglob("*") if p.is_file()]
+
+
+def test_a_video_that_cannot_be_converted_is_never_published(client, db, make_user, media_root, phone, run_jobs, monkeypatch):
+    def broken(*a, **k):
+        raise RuntimeError("ffmpeg could not convert the video")
+    monkeypatch.setattr(media_service, "compress_video", broken)
+    client.login(make_user("pl_fail"))
+    assert client.post("/api/reels", files={"file": _up(phone["hdr"])}, data={"title": "t"}).status_code == 422
+    assert client.post("/api/posts", files={"file": _up(phone["hdr"])}, data={"caption": "t"}).status_code == 422
+    r = client.post("/api/reels", files={"file": _up(phone["hdr"])}, data={"title": "t"}, headers=ASYNC)
+    run_jobs()
+    assert client.get(f"/api/media/jobs/{r.json()['upload_id']}").json()["status"] == "failed"
+    assert _home(client, "reel") == {} and client.get("/api/posts/feed").json()["items"] == []
+
+
+def test_check_and_fix_videos_published_before(client, db, make_user, media_root, phone, tmp_path, monkeypatch):
+    from app import media_worker
+    monkeypatch.setattr(media_worker, "ORIGINALS", tmp_path / "originals")
+    owner = make_user("pl_old")
+    for folder in ("reels", "videos", "posts"):
+        (media_root / folder).mkdir()
+    for folder, name in (("reels", "hdr"), ("reels", "fine"), ("videos", "wide_hdr"), ("posts", "hevc")):
+        (media_root / folder / phone[name].name).write_bytes(phone[name].read_bytes())
+    old = models.Reel(user_id=owner.id, video_uid="old", title="t", video_url="/static/reels/hdr.mov")
+    db.add_all([old, models.Reel(user_id=owner.id, video_uid="fine", title="t", video_url="/static/reels/fine.mp4"),
+                models.Reel(user_id=owner.id, video_uid="gone", title="t", video_url="/static/reels/gone.mp4"),
+                models.Video(user_id=owner.id, video_uid="wide", title="t", video_url="/static/videos/wide.mov",
+                             mime_type="video/quicktime", file_size=1)])
+    post = models.Post(user_id=owner.id, media_url="/static/posts/hevc.mp4", media_type=models.MediaType.video)
+    db.add(post); db.flush()
+    db.add(models.PostMedia(post_id=post.id, media_url=post.media_url, media_type=models.MediaType.video, position=0))
+    db.commit()
+
+    found = media_worker.check_videos(db)                                   # only looks
+    assert (found["checked"], found["ok"], found["fixed"]) == (5, 1, 0)
+    assert {(k, i) for k, i, _ in found["problems"]} == {("reel", "old"), ("reel", "gone"), ("video", "wide"), ("post", post.id)}
+    assert (media_root / "reels/hdr.mov").read_bytes() == phone["hdr"].read_bytes()
+
+    fixed = media_worker.check_videos(db, fix=True)
+    assert fixed["fixed"] == 3 and [p[:2] for p in fixed["problems"]] == [("reel", "gone")]
+    db.expire_all()
+    assert old.video_url == "/static/reels/hdr.mov"                         # same URL, file now plays
+    assert media_service.playback_problem(old.video_url) is None
+    assert (tmp_path / "originals/hdr.mov").read_bytes() == phone["hdr"].read_bytes()
+    assert media_worker.check_videos(db, fix=True)["fixed"] == 0
+
+
+@pytest.fixture()
+def served():
+    """The real /static app on a folder with one file."""
+    import tempfile
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from app.main import MediaFiles
+    with tempfile.TemporaryDirectory() as folder:
+        body = bytes(range(256)) * 4
+        Path(folder, "v.mp4").write_bytes(body)
+        site = FastAPI()
+        site.mount("/static", MediaFiles(directory=folder))
+        yield TestClient(site), body
+
+
+@pytest.mark.parametrize("wanted, status, part, content_range", [
+    ("bytes=0-1", 206, slice(0, 2), "bytes 0-1/1024"), ("bytes=100-", 206, slice(100, None), "bytes 100-1023/1024"),
+    ("bytes=-10", 206, slice(-10, None), "bytes 1014-1023/1024"), ("bytes=1000-9999", 206, slice(1000, None), "bytes 1000-1023/1024"),
+    ("bytes=1024-", 416, slice(0, 0), "bytes */1024"), ("bytes=5-2", 416, slice(0, 0), "bytes */1024"),
+    ("bytes=0-1,4-5", 200, slice(None), None), ("bytes=-", 200, slice(None), None), (None, 200, slice(None), None)])
+def test_static_files_answer_range_requests(served, wanted, status, part, content_range):
+    site, body = served
+    r = site.get("/static/v.mp4", headers={"Range": wanted} if wanted else {})
+    assert (r.status_code, r.content, r.headers.get("content-range")) == (status, body[part], content_range)
+    assert r.headers["accept-ranges"] == "bytes"
+    if status == 206:
+        assert int(r.headers["content-length"]) == len(r.content) and r.headers["content-type"] == "video/mp4"
+
+
+def test_static_range_head_if_range_missing_and_not_modified(served):
+    site, body = served
+    r = site.head("/static/v.mp4", headers={"Range": "bytes=0-9"})
+    assert (r.status_code, r.headers["content-length"], r.content) == (206, "10", b"")
+    etag = site.get("/static/v.mp4").headers["etag"]
+    assert site.get("/static/v.mp4", headers={"Range": "bytes=0-9", "If-Range": etag}).status_code == 206
+    assert site.get("/static/v.mp4", headers={"Range": "bytes=0-9", "If-Range": '"old"'}).content == body
+    assert site.get("/static/v.mp4", headers={"If-None-Match": etag}).status_code == 304
+    assert site.get("/static/none.mp4", headers={"Range": "bytes=0-9"}).status_code == 404

@@ -83,7 +83,7 @@ def fake_media(monkeypatch):
 
     Media.saved, Media.deleted = [], []
 
-    def _save(file, subfolder, *, allow_video=False, allow_audio=False):
+    def _save(file, subfolder, *, allow_video=False, allow_audio=False, **_):
         kind = "video" if (file.content_type or "").startswith("video/") else "image"
         url = f"/static/{subfolder}/fake-{len(Media.saved) + 1}.{'mp4' if kind == 'video' else 'jpg'}"
         Media.saved.append(url)

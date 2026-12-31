@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func
+from sqlalchemy import and_, func
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from app import models
@@ -49,8 +49,10 @@ def _owned(db: Session, video_id: int, user):
 
 
 def _public_clause(user_id: int):
-    # Public AND published for everyone else; owners also see their drafts.
-    return visible_videos_clause(user_id)
+    # Feeds are played as they are shown, so the owner's own uploads appear
+    # only once there is a finished file (they are all in GET /api/videos/mine).
+    return and_(visible_videos_clause(user_id), models.Video.video_url.isnot(None), models.Video.video_url != "",
+                models.Video.upload_status == "PUBLISHED")
 
 
 def _visible_or_404(video, user, db):
