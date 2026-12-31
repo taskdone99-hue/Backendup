@@ -8,7 +8,7 @@ chat).
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from sqlalchemy.orm import Session
 
-from app.database import get_db
+from app.database import get_db, retry_on_conflict
 from app import models, schemas
 from app.auth import get_current_user
 
@@ -25,6 +25,7 @@ def _get_target_user_or_404(db: Session, user_id: int) -> models.User:
 # ---- block ----
 
 @router.post("/block/{user_id}", response_model=schemas.BlockActionResponse)
+@retry_on_conflict
 def block_user(
     user_id: int,
     db: Session = Depends(get_db),
@@ -98,6 +99,7 @@ def get_blocked_users(
 # ---- restrict ----
 
 @router.post("/restrict/{user_id}", response_model=schemas.RestrictActionResponse)
+@retry_on_conflict
 def restrict_user(
     user_id: int,
     db: Session = Depends(get_db),
@@ -187,6 +189,7 @@ def get_restricted_users(
 # ---- mute (posts / stories) ----
 
 @router.post("/mute/{user_id}", response_model=schemas.MuteActionResponse)
+@retry_on_conflict
 def mute_user(
     user_id: int,
     payload: schemas.MuteRequest,
@@ -258,6 +261,7 @@ def get_muted_users(
 # ---- close friends ----
 
 @router.post("/close-friends/{user_id}", response_model=schemas.CloseFriendActionResponse)
+@retry_on_conflict
 def add_close_friend(
     user_id: int,
     db: Session = Depends(get_db),

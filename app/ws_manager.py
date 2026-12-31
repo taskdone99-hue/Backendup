@@ -17,6 +17,16 @@ from fastapi import WebSocket
 logger = logging.getLogger(__name__)
 
 
+async def receive_object(websocket: WebSocket) -> dict | None:
+    """Next client message, or None when it isn't a JSON object (a bad
+    message must not end the connection)."""
+    try:
+        data = await websocket.receive_json()
+    except (ValueError, KeyError):  # not JSON / a binary frame
+        return None
+    return data if isinstance(data, dict) else None
+
+
 class ConnectionManager:
     def __init__(self):
         self._connections: dict[int, list[WebSocket]] = {}

@@ -1,3 +1,4 @@
+import logging
 import os
 import re
 
@@ -9,12 +10,14 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.requests import HTTPConnection
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.exc import DataError
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app.database import Base, engine
 from app.schema_sync import sync_schema
 from app.services.engagement import check_public_id
+from app.services.media_service import RawStorageNotConfigured
 from app.routers import (
     explore_routes,
     auth_routes,
@@ -73,6 +76,7 @@ from app.routers import (
     video_quality_routes,
     comment_automation_routes,
     media_job_routes,
+    upload_routes,
 )
 
 # Creates tables if they don't exist yet (fine for dev; use Alembic migrations in production).
@@ -127,8 +131,21 @@ async def _require_uid_paths(connection: HTTPConnection) -> None:
                 raise HTTPException(status_code=422, detail=str(exc))
 
 
+_MAX_PAGING = 10**15
+
+
+async def _check_paging(connection: HTTPConnection) -> None:
+    """An absurd offset / page overflows MySQL's BIGINT and ended in a 500."""
+    for name in ("offset", "page", "members_page"):
+        value = connection.query_params.get(name, "")
+        if value.isdecimal() and int(value[:40]) > _MAX_PAGING:
+            raise HTTPException(status_code=400, detail=f"{name} is too large")
+
+
 app = FastAPI(title="Phone OTP Auth API", openapi_tags=_INSIGHTS_TAGS,
-              dependencies=[Depends(_require_uid_paths)])
+              dependencies=[Depends(_require_uid_paths), Depends(_check_paging)])
+
+logger = logging.getLogger(__name__)
 
 
 @app.on_event("startup")
@@ -245,6 +262,21 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
         content={"message": clean_msg(first["msg"])},
     )
 
+@app.exception_handler(RawStorageNotConfigured)
+async def raw_storage_handler(request: Request, exc: RawStorageNotConfigured):
+    logger.error("Background uploads: storage is not configured (%s)", exc)
+    return JSONResponse(status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        content={"message": "Upload storage is not configured"})
+
+
+@app.exception_handler(DataError)
+async def data_error_handler(request: Request, exc: DataError):
+    """MySQL refused a value (text longer than its column, number out of
+    range). That is a wrong request, not a server error."""
+    logger.warning("%s %s: %s", request.method, request.url.path, type(exc.orig).__name__)
+    return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST, content={"message": "A value is too long or out of range"})
+
+
 @app.exception_handler(StarletteHTTPException)
 async def http_exception_handler(request: Request, exc: StarletteHTTPException):
     """
@@ -307,6 +339,7 @@ app.include_router(call_feature_routes.router)
 app.include_router(reel_insights_routes.router)
 app.include_router(story_routes.router)
 app.include_router(media_job_routes.router)  # upload processing status + chunked uploads
+app.include_router(upload_routes.router)  # /api/uploads: background uploads
 app.include_router(video_quality_routes.router)  # /qualities before generic reel/video routes
 app.include_router(audio_routes.content_audio_router)  # /api/reels|videos/uid/{uid}/audio
 app.include_router(content_routes.router)

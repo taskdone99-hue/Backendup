@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from fastapi import APIRouter, Depends, Query
-from sqlalchemy import String, case, cast, func, literal, or_, select
+from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
 from app import models, schemas
@@ -114,12 +114,12 @@ def _accounts(db, q, sort, page, limit, viewer_id, sort_basis):
     else:
         if sort == "most_liked":
             sort_basis["accounts"] = "followers"  # accounts aren't liked; most followed first
-        relevance = literal(0)
-        if q:
+        if q:  # nothing to rank by otherwise (and MySQL reads ORDER BY 0 as a column number)
             ql = q.lower()
             relevance = case((func.lower(U.username) == ql, 0),
                              (func.lower(U.username).like(f"{_pattern(ql)[1:]}", escape="\\"), 1), else_=2)
-        query = query.order_by(relevance.asc(), _n(followers).desc(), U.id.asc())
+            query = query.order_by(relevance.asc())
+        query = query.order_by(_n(followers).desc(), U.id.asc())
     rows = _page(query, page, limit).all()
     users = [u for u, _ in rows]
     ids = [u.id for u in users]

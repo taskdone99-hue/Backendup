@@ -4,11 +4,11 @@ from fastapi import (
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
-from app.database import SessionLocal, get_db
+from app.database import SessionLocal, get_db, retry_on_conflict
 from app import models, schemas
 from app.services import notification_service, push_service
 from app.auth import get_current_user, get_user_from_raw_token
-from app.ws_manager import notification_manager
+from app.ws_manager import notification_manager, receive_object
 
 router = APIRouter(prefix="/api/notifications", tags=["notifications"])
 
@@ -229,11 +229,15 @@ async def notifications_websocket(websocket: WebSocket, token: str = Query(...))
             .filter(models.Notification.user_id == user_id, models.Notification.is_read.is_(False))
             .count()
         )
+        db.close()  # give the connection back: a socket can stay open for hours
         await websocket.send_json({"type": "connected", "unread_count": unread_count})
 
         try:
             while True:
-                data = await websocket.receive_json()
+                data = await receive_object(websocket)
+                if data is None:
+                    await websocket.send_json({"type": "error", "detail": "Messages must be JSON objects"})
+                    continue
                 if data.get("type") == "ping":
                     await websocket.send_json({"type": "pong"})
                 else:
@@ -268,6 +272,7 @@ def _get_or_create_preferences(db: Session, user_id: int) -> models.Notification
 
 
 @router.get("/preferences", response_model=schemas.NotificationPreferencesOut)
+@retry_on_conflict
 def get_notification_preferences(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
@@ -278,6 +283,7 @@ def get_notification_preferences(
 
 
 @router.put("/preferences", response_model=schemas.NotificationPreferencesOut)
+@retry_on_conflict
 def update_notification_preferences(
     payload: schemas.NotificationPreferencesUpdate,
     db: Session = Depends(get_db),

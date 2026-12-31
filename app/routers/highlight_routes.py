@@ -12,7 +12,8 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app import models, schemas
-from app.auth import get_current_user
+from app.auth import get_current_user, get_current_user_optional
+from app.services import story_extras_service
 
 router = APIRouter(tags=["highlights"])
 
@@ -26,6 +27,13 @@ def _get_highlight_or_404(db: Session, highlight_id: int) -> models.Highlight:
     if highlight is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Highlight not found")
     return highlight
+
+
+def _require_visible(db: Session, owner: models.User | None, viewer: models.User | None) -> None:
+    """Same rule as the owner's posts: blocked -> 404, private and not followed -> 403."""
+    from app.routers.content_routes import _require_author_visible
+    if owner is not None:
+        _require_author_visible(db, owner, viewer.id if viewer else None)
 
 
 def _require_owner(highlight: models.Highlight, current_user: models.User) -> None:
@@ -101,6 +109,7 @@ def create_highlight(
             )
         )
 
+    db.flush()  # autoflush is off: without it highlight.items is still empty
     if highlight.cover_url is None and highlight.items:
         highlight.cover_url = highlight.items[0].media_url
 
@@ -110,7 +119,9 @@ def create_highlight(
 
 
 @router.get("/api/users/{user_id}/highlights", response_model=schemas.HighlightsListResponse)
-def get_user_highlights(user_id: int, db: Session = Depends(get_db)):
+def get_user_highlights(user_id: int, db: Session = Depends(get_db),
+                        current_user: models.User | None = Depends(get_current_user_optional)):
+    _require_visible(db, db.get(models.User, user_id), current_user)
     highlights = (
         db.query(models.Highlight)
         .filter(models.Highlight.user_id == user_id)
@@ -121,8 +132,10 @@ def get_user_highlights(user_id: int, db: Session = Depends(get_db)):
 
 
 @router.get("/api/highlights/{highlight_id}", response_model=schemas.HighlightDetailOut)
-def get_highlight(highlight_id: int, db: Session = Depends(get_db)):
+def get_highlight(highlight_id: int, db: Session = Depends(get_db),
+                  current_user: models.User | None = Depends(get_current_user_optional)):
     highlight = _get_highlight_or_404(db, highlight_id)
+    _require_visible(db, db.get(models.User, highlight.user_id), current_user)
     return _to_highlight_detail(highlight)
 
 
@@ -137,6 +150,8 @@ def update_highlight(
     _require_owner(highlight, current_user)
 
     updates = payload.model_dump(exclude_unset=True)
+    if "title" in updates and updates["title"] is None:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="Title can't be empty")
     for field, value in updates.items():
         setattr(highlight, field, value)
 
@@ -154,8 +169,10 @@ def delete_highlight(
     highlight = _get_highlight_or_404(db, highlight_id)
     _require_owner(highlight, current_user)
 
+    media_urls = [item.media_url for item in highlight.items]
     db.delete(highlight)
     db.commit()
+    story_extras_service.delete_unused_story_media(db, media_urls)
     return schemas.MessageResponse(message="Highlight deleted")
 
 
@@ -214,6 +231,8 @@ def remove_highlight_item(
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Highlight item not found")
 
+    media_url = item.media_url
     db.delete(item)
     db.commit()
+    story_extras_service.delete_unused_story_media(db, [media_url])
     return schemas.MessageResponse(message="Removed from highlight")

@@ -405,7 +405,7 @@ def _lifecycle(client, data: bytes, ctype="video/mp4", headers=None):
     return uid, r
 
 
-def test_reel_upload_longer_than_5_seconds(client, db, make_user, long_clips, media_root):
+def test_reel_upload_longer_than_5_seconds(client, db, make_user, long_clips, media_root, tmp_path):
     client.login(make_user("long"))
     uid, r = _lifecycle(client, long_clips["12s"])
     assert r.status_code == 200, r.text
@@ -414,7 +414,13 @@ def test_reel_upload_longer_than_5_seconds(client, db, make_user, long_clips, me
     assert body["thumbnail_url"] and _file(body["thumbnail_url"], media_root).stat().st_size > 0
     reel = db.query(models.Reel).filter_by(video_uid=uid).one()
     assert abs(reel.duration_seconds - 12) < 0.3
-    assert _file(reel.video_url, media_root).read_bytes() == long_clips["12s"]      # stored byte-for-byte
+    # Only re-packed so phones can start it at once: the picture and sound are untouched.
+    sent, stored = tmp_path / "sent.mp4", _file(reel.video_url, media_root)
+    sent.write_bytes(long_clips["12s"])
+    streams = [subprocess.run(["ffmpeg", "-v", "error", "-i", str(p), "-map", "0", "-c", "copy", "-f", "streamhash", "-"],
+                              capture_output=True, check=True).stdout for p in (sent, stored)]
+    assert streams[0] and streams[0] == streams[1]
+    assert media_service.playback_problem(reel.video_url) is None
     assert client.post(f"/api/reels/{uid}/complete").json()["upload_status"] == "READY"
     assert client.post(f"/api/reels/{uid}/publish").json()["upload_status"] == "PUBLISHED"
     assert client.get(f"/api/reels/uid/{uid}").status_code == 200

@@ -1,8 +1,10 @@
+import functools
 import os
 from datetime import datetime, timezone
 
 from dotenv import load_dotenv
 from sqlalchemy import DateTime, create_engine, event
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import sessionmaker, declarative_base
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -91,3 +93,22 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+def retry_on_conflict(route):
+    """For "look for the row, else insert it" routes. A double tap sends two
+    requests at once: both find nothing, both insert, and the second hits the
+    unique key (or a MySQL deadlock, 1213). Run that one again: it now finds
+    the row (a few times, as many taps can deadlock again). Use it only on
+    sync routes that do nothing else before their commit."""
+    @functools.wraps(route)
+    def wrapper(*args, db, **kwargs):
+        for attempts_left in (3, 2, 1, 0):
+            try:
+                return route(*args, db=db, **kwargs)
+            except (IntegrityError, OperationalError) as exc:
+                deadlock = (getattr(exc.orig, "args", None) or [None])[0] == 1213
+                if not attempts_left or (isinstance(exc, OperationalError) and not deadlock):
+                    raise
+                db.rollback()
+    return wrapper

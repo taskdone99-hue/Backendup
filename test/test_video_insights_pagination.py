@@ -32,7 +32,7 @@ def test_video_audience_viewers_paginates_distinct_accounts(client, db, make_use
     db.commit()
 
     client.login(owner)
-    url = f"/api/videos/{video.id}/audience/viewers"
+    url = f"/api/videos/uid/{video.video_uid}/audience/viewers"
     pages = [client.get(url, params={"limit": 1, "offset": i}) for i in range(3)]
     assert all(response.status_code == 200 for response in pages)
     bodies = [response.json() for response in pages]

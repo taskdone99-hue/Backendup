@@ -53,6 +53,7 @@ def create_order(
 
     return schemas.CreateOrderResponse(
         order_id=order.provider_order_id,
+        payment_order_id=order.id,
         amount=order.amount,
         currency=order.currency,
         provider=order.provider,

@@ -8,6 +8,16 @@ from sqlalchemy.orm import Session
 from app import models
 
 
+def delete_unused_story_media(db: Session, media_urls: list[str | None]) -> None:
+    """Delete the files of removed stories, except those another story (a
+    reshare or a draft) or a highlight still shows. Call after the commit."""
+    from app.services.media_service import delete_media_file
+    for url in {u for u in media_urls if u}:
+        if not any(db.query(m.id).filter(m.media_url == url).first()
+                   for m in (models.Story, models.StoryDraft, models.HighlightItem)):
+            delete_media_file(url)
+
+
 def attach_mentions(db: Session, story: models.Story, mentioned_user_ids: list[int]) -> None:
     """De-duplicates and skips self-mentions; doesn't validate the ids
     exist (bad ids are silently dropped by the FK... no — SQLite/MySQL

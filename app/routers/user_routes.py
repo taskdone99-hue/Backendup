@@ -10,6 +10,7 @@ from app.auth import get_current_user, get_current_user_optional
 from app.services import engagement
 from app.services.media_service import delete_media_file, save_upload_file
 from app.services.notification_service import notify_user
+from app.services.privacy_service import is_blocked
 from app.routers.content_routes import _to_post_detail
 from app.services.video_settings_service import visible_reels_clause
 
@@ -45,8 +46,11 @@ def _require_content_visible(db: Session, target: models.User, viewer_id: int | 
     everyone, including anonymous viewers. Private accounts are only
     visible to the owner themselves or to users who already follow them
     (follows are effective immediately in this app — see models.Follow).
-    Anyone else, including anonymous viewers, gets a 403.
+    Anyone else, including anonymous viewers, gets a 403. A block in either
+    direction hides the lists completely (404).
     """
+    if viewer_id is not None and viewer_id != target.id and is_blocked(db, viewer_id, target.id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if not target.is_private:
         return
     if viewer_id is not None and (
@@ -233,6 +237,10 @@ def get_user_profile(
     current_user: models.User | None = Depends(get_current_user_optional),
 ):
     user = _get_user_or_404(db, user_id)
+    if current_user is not None and db.query(models.UserBlock.id).filter_by(
+            blocker_id=user_id, blocked_id=current_user.id).first() is not None:
+        # Only this way round: whoever blocked someone can still open the profile to unblock.
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User not found")
     if current_user is not None and current_user.id != user_id:
         # Deduplicate repeated profile refreshes within a 24-hour window.
         since = datetime.now(timezone.utc) - timedelta(hours=24)
@@ -586,6 +594,8 @@ async def follow_user(
             status_code=status.HTTP_400_BAD_REQUEST, detail="You can't follow yourself"
         )
     target = _get_user_or_404(db, user_id)
+    if is_blocked(db, current_user.id, target.id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="You can't follow this user")
 
     existing = (
         db.query(models.Follow)

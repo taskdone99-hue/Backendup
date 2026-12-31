@@ -59,6 +59,9 @@ def subscribe_to_plan(
                 detail="Payment for this order hasn't been confirmed yet",
             )
 
+        if order.plan_id != plan.id:
+            raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail="This payment is for a different plan")
+
     now = datetime.now(timezone.utc)
     period_end = now + _PERIOD_BY_INTERVAL.get(plan.interval, timedelta(days=30))
 
@@ -70,6 +73,14 @@ def subscribe_to_plan(
     if membership is None:
         membership = models.UserMembership(user_id=current_user.id)
         db.add(membership)
+
+    elif payload.payment_order_id is not None and membership.payment_order_id == payload.payment_order_id:
+        # One payment buys one period: sending it again changes nothing.
+        end = membership.current_period_end
+        if membership.status != models.MembershipStatus.active or (
+                end is not None and (end if end.tzinfo else end.replace(tzinfo=timezone.utc)) < now):
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail="This payment was already used")
+        return schemas.SubscribeResponse(message="Subscribed successfully", membership=membership)
 
     membership.plan_id = plan.id
     membership.status = models.MembershipStatus.active

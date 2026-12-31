@@ -233,9 +233,9 @@ def test_video_link_opens_the_video_page(client, make_named_user, make_user, mak
     owner = make_named_user("vlogger", full_name="Asha Rao")
     video = make_video(owner)
     client.login(make_user("viewer"))
-    r = client.get(f"/api/share/videos/{video.id}/link")
+    r = client.get(f"/api/share/videos/uid/{video.video_uid}/link")
     assert r.status_code == 200, r.text
-    assert r.json() == {"video_id": video.id, "video_uid": video.video_uid, "url": f"{BASE}/v/{video.id}"}
+    assert r.json() == {"video_uid": video.video_uid, "url": f"{BASE}/v/{video.video_uid}"}
     page = client.get(r.json()["url"].replace(BASE, ""))
     assert page.status_code == 200
     assert 'property="og:type" content="video.other"' in page.text
@@ -247,19 +247,19 @@ def test_video_link_opens_the_video_page(client, make_named_user, make_user, mak
 def test_video_link_auth_permissions_and_invalid_ids(client, db, make_user, make_video, follow):
     owner, viewer, blocked = make_user("v_owner"), make_user("v_viewer"), make_user("v_blocked")
     video = make_video(owner)
-    path = f"/api/share/videos/{video.id}/link"
+    path = f"/api/share/videos/uid/{video.video_uid}/link"
     client.login(None)
     assert client.get(path).status_code == 401                      # long-video APIs need a token
     client.login(viewer)
-    assert client.get("/api/share/videos/999999/link").status_code == 404
-    assert client.get("/api/share/videos/abc/link").status_code in (400, 422)
+    assert client.get("/api/share/videos/uid/0f0f0f0f-0000-4000-8000-000000000000/link").status_code == 404
+    assert client.get("/api/share/videos/uid/12/link").status_code in (400, 422)
     # drafts and private videos: owner only
     for kw in ({"status": "PENDING"}, {"visibility": "private"}):
         hidden = make_video(owner, **kw)
         client.login(viewer)
-        assert client.get(f"/api/share/videos/{hidden.id}/link").status_code == 404
+        assert client.get(f"/api/share/videos/uid/{hidden.video_uid}/link").status_code == 404
         client.login(owner)
-        assert client.get(f"/api/share/videos/{hidden.id}/link").status_code == 200
+        assert client.get(f"/api/share/videos/uid/{hidden.video_uid}/link").status_code == 200
     # sharing switched off: everyone but the owner
     db.get(models.Video, video.id).allow_sharing = False
     db.commit()
@@ -279,10 +279,10 @@ def test_video_link_auth_permissions_and_invalid_ids(client, db, make_user, make
     private = make_user("v_private", is_private=True)
     pv = make_video(private)
     client.login(viewer)
-    r = client.get(f"/api/share/videos/{pv.id}/link")
+    r = client.get(f"/api/share/videos/uid/{pv.video_uid}/link")
     assert r.status_code == 403 and r.json()["message"] == "This account is private"
     follow(viewer, private)
-    assert client.get(f"/api/share/videos/{pv.id}/link").status_code == 200
+    assert client.get(f"/api/share/videos/uid/{pv.video_uid}/link").status_code == 200
 
 
 def test_video_page_never_shows_hidden_videos(client, make_named_user, make_video):
@@ -290,12 +290,12 @@ def test_video_page_never_shows_hidden_videos(client, make_named_user, make_vide
     assert client.get("/v/999999").status_code == 404
     for video in (make_video(owner, status="PENDING", title="draft cut"),
                   make_video(owner, visibility="private", title="private cut")):
-        page = client.get(f"/v/{video.id}")
+        page = client.get(f"/v/{video.video_uid}")
         assert page.status_code == 200
         assert video.title not in page.text and "og:video" not in page.text and "v.mp4" not in page.text
     private = make_named_user("v_page_private", is_private=True, full_name="Secret Person")
     pv = make_video(private, title="secret cut")
-    page = client.get(f"/v/{pv.id}").text
+    page = client.get(f"/v/{pv.video_uid}").text
     for leaked in ("secret cut", "Secret Person", "v_page_private", "og:video"):
         assert leaked not in page
 
@@ -304,6 +304,6 @@ def test_existing_internal_video_share_still_works(client, db, make_user, make_v
     owner, sender, to = make_user("is_owner"), make_user("is_sender"), make_user("is_to")
     video = make_video(owner)
     client.login(sender)
-    r = client.post("/api/share/internal", json={"content_type": "video", "content_id": video.id, "recipient_ids": [to.id]})
+    r = client.post("/api/share/internal", json={"content_type": "video", "content_uid": video.video_uid, "recipient_ids": [to.id]})
     assert r.status_code == 201 and len(r.json()["shares"]) == 1, r.text
     assert db.query(models.Share).filter_by(content_type=models.ShareContentType.video, content_id=video.id).count() == 1

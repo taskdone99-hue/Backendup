@@ -1,4 +1,5 @@
 import os
+import uuid
 os.environ["SECRET_KEY"] = "test-secret-key-for-smoke-test"
 os.environ["DB_HOST"] = "localhost"
 os.environ["DB_NAME"] = "test"
@@ -62,7 +63,7 @@ def test_smoke():
     # u2 follows u1 (so u2 sees u1's stories in feed)
     db.add(models.Follow(follower_id=u2.id, following_id=u1.id))
 
-    reel = models.Reel(user_id=u1.id, caption="test reel", video_url="/static/reel1.mp4")
+    reel = models.Reel(user_id=u1.id, video_uid=str(uuid.uuid4()), caption="test reel", video_url="/static/reel1.mp4")
     post = models.Post(user_id=u1.id, caption="test post", media_url="/static/post1.jpg", media_type=models.MediaType.image)
     db.add_all([reel, post])
     db.commit()
@@ -135,14 +136,14 @@ def test_smoke():
 
     # 8. Create reel comment (u2)
     r = check("POST /api/reels/{id}/comments", client.post(
-        f"/api/reels/{reel.id}/comments", headers=h2, json={"content": "cool reel!"}
+        f"/api/reels/uid/{reel.video_uid}/comments", headers=h2, json={"content": "cool reel!"}
     ), 201)
     reel_comment = r.json()
     assert reel_comment["user"]["username"] == "rahul"
     print("  reel comment.user:", reel_comment["user"])
 
     # 9. GET reel comments
-    r = check("GET /api/reels/{id}/comments", client.get(f"/api/reels/{reel.id}/comments", headers=h1), 200)
+    r = check("GET /api/reels/{id}/comments", client.get(f"/api/reels/uid/{reel.video_uid}/comments", headers=h1), 200)
     assert r.json()["items"][0]["user"]["username"] == "rahul"
     assert r.json()["items"][0]["replies_count"] == 0
     assert r.json()["items"][0]["is_liked"] == False
@@ -169,8 +170,8 @@ def test_smoke():
     assert r.json()["items"][0]["avatar_url"] == "/static/avatars/rahul.png"
 
     # 13. GET reel likes list (like the reel first)
-    client.post("/api/likes", headers=h2, json={"target_type": "reel", "target_id": reel.id})
-    r = check("GET /api/reels/{id}/likes", client.get(f"/api/reels/{reel.id}/likes", headers=h1), 200)
+    client.post("/api/likes", headers=h2, json={"target_type": "reel", "target_id": reel.video_uid})
+    r = check("GET /api/reels/{id}/likes", client.get(f"/api/reels/uid/{reel.video_uid}/likes", headers=h1), 200)
     assert r.json()["items"][0]["username"] == "rahul"
 
     # 14. Unlike/unlike-by-target sanity
@@ -215,7 +216,7 @@ def test_smoke():
     assert "author" not in pd
     print("  post detail user:", pd["user"])
 
-    r = check("GET /api/reels/{id}", client.get(f"/api/reels/{reel.id}", headers=h1), 200)
+    r = check("GET /api/reels/{id}", client.get(f"/api/reels/uid/{reel.video_uid}", headers=h1), 200)
     rd = r.json()
     assert rd["user"]["username"] == "anjali"
     assert "author" not in rd
@@ -262,7 +263,7 @@ def test_smoke():
     db.commit()
     db.refresh(u_private)
     priv_post = models.Post(user_id=u_private.id, caption="secret post", media_url="/static/priv.jpg", media_type=models.MediaType.image)
-    priv_reel = models.Reel(user_id=u_private.id, caption="secret reel", video_url="/static/priv.mp4")
+    priv_reel = models.Reel(user_id=u_private.id, video_uid=str(uuid.uuid4()), caption="secret reel", video_url="/static/priv.mp4")
     db.add_all([priv_post, priv_reel])
     db.commit()
     db.refresh(priv_post)
@@ -288,7 +289,7 @@ def test_smoke():
         f"/api/posts/{priv_post.id}", headers=h2
     ), 403)
     r = check("GET /api/reels/{id} (private, stranger) -> 403", client.get(
-        f"/api/reels/{priv_reel.id}", headers=h2
+        f"/api/reels/uid/{priv_reel.video_uid}", headers=h2
     ), 403)
     # anonymous (no auth) is also blocked
     r = check("GET /api/users/{id}/posts (private, anonymous) -> 403", client.get(
@@ -387,8 +388,8 @@ def test_smoke():
     r = check("GET /api/reels/feed (excludes private non-followed accounts)", client.get(
         "/api/reels/feed", headers=h3
     ), 200)
-    reel_ids_in_feed = {item["id"] for item in r.json()["items"]}
-    assert priv_reel.id not in reel_ids_in_feed, "private reel leaked into global reels feed"
+    reel_uids_in_feed = {item["video_uid"] for item in r.json()["items"]}
+    assert priv_reel.video_uid not in reel_uids_in_feed, "private reel leaked into global reels feed"
 
     r = check("GET /api/posts/explore (excludes private non-followed accounts)", client.get(
         "/api/posts/explore", headers=h3
@@ -980,12 +981,12 @@ def test_smoke():
 
     # Each owner gets their own Reel -- sessions on one owner's Reel must never
     # leak into another owner's monetization total.
-    mon_reel_zero = models.Reel(user_id=mon_user_zero.id, caption="mon reel zero", video_url="/static/mon_reel_zero.mp4")
-    mon_reel_under = models.Reel(user_id=mon_user_under.id, caption="mon reel under", video_url="/static/mon_reel_under.mp4")
-    mon_reel_exact = models.Reel(user_id=mon_user_exact.id, caption="mon reel exact", video_url="/static/mon_reel_exact.mp4")
-    mon_reel_over = models.Reel(user_id=mon_user_over.id, caption="mon reel over", video_url="/static/mon_reel_over.mp4")
-    mon_reel_dup = models.Reel(user_id=mon_user_dup.id, caption="mon reel dup", video_url="/static/mon_reel_dup.mp4")
-    mon_reel_invalid = models.Reel(user_id=mon_user_invalid.id, caption="mon reel invalid", video_url="/static/mon_reel_invalid.mp4")
+    mon_reel_zero = models.Reel(user_id=mon_user_zero.id, video_uid=str(uuid.uuid4()), caption="mon reel zero", video_url="/static/mon_reel_zero.mp4")
+    mon_reel_under = models.Reel(user_id=mon_user_under.id, video_uid=str(uuid.uuid4()), caption="mon reel under", video_url="/static/mon_reel_under.mp4")
+    mon_reel_exact = models.Reel(user_id=mon_user_exact.id, video_uid=str(uuid.uuid4()), caption="mon reel exact", video_url="/static/mon_reel_exact.mp4")
+    mon_reel_over = models.Reel(user_id=mon_user_over.id, video_uid=str(uuid.uuid4()), caption="mon reel over", video_url="/static/mon_reel_over.mp4")
+    mon_reel_dup = models.Reel(user_id=mon_user_dup.id, video_uid=str(uuid.uuid4()), caption="mon reel dup", video_url="/static/mon_reel_dup.mp4")
+    mon_reel_invalid = models.Reel(user_id=mon_user_invalid.id, video_uid=str(uuid.uuid4()), caption="mon reel invalid", video_url="/static/mon_reel_invalid.mp4")
     db.add_all([mon_reel_zero, mon_reel_under, mon_reel_exact, mon_reel_over, mon_reel_dup, mon_reel_invalid])
     db.commit()
     for reel in (mon_reel_zero, mon_reel_under, mon_reel_exact, mon_reel_over, mon_reel_dup, mon_reel_invalid):
@@ -1092,7 +1093,7 @@ def test_smoke():
 
     # 28. Existing watch-session functionality continues working
     r = check("POST /api/watch/start (existing API still works)", client.post(
-        "/api/watch/start", headers=h1, json={"reel_id": mon_reel_zero.id}
+        "/api/watch/start", headers=h1, json={"reel_uid": mon_reel_zero.video_uid}
     ), 201)
     watch_session_id = r.json()["session_id"]
     r = check("POST /api/watch/end (existing API still works)", client.post(
