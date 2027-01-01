@@ -166,7 +166,7 @@ def build_conversation_detail(
     my_row = db.query(CP).filter(CP.conversation_id == conversation.id, CP.user_id == viewer_id).first()
     hidden = reads.hidden_before(my_row)
     media_count, links_count = reads.shared_counts(db, conversation.id, after_id=hidden,
-                                                   media_after_id=reads.media_hidden_before(my_row))
+                                                   media_after_id=reads.media_hidden_before(my_row), viewer_id=viewer_id)
     shared_media = None
     if include_shared_media:
         rows = (
@@ -177,6 +177,7 @@ def build_conversation_detail(
                 models.Message.is_deleted.is_(False),
                 models.Message.media_url.isnot(None),
                 models.Message.id > reads.media_hidden_before(my_row),
+                reads.not_deleted_for(viewer_id),
             )
             .order_by(models.Message.id.desc()).limit(SHARED_MEDIA_PREVIEW).all()
         )
@@ -352,6 +353,7 @@ def get_participant_details(
     out.shared_media_count, out.shared_links_count = reads.shared_counts(
         db, conversation_id, sender_id=user_id if conversation.is_group else None,
         after_id=reads.hidden_before(viewer_row), media_after_id=reads.media_hidden_before(viewer_row),
+        viewer_id=current_user.id,
     )
     return out
 

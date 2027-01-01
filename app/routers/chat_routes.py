@@ -29,9 +29,19 @@ router = APIRouter(prefix="/api/chat", tags=["chat"])
 logger = logging.getLogger(__name__)
 
 
+DeleteScope = Literal["me", "everyone"]
+
+
 class BulkMessageDeleteRequest(BaseModel):
     chat_id: int = Field(gt=0)
     message_ids: list[int] = Field(min_length=1, max_length=500)
+    scope: DeleteScope | None = Field(None, description=(
+        "me | everyone: each message is handled on its own and reported in `results`. "
+        "Left out: for everyone, all or nothing."))
+
+
+class BulkConversationDeleteRequest(BaseModel):
+    conversation_ids: list[int] = Field(min_length=1, max_length=100)
 
 
 def _message_expiry(db: Session, conversation_id: int):
@@ -328,6 +338,8 @@ def _to_message_out(
                 expires_at=story.expires_at, source_story_id=story.source_story_id,
             )
 
+    if extras is None:
+        extras = _message_extras(db, [message], viewer_id)
     if message.reply_to_message_id is not None:
         if prefetched_reply_original is not _NOT_PREFETCHED:
             original = prefetched_reply_original
@@ -340,7 +352,8 @@ def _to_message_out(
         if original is not None:
             # A deleted original should not leave a "message deleted" stub
             # in the reply preview. Keep the reply itself, but omit its preview.
-            if not original.is_deleted:
+            # Same for an original this viewer deleted for themselves.
+            if not original.is_deleted and original.id not in extras["deleted_replies"]:
                 out.reply_to = schemas.MessageRepliedToOut(
                     id=original.id,
                     sender_id=original.sender_id,
@@ -367,8 +380,6 @@ def _to_message_out(
         recipient_statuses = (
             db.query(models.MessageStatus).filter(models.MessageStatus.message_id == message.id).all()
         )
-    if extras is None:
-        extras = _message_extras(db, [message], viewer_id)
     # Restrict: people who restricted the sender never show them "read".
     no_read = extras["restricters"] if message.sender_id == viewer_id else set()
     if recipient_statuses:
@@ -401,13 +412,16 @@ def _message_extras(db: Session, messages: list[models.Message], viewer_id: int 
     """Viewer-specific bits for a batch of messages, a fixed number of queries:
     stars, Shot replays, Shot Replays settings, and who restricted the viewer."""
     from app.routers.chat_conversation_settings_routes import shot_replay_allowance, shot_replay_alerts
-    extras = {"starred": set(), "replays": {}, "allowances": {}, "alerts": {}, "restricters": set()}
+    extras = {"starred": set(), "replays": {}, "allowances": {}, "alerts": {}, "restricters": set(),
+              "deleted_replies": set()}
     if viewer_id is None or not messages:
         return extras
     ids = [m.id for m in messages]
     conv_ids = {m.conversation_id for m in messages}
     extras["starred"] = {r[0] for r in db.query(models.MessageFavorite.message_id).filter(
         models.MessageFavorite.user_id == viewer_id, models.MessageFavorite.message_id.in_(ids)).all()}
+    extras["deleted_replies"] = chat_read_service.deleted_for_me_ids(
+        db, viewer_id, [m.reply_to_message_id for m in messages if m.reply_to_message_id is not None])
     shot_ids = [m.id for m in messages if _is_shot(m)]
     if shot_ids:
         for r in db.query(models.MessageReplay).filter(models.MessageReplay.message_id.in_(shot_ids),
@@ -490,7 +504,7 @@ def _build_conversation_outs(
             .filter(models.Message.conversation_id.in_(conv_ids))
             .group_by(models.Message.conversation_id).all()
         ]
-        last_messages = _load_messages_by_conversation(db, last_ids)
+        last_messages = _load_messages_by_conversation(db, last_ids, viewer_id)
 
     if unread_counts is None:
         unread_counts = {}
@@ -506,6 +520,7 @@ def _build_conversation_outs(
                     models.Message.sender_id != viewer_id,
                     models.Message.id > func.coalesce(me.last_read_message_id, 0),
                     models.Message.id > func.coalesce(me.cleared_before_message_id, 0),
+                    chat_read_service.not_deleted_for(viewer_id),
                 )
                 .group_by(models.Message.conversation_id)
                 .all()
@@ -659,16 +674,26 @@ def _build_conversation_outs(
     return items
 
 
-def _load_messages_by_conversation(db: Session, message_ids) -> dict[int, models.Message]:
+def _load_messages_by_conversation(db: Session, message_ids, viewer_id: int | None) -> dict[int, models.Message]:
+    """The newest message per chat, from the id of each chat's newest one. If
+    the viewer deleted that one "for me", the newest they still have."""
     ids = [i for i in message_ids if i is not None]
     if not ids:
         return {}
-    rows = (
+    visible = [chat_read_service.not_deleted_for(viewer_id)] if viewer_id is not None else []
+    query = (
         db.query(models.Message)
-        .filter(models.Message.id.in_(ids))
+        .filter(*visible)
         .options(selectinload(models.Message.reactions), selectinload(models.Message.options))
-        .all()
     )
+    rows = query.filter(models.Message.id.in_(ids)).all()
+    deleted = set(ids) - {m.id for m in rows}
+    if deleted:
+        chats = select(models.Message.conversation_id).where(models.Message.id.in_(deleted))
+        newest = [r[0] for r in db.query(func.max(models.Message.id))
+                  .filter(models.Message.conversation_id.in_(chats), *visible)
+                  .group_by(models.Message.conversation_id).all()]
+        rows += query.filter(models.Message.id.in_(newest)).all()
     return {m.conversation_id: m for m in rows}
 
 
@@ -971,6 +996,7 @@ def _chat_list_query(viewer_id: int, filter: str = "all", direction: str = "inco
             Msg.sender_id != viewer_id,
             Msg.id > func.coalesce(me2.last_read_message_id, 0),
             Msg.id > func.coalesce(me2.cleared_before_message_id, 0),
+            chat_read_service.not_deleted_for(viewer_id),
         )
         .group_by(Msg.conversation_id)
         .subquery("unread")
@@ -1132,7 +1158,7 @@ def get_conversations(
             .all()
         )
     } if conv_ids else {}
-    last_messages = _load_messages_by_conversation(db, [r.last_id for r in rows])
+    last_messages = _load_messages_by_conversation(db, [r.last_id for r in rows], viewer_id)
     items = _build_conversation_outs(
         db,
         [conversations[cid] for cid in conv_ids if cid in conversations],
@@ -1529,7 +1555,8 @@ def _visible_message_or_404(db: Session, message_id: int, user_id: int) -> model
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
     me = _get_participant_or_403(db, message.conversation_id, user_id)
     starred = db.query(models.MessageFavorite.id).filter_by(user_id=user_id, message_id=message_id).first()
-    if message.id <= chat_read_service.hidden_before(me) and starred is None:
+    if (message.id <= chat_read_service.hidden_before(me) and starred is None) \
+            or chat_read_service.deleted_for_me_ids(db, user_id, [message_id]):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
     return message
 
@@ -1589,12 +1616,7 @@ def _hand_off_admin_if_last(conversation: models.Conversation, leaving_user_id: 
         successor.role = chat_read_service.ROLE_ADMIN
 
 
-@router.delete("/conversations/{conversation_id}", response_model=schemas.MessageResponse)
-def delete_conversation(
-    conversation_id: int,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(get_current_user),
-):
+def _delete_conversation_for(db: Session, conversation_id: int, user_id: int) -> None:
     """
     Removes the conversation from the caller's own inbox — same as
     WhatsApp/Instagram's "delete chat": the other participant(s) keep
@@ -1603,9 +1625,9 @@ def delete_conversation(
     is left in a conversation, it (and its messages) are deleted outright.
     """
     conversation = _get_conversation_or_404(db, conversation_id)
-    my_participant = _get_participant_or_403(db, conversation_id, current_user.id)
+    my_participant = _get_participant_or_403(db, conversation_id, user_id)
 
-    others = [p for p in conversation.participants if p.user_id != current_user.id]
+    others = [p for p in conversation.participants if p.user_id != user_id]
     if not conversation.is_group and others:
         # 1:1 "delete for me": keep the row (so the other person still sees
         # who they're chatting with, and the same chat is reused later) and
@@ -1623,10 +1645,10 @@ def delete_conversation(
                for p in conversation.participants):
             db.delete(conversation)  # both people deleted it: nobody can see it any more
             db.commit()
-        return schemas.MessageResponse(message="Conversation deleted")
+        return
 
     if conversation.is_group:
-        _hand_off_admin_if_last(conversation, current_user.id)
+        _hand_off_admin_if_last(conversation, user_id)
 
     db.delete(my_participant)
     db.commit()
@@ -1641,7 +1663,51 @@ def delete_conversation(
         db.delete(conversation)  # cascades messages, reactions, statuses
         db.commit()
 
+
+@router.delete("/conversations/{conversation_id}", response_model=schemas.MessageResponse)
+def delete_conversation(
+    conversation_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Delete one chat for the caller only, see _delete_conversation_for."""
+    _delete_conversation_for(db, conversation_id, current_user.id)
     return schemas.MessageResponse(message="Conversation deleted")
+
+
+@router.post("/conversations/bulk-delete")
+def bulk_delete_conversations(
+    payload: BulkConversationDeleteRequest,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(get_current_user),
+):
+    """Delete up to 100 chats for the caller only. Each one is exactly
+    `DELETE /conversations/{id}` (so a group is left, and the others keep
+    everything); one that fails doesn't stop the rest."""
+    user_id = current_user.id
+    results = []
+    for conversation_id in dict.fromkeys(payload.conversation_ids):
+        try:
+            _delete_conversation_for(db, conversation_id, user_id)
+            results.append(_delete_result("conversation_id", conversation_id, "deleted", "Conversation deleted"))
+        except HTTPException as exc:
+            results.append(_delete_result(
+                "conversation_id", conversation_id,
+                "not_found" if exc.status_code == status.HTTP_404_NOT_FOUND else "forbidden", exc.detail))
+    deleted_ids = [r["conversation_id"] for r in results if r["success"]]
+    failed = len(results) - len(deleted_ids)
+    return {
+        "success": failed == 0,
+        "message": "Some conversations could not be deleted" if failed else "Conversations deleted successfully",
+        "deleted_count": len(deleted_ids),
+        "deleted_conversation_ids": deleted_ids,
+        "failed_count": failed,
+        "results": results,
+    }
+
+
+def _delete_result(key: str, item_id: int, status_: str, message: str) -> dict:
+    return {key: item_id, "success": status_ in ("deleted", "already_deleted"), "status": status_, "message": message}
 
 
 @router.get("/users/{user_id}/online", response_model=schemas.OnlineStatusOut)
@@ -1687,6 +1753,7 @@ def get_messages(
         models.Message.conversation_id == conversation_id,
         # history hidden by this user's "delete chat" / clear stays hidden
         visible_clause,
+        chat_read_service.not_deleted_for(current_user.id),
     )
     if filter == "links":
         query = query.filter(
@@ -1749,6 +1816,7 @@ def get_conversation_media(
         models.Message.media_url.isnot(None),
         # "Saved messages only" clears keep photos and videos here
         models.Message.id > chat_read_service.media_hidden_before(me),
+        chat_read_service.not_deleted_for(current_user.id),
         # documents and GIFs have a media_url too, but aren't gallery media
         # (see GET .../attachments?type=document|gif)
         models.Message.message_type.notin_(chat_attachment_service.NON_GALLERY_MESSAGE_TYPES),
@@ -1773,12 +1841,23 @@ async def _push_message_event(
     recipient gets the same payload; a shared reel/post's preview depends on
     who's looking, so those are built and sent per recipient."""
     base = {"type": event_type, "conversation_id": message.conversation_id}
+    reply_deleted_by_someone = False
+    if event_type == "message_edited" or message.reply_to_message_id is not None:
+        # "Delete for me": don't send the message back to someone who deleted
+        # it, or quote an original they deleted.
+        MD = models.MessageDeletion
+        rows = db.query(MD.message_id, MD.user_id).filter(
+            MD.message_id.in_([i for i in (message.id, message.reply_to_message_id) if i is not None])).all()
+        deleted_by = {uid for mid, uid in rows if mid == message.id}
+        recipient_ids = [uid for uid in recipient_ids if uid not in deleted_by]
+        reply_deleted_by_someone = any(mid == message.reply_to_message_id for mid, _ in rows)
     if (
         message.shared_reel_id is None
         and message.shared_post_id is None
         and message.shared_video_id is None
         and message.sticker_id is None
         and message.message_type != "poll"  # my_option_ids differ per viewer
+        and not reply_deleted_by_someone
     ):
         await manager.send_to_users(
             recipient_ids, {**base, "message": default_out.model_dump(mode="json")}
@@ -2260,9 +2339,12 @@ async def mark_conversation_read(
     )
 
 
-def _get_message_or_404(db: Session, message_id: int) -> models.Message:
+def _get_message_or_404(db: Session, message_id: int, viewer_id: int | None = None) -> models.Message:
+    """With viewer_id, a message that user deleted for themselves is a 404 too."""
     message = db.query(models.Message).filter(models.Message.id == message_id).first()
-    if message is None:
+    if message is None or (
+        viewer_id is not None and chat_read_service.deleted_for_me_ids(db, viewer_id, [message_id])
+    ):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Message not found")
     return message
 
@@ -2274,7 +2356,7 @@ async def edit_message(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    message = _get_message_or_404(db, message_id)
+    message = _get_message_or_404(db, message_id, current_user.id)
     if message.sender_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="You can only edit your own messages"
@@ -2298,13 +2380,57 @@ async def edit_message(
     return message_out
 
 
+@retry_on_conflict  # a double tap inserts the same row twice
+def _delete_messages_for_me(*, db: Session, user_id: int, message_ids: list[int]) -> set[int]:
+    """Hide messages from one user and drop their star on them. Returns the
+    ids that were not hidden before."""
+    new_ids = set(message_ids) - chat_read_service.deleted_for_me_ids(db, user_id, message_ids)
+    db.add_all(models.MessageDeletion(message_id=mid, user_id=user_id) for mid in sorted(new_ids))
+    if new_ids:
+        db.query(models.MessageFavorite).filter(
+            models.MessageFavorite.user_id == user_id, models.MessageFavorite.message_id.in_(new_ids),
+        ).delete(synchronize_session=False)
+    db.commit()
+    return new_ids
+
+
+def _delete_messages_for_everyone(db: Session, messages: list[models.Message]) -> None:
+    """Soft delete: the rows stay, _to_message_out never shows the content again."""
+    now = datetime.now(timezone.utc)
+    for message in messages:
+        message.is_deleted = True
+        message.deleted_at = now
+    db.query(models.MessageReaction).filter(
+        models.MessageReaction.message_id.in_([m.id for m in messages])
+    ).delete(synchronize_session=False)
+    db.commit()
+
+
+async def _push_deleted_for_me(user_id: int, conversation_id: int, message_ids: list[int]) -> None:
+    """Only to the user's own devices; nobody else is told."""
+    await manager.send_to_user(user_id, {
+        "type": "messages_deleted_for_me", "conversation_id": conversation_id, "message_ids": message_ids})
+
+
+async def _push_bulk_deleted(db: Session, conversation_id: int, message_ids: list[int]) -> None:
+    await manager.send_to_users(
+        _conversation_participant_ids(db, conversation_id),
+        {"type": "messages_bulk_deleted", "conversation_id": conversation_id, "message_ids": message_ids})
+
+
 @router.post("/messages/bulk-delete")
 async def bulk_delete_messages(
     payload: BulkMessageDeleteRequest,
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Soft-delete up to 500 of the caller's own messages in one conversation."""
+    """Delete up to 500 messages of one conversation.
+
+    - no `scope`: your own messages, for everyone, all or nothing (one bad id
+      fails the whole request).
+    - `scope=me`: any message, hidden from you only.
+    - `scope=everyone`: your own messages, for everyone.
+    With a scope every id gets its own entry in `results`."""
     _require_participant(db, payload.chat_id, current_user.id)
     ids = list(dict.fromkeys(payload.message_ids))
     messages = (
@@ -2315,6 +2441,8 @@ async def bulk_delete_messages(
         )
         .all()
     )
+    if payload.scope is not None:
+        return await _bulk_delete_with_results(db, payload, ids, messages, current_user.id)
     found_ids = {message.id for message in messages}
     if found_ids != set(ids):
         raise HTTPException(status_code=404, detail="One or more messages were not found in this chat")
@@ -2322,32 +2450,60 @@ async def bulk_delete_messages(
         raise HTTPException(status_code=403, detail="You can only delete your own messages")
 
     active_messages = [message for message in messages if not message.is_deleted]
-    now = datetime.now(timezone.utc)
-    for message in active_messages:
-        message.is_deleted = True
-        message.deleted_at = now
-        db.query(models.MessageReaction).filter(
-            models.MessageReaction.message_id == message.id
-        ).delete(synchronize_session=False)
-    db.commit()
+    if active_messages:
+        _delete_messages_for_everyone(db, active_messages)
 
     deleted_ids = [message.id for message in active_messages]
-    other_ids = [uid for uid in _conversation_participant_ids(db, payload.chat_id) if uid != current_user.id]
     if deleted_ids:
-        await manager.send_to_users(
-            other_ids,
-            {
-                "type": "messages_bulk_deleted",
-                "conversation_id": payload.chat_id,
-                "message_ids": deleted_ids,
-            },
-        )
+        await _push_bulk_deleted(db, payload.chat_id, deleted_ids)
     return {
         "success": True,
         "message": "Messages deleted successfully",
         "chat_id": payload.chat_id,
         "deleted_count": len(deleted_ids),
         "deleted_message_ids": deleted_ids,
+    }
+
+
+async def _bulk_delete_with_results(
+    db: Session, payload: BulkMessageDeleteRequest, ids: list[int], messages: list[models.Message], user_id: int,
+) -> dict:
+    """Bulk delete with a scope; `messages` are the ones found in this chat."""
+    for_me = payload.scope == "me"
+    by_id = {m.id: m for m in messages}
+    if for_me:
+        new_ids = _delete_messages_for_me(db=db, user_id=user_id, message_ids=list(by_id))
+    else:
+        active = [m for m in messages if m.sender_id == user_id and not m.is_deleted]
+        new_ids = {m.id for m in active}
+        if active:
+            _delete_messages_for_everyone(db, active)
+    results = []
+    for mid in ids:
+        if mid not in by_id:
+            outcome = ("not_found", "Message not found in this chat")
+        elif not for_me and by_id[mid].sender_id != user_id:
+            outcome = ("forbidden", "You can only delete your own messages for everyone")
+        elif mid in new_ids:
+            outcome = ("deleted", "Message deleted")
+        else:
+            outcome = ("already_deleted", "Message was already deleted")
+        results.append(_delete_result("message_id", mid, *outcome))
+    deleted_ids = [mid for mid in ids if mid in new_ids]
+    if deleted_ids and for_me:
+        await _push_deleted_for_me(user_id, payload.chat_id, deleted_ids)
+    elif deleted_ids:
+        await _push_bulk_deleted(db, payload.chat_id, deleted_ids)
+    failed = sum(not r["success"] for r in results)
+    return {
+        "success": failed == 0,
+        "message": "Some messages could not be deleted" if failed else "Messages deleted successfully",
+        "chat_id": payload.chat_id,
+        "scope": payload.scope,
+        "deleted_count": len(deleted_ids),
+        "deleted_message_ids": deleted_ids,
+        "failed_count": failed,
+        "results": results,
     }
 
 
@@ -2427,34 +2583,34 @@ async def leave_chat_screen(
 @router.delete("/messages/{message_id}", response_model=schemas.MessageResponse)
 async def delete_message(
     message_id: int,
+    scope: DeleteScope = Query("everyone", description=(
+        "everyone = your own message, for all participants (default); me = any message, hidden from you only")),
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
     """Soft delete — the row and its history stay (for moderation/audit),
     but content is never returned again once deleted; see _to_message_out.
-    This deletes for everyone in the conversation, not just the caller."""
+    This deletes for everyone in the conversation, not just the caller;
+    `scope=me` hides the message from the caller only."""
     message = _get_message_or_404(db, message_id)
+    if scope == "me":
+        _require_participant(db, message.conversation_id, current_user.id)
+        conversation_id, user_id = message.conversation_id, current_user.id
+        if _delete_messages_for_me(db=db, user_id=user_id, message_ids=[message_id]):
+            await _push_deleted_for_me(user_id, conversation_id, [message_id])
+        return schemas.MessageResponse(message="Message deleted for you")
     if message.sender_id != current_user.id:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="You can only delete your own messages"
         )
+    _require_participant(db, message.conversation_id, current_user.id)
     if message.is_deleted:
         # already deleted: keep the original deleted_at, don't re-broadcast
         return schemas.MessageResponse(message="Message deleted")
 
-    message.is_deleted = True
-    message.deleted_at = datetime.now(timezone.utc)
-    db.query(models.MessageReaction).filter(
-        models.MessageReaction.message_id == message_id
-    ).delete(synchronize_session=False)
-    db.commit()
-
-    other_ids = [
-        uid for uid in _conversation_participant_ids(db, message.conversation_id)
-        if uid != current_user.id
-    ]
+    _delete_messages_for_everyone(db, [message])
     await manager.send_to_users(
-        other_ids,
+        _conversation_participant_ids(db, message.conversation_id),  # the sender's other devices too
         {
             "type": "message_deleted",
             "conversation_id": message.conversation_id,
@@ -2471,7 +2627,7 @@ async def react_to_message(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    message = _get_message_or_404(db, message_id)
+    message = _get_message_or_404(db, message_id, current_user.id)
     _require_participant(db, message.conversation_id, current_user.id)
     if message.is_deleted:
         raise HTTPException(
@@ -2715,7 +2871,8 @@ async def forward_message(
     current_user: models.User = Depends(get_current_user),
 ):
     original = db.query(models.Message).filter(
-        models.Message.id == message_id, models.Message.is_deleted.is_(False)
+        models.Message.id == message_id, models.Message.is_deleted.is_(False),
+        chat_read_service.not_deleted_for(current_user.id),
     ).first()
     if original is None:
         raise HTTPException(status_code=404, detail="Message not found")
@@ -2778,7 +2935,8 @@ def add_message_favorite(
     current_user: models.User = Depends(get_current_user),
 ):
     message = db.query(models.Message).filter(
-        models.Message.id == message_id, models.Message.is_deleted.is_(False)
+        models.Message.id == message_id, models.Message.is_deleted.is_(False),
+        chat_read_service.not_deleted_for(current_user.id),
     ).first()
     if message is None:
         raise HTTPException(status_code=404, detail="Message not found")
@@ -2848,7 +3006,8 @@ def get_message_info(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    message = db.query(models.Message).filter_by(id=message_id).first()
+    message = db.query(models.Message).filter(
+        models.Message.id == message_id, chat_read_service.not_deleted_for(current_user.id)).first()
     if message is None:
         raise HTTPException(status_code=404, detail="Message not found")
     _get_participant_or_403(db, message.conversation_id, current_user.id)
@@ -2887,7 +3046,7 @@ def pin_message(
     _get_participant_or_403(db, conversation_id, current_user.id)
     message = db.query(models.Message).filter_by(
         id=message_id, conversation_id=conversation_id
-    ).first()
+    ).filter(chat_read_service.not_deleted_for(current_user.id)).first()
     if message is None:
         raise HTTPException(status_code=404, detail="Message not found in this conversation")
     if message.is_deleted:
@@ -2932,7 +3091,9 @@ def get_pinned_messages(
 ):
     _get_participant_or_403(db, conversation_id, current_user.id)
     rows = (db.query(models.PinnedMessage)
-            .filter_by(conversation_id=conversation_id)
+            .join(models.Message, models.Message.id == models.PinnedMessage.message_id)
+            .filter(models.PinnedMessage.conversation_id == conversation_id,
+                    chat_read_service.not_deleted_for(current_user.id))
             .order_by(models.PinnedMessage.created_at.desc()).all())
     items = []
     for row in rows:

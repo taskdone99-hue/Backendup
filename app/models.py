@@ -1965,6 +1965,19 @@ class MessageReplay(Base):
     last_replayed_at = Column(DateTime(timezone=True), nullable=True)
 
 
+class MessageDeletion(Base):
+    """One user's "delete for me" on one message: hidden from them only. The
+    message itself stays, so everyone else still sees it."""
+
+    __tablename__ = "message_deletions"
+    __table_args__ = (UniqueConstraint("message_id", "user_id", name="uq_message_deletion_user"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    message_id = Column(Integer, ForeignKey("messages.id", ondelete="CASCADE"), nullable=False)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
 class UserIdentityKey(Base):
     """A user's public identity key for chat encryption verification (safety
     numbers / key fingerprints). Only the public key is ever stored."""

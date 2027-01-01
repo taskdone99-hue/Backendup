@@ -346,7 +346,8 @@ def _poll_for_message(db: Session, message_id: int, user: models.User) -> tuple[
     if message is None:
         raise HTTPException(status_code=404, detail="Message not found")
     me = _get_participant_or_403(db, message.conversation_id, user.id)
-    if message.is_deleted or message.id <= chat_read_service.hidden_before(me):
+    if message.is_deleted or message.id <= chat_read_service.hidden_before(me) \
+            or chat_read_service.deleted_for_me_ids(db, user.id, [message_id]):
         raise HTTPException(status_code=404, detail="Message not found")
     poll = db.query(models.ChatPoll).filter(models.ChatPoll.message_id == message_id).first()
     if poll is None:
@@ -581,6 +582,7 @@ def list_attachments(
         models.Message.is_deleted.is_(False),
         models.Message.message_type.in_(kinds),
         models.Message.id > chat_read_service.hidden_before(me),
+        chat_read_service.not_deleted_for(current_user.id),
     )
     total = q.count()
     rows = q.order_by(models.Message.created_at.desc(), models.Message.id.desc()).offset(offset).limit(limit).all()
