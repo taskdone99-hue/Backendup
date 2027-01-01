@@ -1850,6 +1850,10 @@ class ConversationParticipant(Base):
     # stays in the Media tab. NULL = same as cleared_before_message_id.
     media_cleared_before_message_id = Column(Integer, nullable=True)
 
+    # Group "delete chat" (for me only): still a member, history kept. The
+    # group is not in this participant's chat list until a message with a
+    # higher id arrives. NULL = never deleted.
+    list_hidden_until_message_id = Column(Integer, nullable=True)
     conversation = relationship("Conversation", back_populates="participants")
     user = relationship("User", foreign_keys=[user_id])
 

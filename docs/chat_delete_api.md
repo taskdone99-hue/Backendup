@@ -114,13 +114,17 @@ An id sent twice is handled once. When all went well, `success` is `true` and `m
 
 - **1:1 chat:** hidden from your list only. The other person keeps the chat and its history. If a new message arrives,
   the chat comes back for you with only the new messages. Once both people deleted it, it is removed from the server.
-- **Group chat:** you leave the group. The others keep the group and its history. If you were the last member, it is removed from the server.
+- **Group chat:** hidden from your list only. You stay a member with the same role, the history stays readable, and the
+  others notice nothing. The next new message (from anyone, you too) brings the group back with its whole history.
+  Until then you can find it by search: `GET /api/chat/conversations?q=<group or member name>`.
+  The group is never deleted, also not when every member deleted it.
+- **Leaving a group** is a separate request: `POST /api/chat/conversations/{conversation_id}/leave`.
 
 ## Delete many conversations
 
 `POST /api/chat/conversations/bulk-delete`
 
-`conversation_ids`: list of integers, required, 1 to 100. Each one is handled exactly like the single delete above, **so you leave every group in the list**.
+`conversation_ids`: list of integers, required, 1 to 100. Each one is handled exactly like the single delete above, **so groups are only hidden, you leave none of them**.
 
 ```json
 { "conversation_ids": [12, 15, 40, 999999] }

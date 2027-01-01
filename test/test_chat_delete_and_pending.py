@@ -179,14 +179,14 @@ def test_sending_into_dangling_chat_puts_partner_back(client, make_user, db):
     assert mine["other_participant_left"] is False and mine["awaiting_acceptance"] is True
 
 
-def test_group_delete_still_leaves(client, make_user, db):
+def test_group_delete_does_not_leave(client, make_user, db):
     a, b, c = make_user("gd_a"), make_user("gd_b"), make_user("gd_c")
     client.login(a)
     cid = client.post("/api/chat/conversations",
                       json={"participant_ids": [b.id, c.id], "title": "T"}).json()["id"]
     assert client.delete(f"/api/chat/conversations/{cid}").status_code == 200
     db.expire_all()
-    assert db.query(models.ConversationParticipant).filter_by(conversation_id=cid, user_id=a.id).first() is None
+    assert db.query(models.ConversationParticipant).filter_by(conversation_id=cid, user_id=a.id).one().role == "admin"
 
 
 def _orphan(db, conv_id, user_id):

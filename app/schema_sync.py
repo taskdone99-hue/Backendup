@@ -151,6 +151,8 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         # 1:1 delete-for-me (row kept; history before this id hidden)
         ("deleted_at", "DATETIME NULL"),
         ("cleared_before_message_id", "INTEGER NULL"),
+        # group delete-for-me (still a member, only hidden from the list)
+        ("list_hidden_until_message_id", "INTEGER NULL"),
         ("media_cleared_before_message_id", "INTEGER NULL"),
         # Disappearing Messages: this participant's own ON/OFF preference
         # (NULL = ON). Chat mode = AND of all participants' preferences.

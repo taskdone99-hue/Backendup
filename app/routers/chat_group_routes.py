@@ -13,8 +13,8 @@ Writes (one endpoint per operation; reuse existing ones where they exist):
   PUT    /api/chat/conversations/{id}/members/{user_id}/role  promote / demote admin
 
 Already existing and reused, not duplicated: create group (POST
-/api/chat/conversations with 2+ participant_ids), leave group (DELETE
-/api/chat/conversations/{id}), shared media (GET .../media), shared links
+/api/chat/conversations with 2+ participant_ids), leave group (POST
+/api/chat/conversations/{id}/leave), shared media (GET .../media), shared links
 (GET .../messages?filter=links), messages, send text/media.
 """
 from __future__ import annotations
@@ -456,12 +456,12 @@ async def remove_group_member(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Admins only. To leave a group yourself use DELETE /api/chat/conversations/{id}."""
+    """Admins only. To leave a group yourself use POST /api/chat/conversations/{id}/leave."""
     conversation = _get_conversation_or_404(db, conversation_id)
     _require_admin(db, conversation, current_user.id)
     if user_id == current_user.id:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST,
-                            detail="Use DELETE /api/chat/conversations/{id} to leave the group")
+                            detail="Use POST /api/chat/conversations/{id}/leave to leave the group")
     row = db.query(CP).filter(CP.conversation_id == conversation_id, CP.user_id == user_id).first()
     if row is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="User is not in this group")

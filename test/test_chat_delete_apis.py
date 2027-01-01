@@ -4,6 +4,7 @@ import json
 import zipfile
 
 import pytest
+from PIL import Image
 from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
@@ -321,7 +322,7 @@ def test_bulk_messages_bad_requests(client, dm, make_user):
 
 # ---------------------------------------------------------------- conversations
 
-def test_bulk_delete_conversations_for_me_only(client, make_user, follow):
+def test_bulk_delete_conversations_for_me_only(client, make_user, follow, db):
     a, b, c, d = (make_user(f"conv_{x}") for x in "abcd")
     for x in (b, c, d):
         follow(a, x); follow(x, a)
@@ -348,6 +349,8 @@ def test_bulk_delete_conversations_for_me_only(client, make_user, follow):
     for other, cid in ((b, ab), (b, group_id), (c, group_id)):       # they keep the chat and its history
         assert _inbox(client, other, cid) and _messages(client, other, cid)[hello[cid]]["content"] == "hello"
     assert _inbox(client, c, cd) is not None
+    db.expire_all()
+    assert db.query(models.ConversationParticipant).filter_by(conversation_id=group_id).count() == 3
 
     new = _send(client, b, ab, "are you there?")                     # a new message brings the chat back
     assert _inbox(client, a, ab)["last_message"]["id"] == new and list(_messages(client, a, ab)) == [new]
@@ -407,3 +410,177 @@ def test_sending_into_a_chat_that_was_just_removed_is_404(client, db, dm, monkey
     monkeypatch.setattr(db, "commit", commit)
     r = client.post(f"/api/chat/conversations/{cid}/messages", json={"content": "late"})
     assert failed and r.status_code == 404 and r.json() == {"message": "Conversation not found"}
+
+
+# ---------------------------------------------------------------- deleting a group only hides it
+
+def _members(db, cid):
+    db.expire_all()
+    return sorted((p.user_id, p.role) for p in db.query(models.ConversationParticipant).filter_by(conversation_id=cid))
+
+
+def _lists(client, user, cid):
+    """In which chat lists the group is, and the unread badge."""
+    client.login(user)
+    found = [f for f in ("all", "unread", "groups")
+             if any(i["id"] == cid for i in client.get("/api/chat/conversations", params={"filter": f}).json()["items"])]
+    return found, client.get("/api/chat/conversations").json()["unread_conversations_count"]
+
+
+@pytest.mark.parametrize("bulk", [False, True])
+def test_deleting_a_group_only_hides_it_for_me(client, group, db, events, bulk):
+    a, b, c, cid = group
+    old = _send(client, b, cid, "before")
+    before = _members(db, cid)
+    assert _lists(client, a, cid) == (["all", "unread", "groups"], 1)
+    events.clear()
+
+    client.login(a)
+    for _ in range(2):                                                # again: same answer
+        if bulk:
+            r = client.post(BULK_CHATS, json={"conversation_ids": [cid]})
+            assert r.json()["deleted_conversation_ids"] == [cid] and r.json()["success"] is True
+        else:
+            r = client.delete(f"/api/chat/conversations/{cid}")
+            assert r.json() == {"message": "Conversation deleted"}
+        assert r.status_code == 200
+    assert events == []                                               # nobody is told
+    assert _lists(client, a, cid) == ([], 0)
+    assert _members(db, cid) == before                                # a is still a member, and its admin
+    client.login(a)
+    assert client.get(f"/api/chat/conversations/{cid}").json()["my_role"] == "admin"
+    assert old in _messages(client, a, cid)                           # the history stays readable
+    for other in (b, c):
+        assert _inbox(client, other, cid) and old in _messages(client, other, cid)
+
+    new = _send(client, b, cid, "after")                              # the next message brings it back
+    assert {uid for uid, p in events if p["type"] == "message"} >= {a.id}
+    item = _inbox(client, a, cid)
+    assert item["last_message"]["id"] == new and item["unread_count"] == 2
+    assert {old, new} <= set(_messages(client, a, cid))
+
+    client.login(a)
+    client.delete(f"/api/chat/conversations/{cid}")                   # hide it again; my own message counts too
+    assert _inbox(client, a, cid) is None
+    _send(client, a, cid, "mine")
+    assert _inbox(client, a, cid) is not None
+
+
+def test_group_stays_when_every_member_deletes_it(client, group, db):
+    a, b, c, cid = group
+    old = _send(client, a, cid, "hello")
+    for u in (a, b, c):
+        client.login(u)
+        assert client.delete(f"/api/chat/conversations/{cid}").status_code == 200
+    assert len(_members(db, cid)) == 3
+    assert all(_inbox(client, u, cid) is None for u in (a, b, c))
+    new = _send(client, c, cid, "still here")
+    assert all({old, new} <= set(_messages(client, u, cid)) and _inbox(client, u, cid) for u in (a, b, c))
+
+
+def test_group_without_messages_can_be_hidden(client, group, db):
+    a, b, c, cid = group
+    db.query(models.MessageStatus).delete(); db.query(models.Message).filter_by(conversation_id=cid).delete(); db.commit()
+    client.login(a)
+    assert client.delete(f"/api/chat/conversations/{cid}").status_code == 200
+    assert _inbox(client, a, cid) is None and _inbox(client, b, cid)
+    _send(client, b, cid, "first")
+    assert _inbox(client, a, cid)
+
+
+def test_leaving_is_only_the_leave_request(client, group, db):
+    a, b, c, cid = group
+    client.login(a)
+    client.delete(f"/api/chat/conversations/{cid}")
+    r = client.post(f"/api/chat/conversations/{cid}/leave")           # also from a hidden group
+    assert r.status_code == 200 and r.json()["left_group"] is True and r.json()["remaining_members"] == 2
+    assert dict(_members(db, cid)) == {b.id: "admin", c.id: "member"}
+    for r in (client.delete(f"/api/chat/conversations/{cid}"), client.get(f"/api/chat/conversations/{cid}/messages")):
+        assert r.status_code == 403
+
+    client.login(b)                                                   # added again: a fresh member who sees the group
+    assert client.post(f"/api/chat/conversations/{cid}/members", json={"user_ids": [a.id]}).status_code == 200
+    assert _inbox(client, a, cid) is not None
+
+
+def test_deleted_group_is_found_by_search(client, group):
+    a, b, c, cid = group
+    client.login(a)
+    client.delete(f"/api/chat/conversations/{cid}")
+    find = lambda q: [i["id"] for i in client.get("/api/chat/conversations", params={"q": q}).json()["items"]]
+    assert find("g") == [cid] and find("grp_b") == [cid]              # by title or by member
+    assert find("  ") == [] and _lists(client, a, cid) == ([], 0)     # the list itself still hides it
+    client.post(f"/api/chat/conversations/{cid}/leave")
+    assert find("g") == []
+
+
+def test_group_media_stays_after_delete(client, group, db):
+    a, b, c, cid = group
+    png = io.BytesIO()
+    Image.new("RGB", (20, 20), "red").save(png, "PNG")
+    client.login(b)
+    r = client.post(f"/api/chat/conversations/{cid}/media", files={"file": ("p.png", png.getvalue(), "image/png")})
+    assert r.status_code == 201, r.text
+    photo, url = r.json()["id"], r.json()["media_url"]
+    client.login(a)
+    client.post(BULK_CHATS, json={"conversation_ids": [cid]})
+    for user in (a, b, c):
+        assert _messages(client, user, cid)[photo]["media_url"] == url
+        assert client.get(f"/api/chat/conversations/{cid}/media").json()["total"] == 1
+    assert client.get(url).status_code == 200
+
+
+@pytest.mark.parametrize("meanwhile", ["message", "leave"])
+def test_group_delete_while_something_else_happens(client, group, db, meanwhile):
+    """Something lands between reading the newest message and hiding the group."""
+    a, b, c, cid = group
+    old = _send(client, b, cid, "old")
+    client.login(a)
+    done = []
+
+    def on_update(conn, cursor, statement, params, context, many):
+        if not done and statement.startswith("UPDATE conversation_participants") and "list_hidden_until" in statement:
+            done.append(1)
+            if meanwhile == "message":
+                conn.execute(models.Message.__table__.insert().values(
+                    conversation_id=cid, sender_id=b.id, content="late", message_type="text"))
+            else:
+                conn.execute(models.ConversationParticipant.__table__.delete().where(
+                    models.ConversationParticipant.conversation_id == cid,
+                    models.ConversationParticipant.user_id == a.id))
+
+    event.listen(db.get_bind(), "before_cursor_execute", on_update)
+    try:
+        assert client.delete(f"/api/chat/conversations/{cid}").status_code == 200
+    finally:
+        event.remove(db.get_bind(), "before_cursor_execute", on_update)
+    assert done
+    members = [uid for uid, _ in _members(db, cid)]
+    if meanwhile == "message":
+        assert members == [a.id, b.id, c.id]
+        assert _inbox(client, a, cid)["last_message"]["content"] == "late"   # not hidden, not lost
+    else:
+        assert members == [b.id, c.id] and _inbox(client, a, cid) is None    # not put back into the group
+    assert old in _messages(client, b, cid)
+
+
+def test_group_delete_leaves_no_orphans(client, group, dm, db):
+    """Mixed bulk delete, messages from others, then leaving."""
+    a, b, c, cid = group
+    x, y, chat = dm
+    other = _chat(client, a, b)
+    sent = [_send(client, b, cid, "1"), _send(client, a, other, "2")]
+    client.login(a)
+    r = client.post(BULK_CHATS, json={"conversation_ids": [other, cid, chat]}).json()
+    assert _statuses(r, "conversation_id") == {other: "deleted", cid: "deleted", chat: "forbidden"}
+    sent += [_send(client, c, cid, "3"), _send(client, b, other, "4")]
+    client.login(a)
+    client.post(f"/api/chat/conversations/{cid}/leave")
+    db.expire_all()
+    assert db.query(models.Message).filter(models.Message.id.in_(sent)).count() == 4
+    for child, column, parent in (
+        (models.Message, models.Message.conversation_id, models.Conversation),
+        (models.ConversationParticipant, models.ConversationParticipant.conversation_id, models.Conversation),
+        (models.MessageStatus, models.MessageStatus.message_id, models.Message),
+    ):
+        assert db.query(child).filter(~column.in_(db.query(parent.id))).count() == 0
