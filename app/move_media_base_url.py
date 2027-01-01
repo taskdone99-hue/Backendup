@@ -14,6 +14,9 @@ Dry run first (counts only, changes nothing):
 Then apply:
     python -m app.move_media_base_url --old ... --new ... --apply
 
+Links stored while PUBLIC_BASE_URL was empty have no address at all
+("/static/avatars/a.jpg"); give them one with --old relative.
+
 Back up the database before --apply. Safe to re-run: rows already on the
 new prefix aren't matched again.
 
@@ -39,6 +42,7 @@ def _text_columns(engine: Engine):
 
 
 def rewrite_base_url(engine: Engine, old: str, new: str, apply: bool = False) -> dict[str, int]:
+    relative = old == "relative"
     old, new = old.rstrip("/") + "/", new.rstrip("/") + "/"
     if old == new:
         raise ValueError("Old and new base URLs are the same")
@@ -51,9 +55,14 @@ def rewrite_base_url(engine: Engine, old: str, new: str, apply: bool = False) ->
             # JSON columns (editor state, job results...) are compared and
             # rewritten as their text; the database re-parses the result.
             col = cast(table.c[column], Text) if is_json else table.c[column]
+            if relative:    # only values that *start* with /static/
+                quote = '"' if is_json else ""
+                old, new_value = f"{quote}/static/", f"{quote}{new}static/"
+            else:
+                new_value = new
             # LIKE finds rows that contain the old prefix anywhere (also
             # inside text such as markdown or JSON-ish strings).
-            pattern = "%" + old.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            pattern = ("" if relative and not is_json else "%") + old.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
             matches = conn.execute(
                 select(func.count()).select_from(table).where(col.like(pattern, escape="\\"))
             ).scalar_one()
@@ -65,7 +74,7 @@ def rewrite_base_url(engine: Engine, old: str, new: str, apply: bool = False) ->
                     update(table)
                     .where(col.like(pattern, escape="\\"))
                     .values({column: func.replace(col, bindparam("old_v", old), bindparam("new_v", new))}),
-                    {"old_v": old, "new_v": new},
+                    {"old_v": old, "new_v": new_value},
                 )
         if not apply:
             conn.rollback()
@@ -74,7 +83,7 @@ def rewrite_base_url(engine: Engine, old: str, new: str, apply: bool = False) ->
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
-    parser.add_argument("--old", required=True, help="e.g. http://32.199.119.31:8000")
+    parser.add_argument("--old", required=True, help="e.g. http://32.199.119.31:8000, or: relative")
     parser.add_argument("--new", required=True, help="e.g. http://168.144.222.21:8001")
     parser.add_argument("--apply", action="store_true", help="write the changes (default: dry run)")
     args = parser.parse_args()

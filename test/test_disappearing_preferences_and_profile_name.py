@@ -14,6 +14,7 @@ from app import database, models
 from app.routers import chat_conversation_settings_routes as chat_settings
 from app.schema_sync import sync_schema
 from app.services import media_service
+from media_support import tiny_video
 
 
 # ---------------------------------------------------------------- helpers
@@ -193,7 +194,7 @@ def test_sending_text_image_video_keeps_preferences(client, db, chat, tmp_static
                        files={"file": ("p.jpg", io.BytesIO(jpg), "image/jpeg")}).status_code == 201
     client.login(a)
     assert client.post(f"/api/chat/conversations/{cid}/media",
-                       files={"file": ("v.mp4", io.BytesIO(b"\x00" * 64), "video/mp4")}).status_code == 201
+                       files={"file": ("v.mp4", io.BytesIO(tiny_video()), "video/mp4")}).status_code == 201
 
     assert _stored_prefs(db, cid) == before
     assert _get(client, a, cid)["mode"] == mode_before

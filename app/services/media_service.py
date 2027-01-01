@@ -51,8 +51,9 @@ SAFE_EXTENSIONS = {
     "audio": {".mp3", ".m4a", ".aac", ".wav", ".webm", ".ogg"},
 }
 _IMAGE_TYPE_DEFAULT_EXT = {"image/jpeg": ".jpg", "image/png": ".png", "image/webp": ".webp", "image/gif": ".gif"}
-_IMAGE_FORMAT_TO_MIME = {"JPEG": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "GIF": "image/gif"}
-MAX_IMAGE_PIXELS = 40_000_000
+# MPO = a JPEG with extra data inside (Samsung / Pixel portrait and HDR photos)
+_IMAGE_FORMAT_TO_MIME = {"JPEG": "image/jpeg", "MPO": "image/jpeg", "PNG": "image/png", "WEBP": "image/webp", "GIF": "image/gif"}
+MAX_IMAGE_PIXELS = 64_000_000        # a 50 MP phone photo fits
 
 
 def sniff_image_type(head: bytes) -> str | None:
@@ -81,6 +82,7 @@ def _public_url(relative_path: str) -> str:
 # ffprobe afterwards as before.
 _SNIFFABLE_VIDEO_TYPES = {"", "application/octet-stream", "binary/octet-stream", "video/*", "video/3gpp",
                           "video/3gpp2", "video/x-m4v", "video/mp4v-es", "video/mpeg4"}
+_SNIFFABLE_IMAGE_TYPES = {"", "application/octet-stream", "binary/octet-stream", "image/*", "image/jpg", "image/pjpeg"}
 _AUDIO_ONLY_BRANDS = {b"M4A ", b"M4B ", b"M4P "}
 
 
@@ -113,6 +115,7 @@ def save_upload_file(
     verify_image_content: bool = False,
     max_image_bytes: int | None = None,
     playable: bool = False,
+    check_video: bool = True,
 ) -> tuple[str, str]:
     """
     Validates and saves an uploaded file. Returns (public_url, kind) where
@@ -123,6 +126,9 @@ def save_upload_file(
     `playable=True` also converts a video every phone can't play (see
     ensure_playable). Reels and long videos don't need it: they are converted
     when they are rendered / published.
+
+    `check_video=False` stores a video nobody can play too: only for drafts,
+    which are checked before they can be published.
     """
     content_type = (file.content_type or "").lower().split(";")[0].strip()
     sniffed_ext = None
@@ -132,6 +138,12 @@ def save_upload_file(
         sniffed_ext = _sniff_video_container(file)
         if sniffed_ext is not None:
             content_type = {".mov": "video/quicktime", ".webm": "video/webm"}.get(sniffed_ext, "video/mp4")
+    if sniffed_ext is None and content_type in _SNIFFABLE_IMAGE_TYPES:
+        file.file.seek(0)
+        real_image = sniff_image_type(file.file.read(32))
+        file.file.seek(0)
+        if real_image is not None:
+            content_type, sniffed_ext = real_image, _IMAGE_TYPE_DEFAULT_EXT[real_image]
 
     if content_type in ALLOWED_IMAGE_TYPES:
         kind = "image"
@@ -219,7 +231,7 @@ def save_upload_file(
 
     if kind == "video":
         try:
-            if is_cut_off_video(target_path):
+            if is_cut_off_video(target_path) or (check_video and is_unreadable_video(target_path)):
                 raise ValueError("The video file is incomplete or damaged. Please upload it again")
             if playable:
                 ensure_playable(_public_url(f"{subfolder}/{filename}"))
@@ -662,6 +674,15 @@ def is_cut_off_video(path: Path) -> bool:
             return False
     names, complete = _boxes(path)
     return not complete and b"moov" not in names
+
+
+def is_unreadable_video(path: Path) -> bool:
+    """Not one picture can be decoded. False when FFmpeg itself can't run."""
+    try:
+        return subprocess.run(["ffmpeg", "-v", "error", "-i", str(path), "-map", "0:v:0", "-frames:v", "1", "-f", "null", "-"],
+                              capture_output=True, timeout=60).returncode != 0
+    except (OSError, subprocess.SubprocessError):
+        return False
 
 
 def playback_problem(public_url: str) -> str | None:

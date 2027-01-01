@@ -229,10 +229,8 @@ async def _put_chunk(request: Request, db: Session, model, uid: str, user,
     # Last chunk: move into the public media folder (a rename on the same
     # disk — no second copy) and queue processing.
     folder = "reels" if model is models.Reel else "videos"
-    ext = os.path.splitext(file_name or "")[1].lower() or ".mp4"
-    if not re.fullmatch(r"\.[a-z0-9]{1,5}", ext):
-        ext = ".mp4"
-    filename = f"{uuid.uuid4().hex}{ext}"
+    # Always .mp4, as in save_upload_file: the job converts it under this name.
+    filename = f"{uuid.uuid4().hex}.mp4"
     target_dir = media_service.STATIC_ROOT / folder
     target_dir.mkdir(parents=True, exist_ok=True)
     await run_in_threadpool(shutil.move, str(part), str(target_dir / filename))

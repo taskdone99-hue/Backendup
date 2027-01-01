@@ -25,6 +25,7 @@ os.environ.setdefault("DB_PASSWORD", "test")
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pytest
+from media_support import tiny_video
 from fastapi import FastAPI, Request, status
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -106,7 +107,7 @@ def _auth_headers(user_id: int) -> dict:
 
 
 def _fake_video(name: str = "clip.mp4") -> tuple:
-    return (name, b"fake video bytes not real mp4", "video/mp4")
+    return (name, tiny_video(), "video/mp4")
 
 
 @pytest.fixture(scope="module")

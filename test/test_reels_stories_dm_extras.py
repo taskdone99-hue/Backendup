@@ -5,12 +5,26 @@ Smoke tests for the second batch of additions:
 """
 from datetime import datetime, timedelta, timezone
 
+import pytest
+
 from app import models
+from app.services import media_service, video_quality_service
+from media_support import tiny_video
+
+
+@pytest.fixture()
+def stored_media(tmp_path, monkeypatch):
+    """The sound and the reel these tests use, really on disk."""
+    for module in (media_service, video_quality_service):
+        monkeypatch.setattr(module, "STATIC_ROOT", tmp_path)
+    for name in ("audio/1.mp3", "reels/test.mp4"):
+        (tmp_path / name).parent.mkdir()
+        (tmp_path / name).write_bytes(tiny_video())
 
 
 # ---------------------------------------------------------------- audio
 
-def test_reel_can_be_created_with_existing_audio(client, db, make_user, make_reel):
+def test_reel_can_be_created_with_existing_audio(client, db, make_user, make_reel, stored_media):
     owner = make_user("amy")
     audio = models.Audio(title="Cool Beat", artist="DJ Test", audio_url="/static/audio/1.mp3")
     db.add(audio)
@@ -21,7 +35,7 @@ def test_reel_can_be_created_with_existing_audio(client, db, make_user, make_ree
     resp = client.post(
         "/api/reels",
         data={"title": "Test title", "caption": "test", "audio_id": str(audio.id)},
-        files={"file": ("clip.mp4", b"fake video bytes", "video/mp4")},
+        files={"file": ("clip.mp4", tiny_video(), "video/mp4")},
     )
     assert resp.status_code == 201, resp.text
     body = resp.json()
@@ -67,7 +81,7 @@ def test_audio_trending_ranks_by_usage(client, db, make_user, make_reel):
     assert items[0]["reels_count"] == 2
 
 
-def test_remix_backfills_audio_and_lists_under_remixes(client, db, make_user, make_reel):
+def test_remix_backfills_audio_and_lists_under_remixes(client, db, make_user, make_reel, stored_media):
     owner = make_user("dan")
     remixer = make_user("eve")
     original = make_reel(owner)
@@ -77,7 +91,7 @@ def test_remix_backfills_audio_and_lists_under_remixes(client, db, make_user, ma
     resp = client.post(
         f"/api/reels/uid/{original.video_uid}/audio-remix",
         data={"title": "Test title", "caption": "my remix"},
-        files={"file": ("remix.mp4", b"fake video bytes", "video/mp4")},
+        files={"file": ("remix.mp4", tiny_video(), "video/mp4")},
     )
     assert resp.status_code == 201, resp.text
     remix_body = resp.json()
