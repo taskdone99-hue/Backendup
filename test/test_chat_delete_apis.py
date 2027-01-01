@@ -4,6 +4,7 @@ import json
 import zipfile
 
 import pytest
+from sqlalchemy import event
 from sqlalchemy.exc import IntegrityError
 
 from app import models
@@ -360,3 +361,49 @@ def test_bulk_delete_conversations_bad_requests(client, dm):
     client.login(None)
     assert client.post(BULK_CHATS, json={"conversation_ids": [cid]}).status_code == 401
     assert _inbox(client, a, cid) is not None
+
+
+def test_conversation_delete_locks_the_chat_and_commits_once(client, db, dm):
+    """SQLite can't run two deletes at once, so check what makes it safe on
+    MySQL: the chat row is locked before anything is read, and one commit."""
+    a, b, cid = dm
+    _send(client, a, cid, "hello")
+    seen = []
+
+    def on_query(state):
+        seen.append("lock" if getattr(state.statement, "_for_update_arg", None) is not None else "read")
+
+    def on_commit(session):
+        seen.append("commit")
+
+    for user in (a, b):
+        user_id = user.id
+        seen.clear()
+        event.listen(db, "do_orm_execute", on_query)
+        event.listen(db, "after_commit", on_commit)
+        try:
+            chat_routes._delete_conversation_for(db, cid, user_id)
+        finally:
+            event.remove(db, "do_orm_execute", on_query)
+            event.remove(db, "after_commit", on_commit)
+        assert seen[0] == "lock" and seen.count("commit") == 1 and seen[-1] == "commit"
+    assert db.query(models.Conversation).filter_by(id=cid).count() == 0      # both deleted it
+    assert db.query(models.Message).filter_by(conversation_id=cid).count() == 0
+
+
+def test_sending_into_a_chat_that_was_just_removed_is_404(client, db, dm, monkeypatch):
+    a, b, cid = dm
+    client.login(a)
+    real_commit, failed = db.commit, []
+
+    def commit():
+        if not failed and any(isinstance(x, models.Message) for x in db.new):
+            failed.append(True)          # what MySQL does: the chat is gone, the foreign key fails
+            db.rollback()
+            db.delete(db.get(models.Conversation, cid))
+            real_commit()
+            raise IntegrityError("insert", {}, Exception(1452, "foreign key"))
+        real_commit()
+    monkeypatch.setattr(db, "commit", commit)
+    r = client.post(f"/api/chat/conversations/{cid}/messages", json={"content": "late"})
+    assert failed and r.status_code == 404 and r.json() == {"message": "Conversation not found"}
