@@ -848,6 +848,8 @@ def gender_breakdown(viewers) -> dict:
         value = getattr(viewer.gender, "value", viewer.gender)
         if value in counts:
             counts[value] += 1
+        elif value == "other":  # listed only when somebody chose it
+            counts["other"] = 1
     return _breakdown("gender", counts)
 
 

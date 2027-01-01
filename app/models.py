@@ -43,6 +43,7 @@ class Gender(str, enum.Enum):
     female = "female"
     non_binary = "non_binary"
     prefer_not_to_say = "prefer_not_to_say"
+    other = "other"
 
 
 class MediaType(str, enum.Enum):
@@ -245,6 +246,10 @@ class PendingSignup(Base):
     succeeds for purpose=signup — this keeps unverified identifiers/usernames
     from permanently reserving a spot, matching Instagram's "you're not
     signed up until you enter the code" behavior.
+
+    The step-by-step signup (app/services/signup_service.py) uses the same row:
+    it starts with only the identifier, and the other fields follow after the
+    OTP. Only those rows have `session_expires_at`.
     """
 
     __tablename__ = "pending_signups"
@@ -253,10 +258,15 @@ class PendingSignup(Base):
     # One pending signup per identifier; a repeat /register call overwrites it.
     identifier = Column(String(255), unique=True, index=True, nullable=False)
     channel = Column(Enum(OTPChannel), nullable=False)
-    username = Column(String(30), nullable=False)
-    hashed_password = Column(String(255), nullable=False)
-    date_of_birth = Column(Date, nullable=False)
+    username = Column(String(30), nullable=True)
+    hashed_password = Column(String(255), nullable=True)
+    date_of_birth = Column(Date, nullable=True)
     gender = Column(Enum(Gender), nullable=True)
+    full_name = Column(String(100), nullable=True)
+    bio = Column(String(150), nullable=True)
+    avatar_url = Column(String(500), nullable=True)
+    session_expires_at = Column(DateTime(timezone=True), nullable=True)
+    session_token_hash = Column(String(255), unique=True, index=True, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
 
@@ -1840,6 +1850,10 @@ class ConversationParticipant(Base):
     # message arrives. NULL = never deleted.
     deleted_at = Column(DateTime(timezone=True), nullable=True)
     cleared_before_message_id = Column(Integer, nullable=True)
+    # Group "delete chat" (for me only): still a member, history kept. The
+    # group is not in this participant's chat list until a message with a
+    # higher id arrives. NULL = never deleted.
+    list_hidden_until_message_id = Column(Integer, nullable=True)
     # Disappearing Messages: this participant's own ON/OFF preference. The
     # chat is in disappearing mode only when EVERY participant's preference
     # is ON (1:1 chat: user_a_enabled AND user_b_enabled); one OFF = regular.
@@ -1850,10 +1864,6 @@ class ConversationParticipant(Base):
     # stays in the Media tab. NULL = same as cleared_before_message_id.
     media_cleared_before_message_id = Column(Integer, nullable=True)
 
-    # Group "delete chat" (for me only): still a member, history kept. The
-    # group is not in this participant's chat list until a message with a
-    # higher id arrives. NULL = never deleted.
-    list_hidden_until_message_id = Column(Integer, nullable=True)
     conversation = relationship("Conversation", back_populates="participants")
     user = relationship("User", foreign_keys=[user_id])
 
