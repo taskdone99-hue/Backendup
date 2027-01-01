@@ -8,6 +8,7 @@ from fastapi import (
 from typing import Literal
 
 from sqlalchemy import and_, exists, func, not_, or_, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 from pydantic import BaseModel, Field
 
@@ -1624,6 +1625,13 @@ def _delete_conversation_for(db: Session, conversation_id: int, user_id: int) ->
     removing just the caller's ConversationParticipant row; once nobody
     is left in a conversation, it (and its messages) are deleted outright.
     """
+    # One at a time per chat: deletes, and new messages (their foreign key needs
+    # this row), wait here. Rolled back first so that what is read after the
+    # wait is current, not a snapshot from before it.
+    db.rollback()
+    db.query(models.Conversation.id).filter(
+        models.Conversation.id == conversation_id
+    ).with_for_update().first()
     conversation = _get_conversation_or_404(db, conversation_id)
     my_participant = _get_participant_or_403(db, conversation_id, user_id)
 
@@ -1640,28 +1648,17 @@ def _delete_conversation_for(db: Session, conversation_id: int, user_id: int) ->
         my_participant.cleared_before_message_id = last_id
         my_participant.media_cleared_before_message_id = None
         my_participant.last_read_message_id = max(my_participant.last_read_message_id or 0, last_id)
-        db.commit()
-        if all(p.deleted_at is not None and chat_read_service.hidden_before(p) >= last_id
-               for p in conversation.participants):
-            db.delete(conversation)  # both people deleted it: nobody can see it any more
-            db.commit()
-        return
+        nobody_left = all(p.deleted_at is not None and chat_read_service.hidden_before(p) >= last_id
+                          for p in conversation.participants)
+    else:
+        if conversation.is_group:
+            _hand_off_admin_if_last(conversation, user_id)
+        db.delete(my_participant)
+        nobody_left = not others
 
-    if conversation.is_group:
-        _hand_off_admin_if_last(conversation, user_id)
-
-    db.delete(my_participant)
-    db.commit()
-
-    remaining = (
-        db.query(models.ConversationParticipant)
-        .filter(models.ConversationParticipant.conversation_id == conversation_id)
-        .count()
-    )
-    if remaining == 0:
-        conversation = _get_conversation_or_404(db, conversation_id)
+    if nobody_left:
         db.delete(conversation)  # cascades messages, reactions, statuses
-        db.commit()
+    db.commit()
 
 
 @router.delete("/conversations/{conversation_id}", response_model=schemas.MessageResponse)
@@ -1691,6 +1688,7 @@ def bulk_delete_conversations(
             _delete_conversation_for(db, conversation_id, user_id)
             results.append(_delete_result("conversation_id", conversation_id, "deleted", "Conversation deleted"))
         except HTTPException as exc:
+            db.rollback()  # release the lock on this chat
             results.append(_delete_result(
                 "conversation_id", conversation_id,
                 "not_found" if exc.status_code == status.HTTP_404_NOT_FOUND else "forbidden", exc.detail))
@@ -1989,7 +1987,12 @@ async def _create_and_dispatch_message(
             title=option.title, action=option.action, display_order=position,
             url=getattr(option, "url", None),
         ))
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        _get_conversation_or_404(db, conversation_id)  # everyone deleted the chat meanwhile
+        raise
     db.refresh(message)
 
     my_participant = _get_participant_or_403(db, conversation_id, current_user.id)
