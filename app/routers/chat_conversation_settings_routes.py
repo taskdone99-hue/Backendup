@@ -721,7 +721,8 @@ def export_chat(conversation_id: int, payload: ChatExportIn | None = None, db: S
         .outerjoin(models.User, models.User.id == models.Message.sender_id)
         .filter(models.Message.conversation_id == conversation_id,
                 models.Message.is_deleted.is_(False),
-                models.Message.id > chat_read_service.hidden_before(me))
+                models.Message.id > chat_read_service.hidden_before(me),
+                chat_read_service.not_deleted_for(user.id))
         .order_by(models.Message.id.asc())
         .all()
     )
@@ -808,7 +809,8 @@ async def clear_chat_history(conversation_id: int, payload: ClearHistoryIn | Non
     starred_ids = [r.message_id for r in starred_q.all()]
     cleared_q = db.query(func.count(models.Message.id)).filter(
         models.Message.conversation_id == conversation_id, models.Message.id > hidden,
-        models.Message.id <= last_id, models.Message.is_deleted.is_(False))
+        models.Message.id <= last_id, models.Message.is_deleted.is_(False),
+        chat_read_service.not_deleted_for(user.id))
     if starred_ids and not payload.clear_starred:
         cleared_q = cleared_q.filter(models.Message.id.notin_(starred_ids))
     cleared = cleared_q.scalar() or 0

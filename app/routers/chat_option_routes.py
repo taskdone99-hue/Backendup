@@ -35,7 +35,7 @@ from app.routers.chat_routes import (
     _to_message_out,
 )
 from app.services import chat_option_service as svc
-from app.services import comment_automation_service
+from app.services import chat_read_service, comment_automation_service
 from app.ws_manager import manager
 
 router = APIRouter(prefix="/api/chat", tags=["chat-options"])
@@ -89,7 +89,7 @@ async def _push_options_changed(db: Session, message: models.Message, actor: mod
     same "message_edited" socket event the client already handles. Built per
     recipient so a disabled option is never leaked to them."""
     for uid in _conversation_participant_ids(db, message.conversation_id):
-        if uid == actor.id:
+        if uid == actor.id or chat_read_service.deleted_for_me_ids(db, uid, [message.id]):
             continue
         out = _to_message_out(db, message, viewer_id=uid)
         await manager.send_to_users(
@@ -237,7 +237,7 @@ async def create_options(
     participants receive a live `message_edited` socket event.
     """
     svc.require_eligible_sender(db, current_user)
-    message = _get_message_or_404(db, payload.message_id)
+    message = _get_message_or_404(db, payload.message_id, current_user.id)
     _require_editable(db, message, current_user)
 
     existing = list(message.options)
@@ -307,6 +307,7 @@ def get_conversation_options(
     query = db.query(models.Message).filter(
         models.Message.conversation_id == conversation_id,
         models.Message.is_deleted.is_(False),
+        chat_read_service.not_deleted_for(current_user.id),
         or_(and_(models.Message.sender_id == current_user.id, any_option), enabled_option),
     )
     total = query.count()
@@ -435,7 +436,7 @@ async def select_option(
       is not counted twice (analytics count distinct users).
     - Different options on the same message may each be selected.
     """
-    message = _get_message_or_404(db, message_id)
+    message = _get_message_or_404(db, message_id, current_user.id)
     _get_participant_or_403(db, message.conversation_id, current_user.id)
     _reject_if_blocked_in_conversation(db, message.conversation_id, current_user.id)
     if message.is_deleted:

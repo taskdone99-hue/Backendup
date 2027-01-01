@@ -174,11 +174,12 @@ def role_of(user_id: int, admin_ids: set[int]) -> str:
 
 def shared_counts(
     db: Session, conversation_id: int, sender_id: int | None = None, after_id: int = 0,
-    media_after_id: int | None = None,
+    media_after_id: int | None = None, viewer_id: int | None = None,
 ) -> tuple[int, int]:
     """(media_count, links_count) for one conversation, optionally only what
     `sender_id` sent, and only messages newer than `after_id` (history the
-    viewer deleted is not counted). Two COUNT queries, no rows loaded."""
+    viewer deleted is not counted, nor single messages `viewer_id` deleted
+    for themselves). Two COUNT queries, no rows loaded."""
     base = [
         models.Message.conversation_id == conversation_id,
         models.Message.is_deleted.is_(False),
@@ -186,6 +187,8 @@ def shared_counts(
     ]
     if sender_id is not None:
         base.append(models.Message.sender_id == sender_id)
+    if viewer_id is not None:
+        base.append(not_deleted_for(viewer_id))
     media_base = base if media_after_id is None else [*base[:2], models.Message.id > media_after_id, *base[3:]]
     media = db.execute(
         select(func.count(models.Message.id)).where(*media_base, models.Message.media_url.isnot(None))
@@ -199,6 +202,23 @@ def shared_counts(
 # ---------------------------------------------------------------------------
 # 1:1 chats: delete-for-me + repairing chats where one person's row is gone
 # ---------------------------------------------------------------------------
+
+def not_deleted_for(user_id: int):
+    """Filter for a query on Message: leave out the messages this user deleted
+    with "delete for me". Every query that shows messages to a user needs it."""
+    MD = models.MessageDeletion
+    return ~(select(MD.id).where(MD.message_id == models.Message.id, MD.user_id == user_id)
+             .correlate(models.Message).exists())
+
+
+def deleted_for_me_ids(db: Session, user_id: int, message_ids: Iterable[int]) -> set[int]:
+    """Which of these messages the user deleted for themselves."""
+    ids = set(message_ids)
+    if not ids:
+        return set()
+    return {r[0] for r in db.query(models.MessageDeletion.message_id).filter(
+        models.MessageDeletion.user_id == user_id, models.MessageDeletion.message_id.in_(ids)).all()}
+
 
 def hidden_before(participant) -> int:
     """Messages with id <= this are hidden for that participant (they
