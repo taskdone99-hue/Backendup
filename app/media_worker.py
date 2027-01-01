@@ -12,12 +12,20 @@ them) are found and repaired with:
     python -m app.media_worker --check-videos      only lists them, changes nothing
     python -m app.media_worker --fix-videos        converts them; URLs stay the same and
                                                    the originals are kept in ./media_originals
+
+Uploads that never finished, profile pictures that don't load and the address
+of the stored links are listed (changes nothing) with:
+
+    python -m app.media_worker --check-uploads
 """
 import argparse
 import logging
 import signal
 import threading
+from collections import Counter
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from app import database, models
 from app.services import media_jobs, media_service, video_render_service
@@ -63,15 +71,54 @@ def check_videos(db, fix: bool = False) -> dict:
     return done
 
 
+def check_uploads(db) -> dict:
+    """Read only. Uploads still unfinished after an hour, broken profile
+    pictures, and which address the stored links point to."""
+    before = datetime.now(timezone.utc) - timedelta(hours=1)
+    found = {"stuck": [], "avatars": [], "links": Counter()}
+    for kind, model in (("reel", models.Reel), ("video", models.Video)):
+        for row in db.query(model).filter(model.upload_status.in_(("UPLOADING", "PROCESSING")), model.created_at < before):
+            job = media_jobs.latest_job_for(db, kind, row.id)
+            found["stuck"].append((kind, row.video_uid, row.upload_status))
+            print(f"STUCK    {kind} {row.video_uid}: {row.upload_status} since {row.created_at:%Y-%m-%d %H:%M}, "
+                  f"file {'yes' if row.video_url else 'no'}, job {f'{job.status} on {job.locked_by}: {job.error}' if job else 'none'}")
+    for row in db.query(models.UploadSession).filter(models.UploadSession.status.in_(("UPLOADED", "PROCESSING")),
+                                                     models.UploadSession.updated_at < before):
+        found["stuck"].append(("upload", row.upload_uid, row.status))
+        print(f"STUCK    upload {row.upload_uid}: {row.status} {row.step or ''}")
+    for user_id, url in db.query(models.User.id, models.User.avatar_url).filter(models.User.avatar_url.isnot(None)):
+        path = media_service._local_path_from_url(url)
+        try:
+            problem = None if path is None else media_service.check_raw_image(path)
+        except FileNotFoundError:
+            problem = "file missing (404)"
+        except (ValueError, OSError):
+            problem = "not a readable image"
+        if problem:
+            found["avatars"].append((user_id, problem))
+            print(f"PROBLEM  avatar of user {user_id}: {problem}  {url}")
+    for column in (models.User.avatar_url, models.Reel.video_url, models.Video.video_url, models.PostMedia.media_url):
+        for (url,) in db.query(column).filter(column.isnot(None)):
+            parts = urlsplit(url)
+            found["links"][f"{parts.scheme}://{parts.netloc}" if parts.netloc else "(no address)"] += 1
+    print(f"{len(found['stuck'])} stuck upload(s), {len(found['avatars'])} broken profile picture(s)")
+    print(f"PUBLIC_BASE_URL is {media_service.PUBLIC_BASE_URL or '(empty)'}; stored links: {dict(found['links'])}")
+    return found
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Background media worker")
     parser.add_argument("--check-videos", action="store_true", help="list published videos phones can't play")
     parser.add_argument("--fix-videos", action="store_true", help="convert them (originals are kept)")
+    parser.add_argument("--check-uploads", action="store_true", help="list stuck uploads and broken profile pictures")
     args = parser.parse_args()
-    if args.check_videos or args.fix_videos:
+    if args.check_videos or args.fix_videos or args.check_uploads:
         db = database.SessionLocal()
         try:
-            check_videos(db, fix=args.fix_videos)
+            if args.check_uploads:
+                check_uploads(db)
+            if args.check_videos or args.fix_videos:
+                check_videos(db, fix=args.fix_videos)
         finally:
             db.close()
         return

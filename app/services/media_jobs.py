@@ -16,8 +16,9 @@ Design:
     FFmpeg runs as a subprocess from those threads, never on the event loop.
   * Retries: transient errors retry with backoff (30 s, 2 min, 10 min) up to
     max_attempts; a file that can't be valid (unreadable, too long, wrong
-    orientation) fails at once. Jobs stuck in `processing` (crashed worker)
-    are re-queued after MEDIA_JOB_STALE_MINUTES.
+    orientation) fails at once. A running job is marked alive every 30 s;
+    after a restart this server re-queues what it left in `processing` within
+    minutes, another server's job after MEDIA_JOB_STALE_MINUTES.
   * Cleanup: a permanently invalid upload's files are deleted immediately;
     a job that failed after retries keeps its original for
     MEDIA_FAILED_RETENTION_HOURS so POST /api/media/jobs/{id}/retry can
@@ -39,7 +40,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import or_
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from app import models
@@ -49,6 +50,8 @@ logger = logging.getLogger("media_jobs")
 
 BACKOFF_SECONDS = [30, 120, 600]
 STALE_AFTER = timedelta(minutes=int(os.getenv("MEDIA_JOB_STALE_MINUTES", "30")))
+ALIVE_SECONDS = 30
+DEAD_AFTER = timedelta(minutes=2)       # this server's own jobs: 4 missed signs of life
 FAILED_RETENTION = timedelta(hours=int(os.getenv("MEDIA_FAILED_RETENTION_HOURS", "24")))
 CHUNK_RETENTION = timedelta(hours=24)
 POLL_SECONDS = float(os.getenv("MEDIA_WORKER_POLL_SECONDS", "5"))
@@ -62,6 +65,7 @@ _push_wakeup = threading.Event()
 _fan_out_wakeup = threading.Event()
 
 _wakeup = threading.Event()
+_active: set[int] = set()       # jobs this process is working on right now
 
 
 class PermanentMediaError(Exception):
@@ -487,23 +491,34 @@ def retry(db: Session, job: models.MediaProcessingJob) -> None:
 # Housekeeping
 # ---------------------------------------------------------------------------
 
+def keep_alive(db: Session) -> None:
+    if _active:
+        db.query(models.MediaProcessingJob).filter(
+            models.MediaProcessingJob.id.in_(list(_active)), models.MediaProcessingJob.status == "processing",
+            models.MediaProcessingJob.locked_by == WORKER_ID,
+        ).update({"locked_at": _now()}, synchronize_session=False)
+        db.commit()
+
+
 def recover_stale(db: Session) -> int:
-    cutoff = _now() - STALE_AFTER
-    stale = (
-        db.query(models.MediaProcessingJob)
-        .filter(models.MediaProcessingJob.status == "processing",
-                models.MediaProcessingJob.locked_at < cutoff)
-        .all()
-    )
+    Job = models.MediaProcessingJob
+    # Only this server's jobs are taken over quickly: another server sharing
+    # the database may run a version that doesn't mark its jobs alive.
+    abandoned = (Job.status == "processing", or_(
+        Job.locked_at < _now() - STALE_AFTER,
+        and_(Job.locked_by.startswith(f"{socket.gethostname()}:", autoescape=True), Job.locked_at < _now() - DEAD_AFTER)))
+    stale = db.query(Job).filter(*abandoned).all()
     for job in stale:
         if job.attempts < job.max_attempts:
-            job.status, job.locked_at, job.locked_by = "queued", None, None
-            job.error = "worker stopped while processing; re-queued"
+            db.query(Job).filter(Job.id == job.id, *abandoned).update({     # unless another process was faster
+                "status": "queued", "locked_at": None, "locked_by": None,
+                "error": "worker stopped while processing; re-queued"}, synchronize_session=False)
         else:
             target = None if job.kind in (UPLOAD_JOB, *NOTIFICATION_JOBS) else (
                 db.query(_target_model(job.target_type)).filter_by(id=job.target_id).first())
             _fail(db, job, target, "worker stopped while processing", permanent=False)
     db.commit()
+    _recover_uploads(db)
     return len(stale)
 
 
@@ -907,6 +922,25 @@ def _content_job(db: Session, row: models.UploadSession) -> models.MediaProcessi
     return (db.query(models.MediaProcessingJob)
             .filter_by(target_type=row.content_type, target_id=row.content_id, kind=f"{row.content_type}_create")
             .order_by(models.MediaProcessingJob.id.desc()).first())
+
+
+def _recover_uploads(db: Session) -> None:
+    """Background uploads the server stopped on between two steps: no job is
+    left that would end them, so the app would wait forever."""
+    Job = models.MediaProcessingJob
+    for row in db.query(models.UploadSession).filter(
+            models.UploadSession.status.in_(("UPLOADED", "PROCESSING")),
+            models.UploadSession.updated_at < _now() - DEAD_AFTER).limit(200).all():
+        upload_job = (db.query(Job).filter_by(target_type="upload", target_id=row.id, kind=UPLOAD_JOB)
+                      .order_by(Job.id.desc()).first())
+        jobs = [job for job in (upload_job, _content_job(db, row)) if job is not None]
+        if any(job.status in ("queued", "processing") for job in jobs):
+            continue
+        if jobs and jobs[-1].status == "failed":
+            _content_job_done(db, jobs[-1])
+        else:       # safe to run again: it never creates the content twice
+            enqueue(db, user_id=row.user_id, target_type="upload", target_id=row.id, kind=UPLOAD_JOB,
+                    source_url=f"upload:{row.upload_uid}")
 
 
 def retry_upload(db: Session, row: models.UploadSession) -> None:
@@ -1338,6 +1372,7 @@ def run_fan_out(session_factory) -> int:
     try:
         while (job_id := next((i for kind in NOTIFICATION_JOBS if (i := claim_next(db, kind))), None)) is not None:
             job = db.get(models.MediaProcessingJob, job_id)
+            _active.add(job_id)
             try:
                 if job.kind == PUSH_JOB:
                     count = notification_service.notify_new_story(db, job.target_id)
@@ -1355,6 +1390,8 @@ def run_fan_out(session_factory) -> int:
                     db.commit()
                 else:
                     _fail(db, job, None, str(exc), permanent=False)
+            finally:
+                _active.discard(job_id)
             done += 1
     finally:
         db.close()
@@ -1370,7 +1407,11 @@ def run_pending(session_factory, limit: int | None = None) -> int:
             job_id = claim_next(db)
             if job_id is None:
                 return done
-            process(db, job_id)
+            _active.add(job_id)
+            try:
+                process(db, job_id)
+            finally:
+                _active.discard(job_id)
             done += 1
         finally:
             db.close()
@@ -1397,6 +1438,9 @@ class MediaWorker:
             t = threading.Thread(target=self._notification_loop, args=(run, wakeup), name=name, daemon=True)
             t.start()
             self._pool.append(t)
+        t = threading.Thread(target=self._watch, name="job-watch", daemon=True)
+        t.start()
+        self._pool.append(t)
         logger.info("media worker started with %s thread(s)", self.threads)
 
     def stop(self) -> None:
@@ -1417,13 +1461,26 @@ class MediaWorker:
                 logger.exception("notification worker loop error")
             wakeup.wait(POLL_SECONDS)
 
+    def _watch(self) -> None:
+        """Its own thread: the others can be busy with FFmpeg for many minutes."""
+        while not self._stop.is_set():
+            try:
+                db = self.session_factory()
+                try:
+                    keep_alive(db)
+                    recover_stale(db)
+                finally:
+                    db.close()
+            except Exception:  # noqa: BLE001 - a worker thread must never die
+                logger.exception("job watch failed")
+            self._stop.wait(ALIVE_SECONDS)
+
     def _housekeeping(self) -> None:
         if time.monotonic() - self._housekeeping_at < 300:
             return
         self._housekeeping_at = time.monotonic()
         db = self.session_factory()
         try:
-            recover_stale(db)
             cleanup(db)
             cleanup_uploads(db)
         except Exception:  # noqa: BLE001

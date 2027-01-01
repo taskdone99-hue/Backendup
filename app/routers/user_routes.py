@@ -376,7 +376,7 @@ def upload_avatar(
         )
 
     old_url = current_user.avatar_url
-    url, _kind = save_upload_file(file, "avatars", allow_video=False)
+    url, _kind = save_upload_file(file, "avatars", allow_video=False, verify_image_content=True)
 
     current_user.avatar_url = url
     db.commit()

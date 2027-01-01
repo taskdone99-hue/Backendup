@@ -224,7 +224,7 @@ def _store_upload(file, clip_files, clip_specs, folder, editor_state=None):
             joined = clip_service.store_and_join(clip_files, clip_specs, folder, editor_state=editor_state,
                                                  max_total_seconds=clip_service.REEL_MAX_SECONDS)
         return joined["video_url"], "video", joined
-    url, kind = save_upload_file(file, folder, allow_video=True)
+    url, kind = save_upload_file(file, folder, allow_video=True, check_video=False)
     return url, kind, None
 
 
@@ -410,6 +410,11 @@ def upload_video(
     return _upload(db, models.Video, video_uid, file, user, "videos", request, clip_files, clip_specs)
 
 
+# The file was checked and converted inside the upload request: there is no job
+# to poll, the app goes on with POST .../complete.
+_PROCESSED = {"upload_id": None, "status": "completed", "progress": 100, "attempts": 1, "error": None, "status_url": None}
+
+
 def _status(db, model, uid, user):
     row = _get(db, model, uid, user)
 
@@ -421,7 +426,11 @@ def _status(db, model, uid, user):
         "thumbnail_url": row.thumbnail_url,
     }
     job = media_jobs.latest_job_for(db, "reel" if model is models.Reel else "video", row.id)
-    if job is not None:
+    if job is not None and job.kind == "lifecycle_upload" and row.video_url and job.source_url != row.video_url:
+        job = None      # it was for a file that has been replaced since
+    if job is None and row.video_url and row.upload_status == "PROCESSING":
+        body["processing"] = _PROCESSED
+    elif job is not None:
         body["processing"] = {
             "upload_id": job.upload_id, "status": job.status, "progress": job.progress,
             "attempts": job.attempts, "error": job.error if job.status == "failed" else None,

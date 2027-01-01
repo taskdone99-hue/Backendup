@@ -397,7 +397,7 @@ async def upload_group_avatar(
     """Admins only. Image upload (same validation as profile pictures)."""
     conversation = _get_conversation_or_404(db, conversation_id)
     _require_admin(db, conversation, current_user.id)
-    url, _kind = save_upload_file(file, "group_avatars")
+    url, _kind = save_upload_file(file, "group_avatars", verify_image_content=True)
     conversation.avatar_url = url
     db.commit()
     await _notify_group_updated(db, conversation_id, current_user.id, "avatar")
