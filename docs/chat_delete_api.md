@@ -7,11 +7,12 @@
 | Delete many messages | `POST /api/chat/messages/bulk-delete` |
 | Delete one conversation for me | `DELETE /api/chat/conversations/{conversation_id}` |
 | Delete many conversations for me | `POST /api/chat/conversations/bulk-delete` |
+| Clear the whole chat for me | `POST /api/chat/conversations/{conversation_id}/clear` |
 
 Requests that the app already sends (no `scope`) work and answer as before.
 
 **Headers, every request:** `Authorization: Bearer <access_token>`.
-The two `POST` requests also need `Content-Type: application/json`. The `DELETE` requests have no body.
+`POST` requests with a body also need `Content-Type: application/json`. The `DELETE` requests have no body.
 
 **Who may do what**
 
@@ -19,6 +20,7 @@ The two `POST` requests also need `Content-Type: application/json`. The `DELETE`
 |---|---|---|
 | Which messages | any message in a chat you are in | only messages you sent |
 | Who stops seeing it | only you | all participants; they see "This message was deleted" |
+| Own and other people's messages selected together | allowed | `403`, nothing is deleted |
 | You are not in the chat (or left it) | `403` | `403` |
 
 There is no time limit on deleting for everyone. Neither action can be undone in the app.
@@ -63,7 +65,7 @@ Sending it again gives the same answer and no second live event.
 | `scope` | `"me"` or `"everyone"` | optional, **send it to get a result per message** |
 
 ```json
-{ "chat_id": 12, "message_ids": [501, 502, 503, 999999], "scope": "everyone" }
+{ "chat_id": 12, "message_ids": [501, 502, 999999], "scope": "everyone" }
 ```
 
 `200`, also when some messages failed: check `success` and `results`.
@@ -76,11 +78,10 @@ Sending it again gives the same answer and no second live event.
   "scope": "everyone",
   "deleted_count": 1,
   "deleted_message_ids": [501],
-  "failed_count": 2,
+  "failed_count": 1,
   "results": [
     { "message_id": 501, "success": true, "status": "deleted", "message": "Message deleted" },
     { "message_id": 502, "success": true, "status": "already_deleted", "message": "Message was already deleted" },
-    { "message_id": 503, "success": false, "status": "forbidden", "message": "You can only delete your own messages for everyone" },
     { "message_id": 999999, "success": false, "status": "not_found", "message": "Message not found in this chat" }
   ]
 }
@@ -90,10 +91,15 @@ Sending it again gives the same answer and no second live event.
 |---|---|
 | `deleted` | deleted by this request |
 | `already_deleted` | was deleted before; counts as success, not in `deleted_count` |
-| `forbidden` | someone else's message, only with `scope: "everyone"` |
 | `not_found` | no such message in this chat |
 
 An id sent twice is handled once. When all went well, `success` is `true` and `message` is `"Messages deleted successfully"`.
+
+**Someone else's message in the selection, with `scope: "everyone"`:** `403`, and nothing is deleted. Send the same ids with `scope: "me"`.
+
+```json
+{ "message": "This selection has other people's messages. You can only delete it for yourself" }
+```
 
 **Without `scope`** (as before): deletes your own messages for everyone, all or nothing. One wrong id fails the whole request
 (`404` unknown message, `403` someone else's message).
@@ -147,6 +153,38 @@ An id sent twice is handled once. When all went well, `success` is `true` and `m
   ]
 }
 ```
+
+## Clear the whole chat
+
+`POST /api/chat/conversations/12/clear`
+
+Removes all messages from **your** view: history, links, Media tab, pins, stars, unread count and export. The others keep
+everything, the chat stays in your list, and you stay in the group. Without a body everything is cleared. Optional body:
+
+| Field | Type | |
+|---|---|---|
+| `scope` | `"messages"` or `"messages_and_media"` | default `messages_and_media`; `messages` keeps photos and videos in the Media tab |
+| `clear_starred` | true / false | with a body, starred messages stay unless this is `true` |
+
+`200`
+
+```json
+{
+  "message": "Chat history cleared",
+  "conversation_id": 12,
+  "scope": "messages_and_media",
+  "clear_starred": true,
+  "cleared_count": 48,
+  "media_kept_in_media_tab": false,
+  "starred_cleared_count": 2,
+  "starred_kept_count": 0,
+  "cleared_before_message_id": 731,
+  "conversation_kept": true
+}
+```
+
+Errors: `400` unknown `scope`, `401` no or invalid token, `403` `"You are not a participant in this conversation"` (also for
+an unknown conversation id). Your other devices get the live event `conversation_history_cleared`.
 
 ## Errors
 

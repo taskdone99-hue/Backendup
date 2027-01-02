@@ -279,21 +279,41 @@ def test_bulk_for_everyone_reports_each_message(client, group, events):
     a, b, c, cid = group
     elsewhere = _send(client, a, _chat(client, a, b), "other chat")
     m1, m2, gone = (_send(client, a, cid, t) for t in "123")
-    theirs = _send(client, b, cid, "b")
     client.login(a)
     client.delete(f"/api/chat/messages/{gone}")
     events.clear()
     r = client.post(BULK, json={"chat_id": cid, "scope": "everyone",
-                                "message_ids": [m1, theirs, gone, elsewhere, m2, m1]})
+                                "message_ids": [m1, gone, elsewhere, m2, m1]})
     body = r.json()
-    assert r.status_code == 200 and body["success"] is False and body["failed_count"] == 2
-    assert _statuses(body) == {m1: "deleted", theirs: "forbidden", gone: "already_deleted",
+    assert r.status_code == 200 and body["success"] is False and body["failed_count"] == 1
+    assert _statuses(body) == {m1: "deleted", gone: "already_deleted",
                                elsewhere: "not_found", m2: "deleted"}
     assert body["deleted_message_ids"] == [m1, m2]
     event = {"type": "messages_bulk_deleted", "conversation_id": cid, "message_ids": [m1, m2]}
     assert _got(events, "messages_bulk_deleted") == {a.id: event, b.id: event, c.id: event}
     seen = _messages(client, c, cid)
-    assert seen[m1]["is_deleted"] and seen[m2]["is_deleted"] and not seen[theirs]["is_deleted"]
+    assert seen[m1]["is_deleted"] and seen[m2]["is_deleted"]
+
+
+@pytest.mark.parametrize("already_gone", [False, True])
+def test_mixed_selection_can_only_be_deleted_for_me(client, group, events, already_gone):
+    a, b, c, cid = group
+    mine, theirs = _send(client, a, cid, "a"), _send(client, b, cid, "b")
+    if already_gone:                                                  # b's placeholder is still b's message
+        client.delete(f"/api/chat/messages/{theirs}")
+    events.clear()
+    client.login(a)                                                   # a is the admin: no exception
+    for ids in ([mine, theirs], [theirs], [theirs, 999999, mine]):
+        r = client.post(BULK, json={"chat_id": cid, "scope": "everyone", "message_ids": ids})
+        assert r.status_code == 403
+        assert r.json() == {"message": "This selection has other people's messages. You can only delete it for yourself"}
+    assert events == [] and not _messages(client, c, cid)[mine]["is_deleted"]     # all or nothing
+
+    client.login(a)
+    r = client.post(BULK, json={"chat_id": cid, "scope": "me", "message_ids": [mine, theirs]})
+    assert r.status_code == 200 and r.json()["deleted_message_ids"] == [mine, theirs]
+    assert not {mine, theirs} & set(_messages(client, a, cid))
+    assert {mine, theirs} <= set(_messages(client, b, cid)) and {mine, theirs} <= set(_messages(client, c, cid))
 
 
 def test_bulk_without_scope_answers_as_before(client, dm):
@@ -584,3 +604,94 @@ def test_group_delete_leaves_no_orphans(client, group, dm, db):
         (models.MessageStatus, models.MessageStatus.message_id, models.Message),
     ):
         assert db.query(child).filter(~column.in_(db.query(parent.id))).count() == 0
+
+
+# ---------------------------------------------------------------- clear chat
+
+@pytest.mark.parametrize("body", [None, {}])
+def test_clear_chat_empties_every_view_of_mine_only(client, group, db, events, body):
+    a, b, c, cid = group
+    text = _send(client, b, cid, "see https://example.com")
+    png = io.BytesIO()
+    Image.new("RGB", (20, 20), "red").save(png, "PNG")
+    photo = client.post(f"/api/chat/conversations/{cid}/media",
+                        files={"file": ("p.png", png.getvalue(), "image/png")}).json()["id"]
+    for user in (a, b):
+        client.login(user)
+        assert client.post(f"/api/chat/messages/{text}/favorite").status_code == 200
+    for mid in (text, photo):
+        assert client.post(f"/api/chat/conversations/{cid}/messages/{mid}/pin").status_code == 200
+
+    def counts(user):
+        client.login(user)
+        get = lambda path: client.get(f"/api/chat{path}").json()
+        detail = get(f"/conversations/{cid}?include_shared_media=true")
+        return [get(f"/conversations/{cid}/messages")["total"], get(f"/conversations/{cid}/messages?filter=links")["total"],
+                get(f"/conversations/{cid}/media")["total"], get(f"/conversations/{cid}/pinned-messages")["total"],
+                get(f"/favorites?conversation_id={cid}")["total"], detail["shared_media_count"],
+                detail["shared_links_count"]]
+
+    before = {u.id: counts(u) for u in (a, b, c)}
+    assert before[a.id] == [2, 1, 1, 2, 1, 1, 1]
+    members, rows = _members(db, cid), db.query(models.Message).count()
+    events.clear()
+    client.login(a)
+    r = client.post(f"/api/chat/conversations/{cid}/clear", json=body)
+    assert r.status_code == 200 and r.json()["clear_starred"] is True and r.json()["cleared_count"] == 2
+    assert {uid for uid, _ in events} == {a.id}                       # only my own devices are told
+
+    assert counts(a) == [0] * 7
+    item = _inbox(client, a, cid)                                     # the chat stays in my list
+    assert item["last_message"] is None and item["unread_count"] == 0
+    assert [counts(u) for u in (b, c)] == [before[b.id], before[c.id]]
+    assert _members(db, cid) == members and db.query(models.Message).count() == rows
+
+    client.login(a)                                                   # again: nothing left to clear
+    assert client.post(f"/api/chat/conversations/{cid}/clear").json()["cleared_count"] == 0
+    new = _send(client, b, cid, "new")
+    assert list(_messages(client, a, cid)) == [new]
+
+
+def test_clear_chat_options_keep_starred_and_pinned(client, group):
+    a, b, c, cid = group
+    star, plain = _send(client, b, cid, "star"), _send(client, b, cid, "plain")
+    client.login(a)
+    client.post(f"/api/chat/messages/{star}/favorite")
+    for mid in (star, plain):
+        client.post(f"/api/chat/conversations/{cid}/messages/{mid}/pin")
+    client.post(f"/api/chat/conversations/{cid}/clear", json={"scope": "messages_and_media"})
+    assert list(_messages(client, a, cid)) == [star]
+    pinned = client.get(f"/api/chat/conversations/{cid}/pinned-messages").json()["items"]
+    assert [p["message"]["id"] for p in pinned] == [star]
+
+
+def test_clear_chat_bad_requests(client, group, make_user):
+    a, b, c, cid = group
+    mid = _send(client, a, cid, "keep")
+    url = f"/api/chat/conversations/{cid}/clear"
+    client.login(a)
+    assert client.post(url, json={"scope": "everyone"}).status_code == 400
+    assert client.post("/api/chat/conversations/abc/clear").status_code == 400
+    client.login(c)
+    client.post(f"/api/chat/conversations/{cid}/leave")
+    for user in (c, make_user("outsider")):                           # left / never in the chat
+        client.login(user)
+        r = client.post(url)
+        assert r.status_code == 403 and r.json() == {"message": "You are not a participant in this conversation"}
+    client.login(a)
+    assert client.post("/api/chat/conversations/999999/clear").status_code == 403
+    assert mid in _messages(client, b, cid) and mid in _messages(client, a, cid)
+
+
+def test_clear_chat_locks_the_chat_first(client, db, dm):
+    """A message being sent at the same moment must not be hidden unseen."""
+    a, b, cid = dm
+    seen = []
+    on_query = lambda state: seen.append(getattr(state.statement, "_for_update_arg", None) is not None)
+    client.login(a)
+    event.listen(db, "do_orm_execute", on_query)
+    try:
+        assert client.post(f"/api/chat/conversations/{cid}/clear").status_code == 200
+    finally:
+        event.remove(db, "do_orm_execute", on_query)
+    assert seen[0] is True

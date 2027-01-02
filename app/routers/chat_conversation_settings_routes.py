@@ -785,18 +785,24 @@ def download_chat_export(export_id: str, db: Session = Depends(get_db), user: mo
 class ClearHistoryIn(BaseModel):
     scope: Literal["messages", "messages_and_media"] = Field(
         "messages_and_media", description="messages = Saved messages only (photos and videos stay in the Media tab)")
-    clear_starred: bool = Field(False, description='"Also clear starred messages"')
+    clear_starred: bool = Field(False, description='"Also clear starred messages". An empty request clears them too')
 
 
 @router.post("/{conversation_id}/clear")
 async def clear_chat_history(conversation_id: int, payload: ClearHistoryIn | None = None,
                              db: Session = Depends(get_db), user: models.User = Depends(get_current_user)):
-    """Clear Saved Chat History - for you only (the other person keeps
-    theirs; nothing is deleted from the server) and the chat stays in your
-    list. scope=messages keeps photos and videos in the Media tab; starred
-    messages stay (in the chat and in Starred) unless clear_starred is true.
+    """Clear Chat - for you only (the others keep theirs; nothing is deleted
+    from the server). The chat stays in your list and you stay in the group.
+
+    - No body, or `{}`: every message is cleared, starred ones too.
+    - scope=messages keeps photos and videos in the Media tab. With a body,
+      starred messages stay (in the chat and in Starred) unless
+      clear_starred is true.
     Works for 1:1 and group chats. Can't be undone."""
-    payload = payload or ClearHistoryIn()
+    from app.routers.chat_routes import _lock_conversation
+    if payload is None or not payload.model_fields_set:
+        payload = ClearHistoryIn(clear_starred=True)
+    _lock_conversation(db, conversation_id)
     me = _participant(db, conversation_id, user.id)
     hidden = chat_read_service.hidden_before(me)
     media_hidden = chat_read_service.media_hidden_before(me)

@@ -221,6 +221,33 @@ def _id_error(errors: list[dict]) -> dict | None:
     return None
 
 
+# Signup: these say which field is wrong, and list every wrong field.
+_SIGNUP_PATH = re.compile(r"^/api/auth/(register|signup/[^/]+)$")
+
+
+def _signup_field_error(err: dict) -> dict:
+    """{"field", "message"} of one validation error, in words a user understands."""
+    # loc is ("body", field); /register has "all" or "steps" in between
+    path = [p for p in err["loc"][1:] if p not in ("all", "steps")]
+    field, kind, value = (path[0] if path else None), err["type"], err.get("input")
+    message = err["msg"].removeprefix("Value error, ")
+    if kind == "json_invalid" or (field is None and kind != "value_error"):
+        return {"field": None, "message": "Send the fields as JSON (Content-Type: application/json)"}
+    if field is None:  # the only check over two fields
+        if not str(value["confirm_password"]).strip():
+            message = "confirm_password is required"
+        return {"field": "confirm_password", "message": message}
+    if kind == "missing" or value is None or (isinstance(value, str) and not value.strip()):
+        message = f"{field} is required"
+    elif kind.startswith("date_"):
+        message = f"{field} must be a valid date (YYYY-MM-DD)"
+    elif kind == "string_type":
+        message = f"{field} must be text"
+    elif kind != "value_error":
+        message = f"{field}: {message}"
+    return {"field": field, "message": message}
+
+
 def _uses_422_validation(method: str, path: str) -> bool:
     """New UID APIs (Reels Remix / Post analytics / Post UID / Global
     comments) report request-validation errors as HTTP 422. Every other
@@ -240,6 +267,11 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     def clean_msg(msg: str) -> str:
         prefix = "Value error, "
         return msg[len(prefix):] if msg.startswith(prefix) else msg
+
+    if _SIGNUP_PATH.match(request.url.path):
+        errors = [_signup_field_error(e) for e in exc.errors()]
+        return JSONResponse(status_code=status.HTTP_400_BAD_REQUEST,
+                            content={"message": errors[0]["message"], "errors": errors})
 
     id_error = _id_error(exc.errors())
     first = id_error or exc.errors()[0]

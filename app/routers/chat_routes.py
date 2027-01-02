@@ -1557,6 +1557,17 @@ def unmute_conversation(
     return _mute_out(conversation_id, row, "Conversation unmuted")
 
 
+def _not_cleared_clause(me: models.ConversationParticipant):
+    """Messages this participant did not hide with "delete chat" / Clear Chat."""
+    hidden = chat_read_service.hidden_before(me)
+    clause = models.Message.id > hidden
+    if hidden and me.deleted_at is None:
+        # Clear Chat keeps starred messages unless asked to clear them
+        starred = select(models.MessageFavorite.message_id).where(models.MessageFavorite.user_id == me.user_id)
+        clause = or_(clause, models.Message.id.in_(starred))
+    return clause
+
+
 def _visible_message_or_404(db: Session, message_id: int, user_id: int) -> models.Message:
     message = db.get(models.Message, message_id)
     if message is None:
@@ -1624,6 +1635,16 @@ def _hand_off_admin_if_last(conversation: models.Conversation, leaving_user_id: 
         successor.role = chat_read_service.ROLE_ADMIN
 
 
+def _lock_conversation(db: Session, conversation_id: int) -> None:
+    """One at a time per chat: deletes, clears, and new messages (their foreign
+    key needs this row), wait here. Rolled back first so that what is read
+    after the wait is current, not a snapshot from before it."""
+    db.rollback()
+    db.query(models.Conversation.id).filter(
+        models.Conversation.id == conversation_id
+    ).with_for_update().first()
+
+
 def _delete_conversation_for(db: Session, conversation_id: int, user_id: int) -> None:
     """
     Removes the conversation from the caller's own chat list until a newer
@@ -1633,13 +1654,7 @@ def _delete_conversation_for(db: Session, conversation_id: int, user_id: int) ->
       * 1:1: the history up to now is hidden from the caller too. Once both
         people deleted it, the chat and its messages are deleted outright.
     """
-    # One at a time per chat: deletes, and new messages (their foreign key needs
-    # this row), wait here. Rolled back first so that what is read after the
-    # wait is current, not a snapshot from before it.
-    db.rollback()
-    db.query(models.Conversation.id).filter(
-        models.Conversation.id == conversation_id
-    ).with_for_update().first()
+    _lock_conversation(db, conversation_id)
     conversation = _get_conversation_or_404(db, conversation_id)
     my_participant = _get_participant_or_403(db, conversation_id, user_id)
 
@@ -1754,16 +1769,10 @@ def get_messages(
     _get_conversation_or_404(db, conversation_id)
     me = _get_participant_or_403(db, conversation_id, current_user.id)
 
-    hidden = chat_read_service.hidden_before(me)
-    visible_clause = models.Message.id > hidden
-    if hidden and me.deleted_at is None:
-        # Clear Saved Chat History keeps starred messages unless asked to clear them
-        starred = select(models.MessageFavorite.message_id).where(models.MessageFavorite.user_id == current_user.id)
-        visible_clause = or_(visible_clause, models.Message.id.in_(starred))
     query = db.query(models.Message).filter(
         models.Message.conversation_id == conversation_id,
         # history hidden by this user's "delete chat" / clear stays hidden
-        visible_clause,
+        _not_cleared_clause(me),
         chat_read_service.not_deleted_for(current_user.id),
     )
     if filter == "links":
@@ -2445,7 +2454,8 @@ async def bulk_delete_messages(
     - no `scope`: your own messages, for everyone, all or nothing (one bad id
       fails the whole request).
     - `scope=me`: any message, hidden from you only.
-    - `scope=everyone`: your own messages, for everyone.
+    - `scope=everyone`: your own messages, for everyone. With somebody else's
+      message in the selection: 403, and nothing is deleted (use `scope=me`).
     With a scope every id gets its own entry in `results`."""
     _require_participant(db, payload.chat_id, current_user.id)
     ids = list(dict.fromkeys(payload.message_ids))
@@ -2457,6 +2467,9 @@ async def bulk_delete_messages(
         )
         .all()
     )
+    if payload.scope == "everyone" and any(m.sender_id != current_user.id for m in messages):
+        raise HTTPException(status_code=403, detail=(
+            "This selection has other people's messages. You can only delete it for yourself"))
     if payload.scope is not None:
         return await _bulk_delete_with_results(db, payload, ids, messages, current_user.id)
     found_ids = {message.id for message in messages}
@@ -2490,7 +2503,7 @@ async def _bulk_delete_with_results(
     if for_me:
         new_ids = _delete_messages_for_me(db=db, user_id=user_id, message_ids=list(by_id))
     else:
-        active = [m for m in messages if m.sender_id == user_id and not m.is_deleted]
+        active = [m for m in messages if not m.is_deleted]
         new_ids = {m.id for m in active}
         if active:
             _delete_messages_for_everyone(db, active)
@@ -2498,8 +2511,6 @@ async def _bulk_delete_with_results(
     for mid in ids:
         if mid not in by_id:
             outcome = ("not_found", "Message not found in this chat")
-        elif not for_me and by_id[mid].sender_id != user_id:
-            outcome = ("forbidden", "You can only delete your own messages for everyone")
         elif mid in new_ids:
             outcome = ("deleted", "Message deleted")
         else:
@@ -3105,10 +3116,11 @@ def get_pinned_messages(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    _get_participant_or_403(db, conversation_id, current_user.id)
+    me = _get_participant_or_403(db, conversation_id, current_user.id)
     rows = (db.query(models.PinnedMessage)
             .join(models.Message, models.Message.id == models.PinnedMessage.message_id)
             .filter(models.PinnedMessage.conversation_id == conversation_id,
+                    _not_cleared_clause(me),
                     chat_read_service.not_deleted_for(current_user.id))
             .order_by(models.PinnedMessage.created_at.desc()).all())
     items = []
