@@ -293,7 +293,7 @@ def test_msg91_rejection_is_logged_without_the_code(client, db, make_user, msg91
         # requirement change: a code MSG91 refused was never sent, so say so (was a silent 200)
         assert r.status_code == 503 and "couldn't send the code" in r.json()["message"]
         signup = client.post("/api/auth/request-otp", json={"identifier": "new.person@example.test", "purpose": "signup"})
-        assert signup.status_code == 503 and "couldn't send the code" in signup.json()["message"]
+        assert signup.status_code == 502 and "couldn't send the code" in signup.json()["message"]
     otps = [_otp_from(c) for c in msg91_email["calls"]]
     assert "Invalid authkey" in caplog.text and "HTTP 401" in caplog.text
     assert not any(code in caplog.text for code in otps)                    # the code is never logged

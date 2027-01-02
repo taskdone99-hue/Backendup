@@ -1,9 +1,12 @@
 """Step-by-step signup, and the older sign-up / login requests it must not change."""
 import io
 import logging
+import re
+import smtplib
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
+import requests
 from PIL import Image
 from sqlalchemy import create_engine, inspect, text
 
@@ -11,7 +14,7 @@ from app import models, schema_sync
 from app.auth import get_current_user, get_current_user_optional, hash_password, verify_password
 from app.main import app
 from app.routers import auth_routes, signup_routes
-from app.services import signup_service, sms_service
+from app.services import email_service, signup_service, sms_service
 
 EMAIL, PHONE = "new.person@example.test", "+919876543210"
 PASSWORD = "Signup-test-1"
@@ -345,6 +348,52 @@ def test_phone_code_that_cannot_be_sent(api, db, monkeypatch, caplog):
     r = api.post(f"{A}/verify-msg91-token", json={"access_token": "widget-token"})
     assert r.status_code == 200 and r.json()["next_step"] == "personal_details"
     assert db.query(models.User).count() == 0
+
+
+@pytest.mark.parametrize("backend, problem, status", [
+    ("smtp", None, 503),                                                  # no provider configured
+    ("smtp", smtplib.SMTPAuthenticationError(535, b"refused"), 502),
+    ("smtp", ConnectionRefusedError(), 502),
+    ("smtp", TimeoutError(), 504),
+    ("msg91", requests.ConnectionError(), 502),
+    ("msg91", requests.ReadTimeout(), 504),
+])
+def test_email_provider_failure(api, db, monkeypatch, caplog, backend, problem, status):
+    sent = []
+
+    def fail(*args, **kwargs):
+        sent.append(re.search(r"\b\d{6}\b", str(args) + str(kwargs))[0])
+        raise problem
+
+    monkeypatch.setattr(auth_routes, "send_otp_email", email_service.send_otp_email)
+    monkeypatch.setattr(email_service, "EMAIL_BACKEND", backend)
+    for name in ("SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD", "MSG91_AUTHKEY", "MSG91_EMAIL_OTP_TEMPLATE_ID"):
+        monkeypatch.setattr(email_service, name, problem and "x")
+    monkeypatch.setattr(email_service, "MSG91_EMAIL_DOMAIN", "example.com")
+    monkeypatch.setattr(email_service, "MSG91_EMAIL_FROM", "a@example.com")
+    monkeypatch.setattr(email_service, "_send_via_smtp", fail)
+    monkeypatch.setattr(email_service.requests, "post", fail)
+    with caplog.at_level(logging.DEBUG):
+        r = api.post(f"{A}/register", json={"identifier": EMAIL})
+    assert (r.status_code, r.json()) == (
+        status, {"message": "We couldn't send the code right now. Please try again in a moment."})
+    assert len(sent) == (problem is not None) and "email_service" in caplog.text
+    assert not any(code in caplog.text for code in sent)
+    assert db.query(models.OTP).count() == 0              # a retry is not blocked by the cooldown
+    monkeypatch.setattr(auth_routes, "send_otp_email", lambda to, otp: api.codes.append((to, otp)))
+    assert _start(api)
+
+
+def test_all_in_one_phone_signup_without_sms_does_not_log_the_code(api, monkeypatch, caplog):
+    monkeypatch.setattr(auth_routes, "send_otp_sms", sms_service.send_otp_sms)
+    monkeypatch.setattr(sms_service, "SMS_BACKEND", "auto")
+    monkeypatch.setattr(sms_service, "MSG91_SMS_OTP_TEMPLATE_ID", None)
+    with caplog.at_level(logging.DEBUG):
+        r = api.post(f"{A}/register", json={
+            "identifier": PHONE, "username": "asha.rao", "password": "Test-pass-123",
+            "confirm_password": "Test-pass-123", "date_of_birth": "2000-01-15"})
+    assert r.status_code == 201
+    assert "SMS not sent" in caplog.text and "code is" not in caplog.text
 
 
 def test_nothing_secret_in_the_log(api, caplog):

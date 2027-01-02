@@ -20,7 +20,7 @@ Backends, picked by EMAIL_BACKEND (default "auto"):
 Codes are never written to the logs except by the explicit console backend.
 
 Check a deployment from the project root (prints which settings are set,
-never their values, and MSG91's response):
+never their values, and with an address sends a real test email):
     python -m app.services.email_service --check you@example.com
 """
 
@@ -32,6 +32,9 @@ import uuid
 from email.message import EmailMessage
 
 import requests
+from dotenv import load_dotenv
+
+load_dotenv()  # --check runs without the app, which loads it otherwise
 
 logger = logging.getLogger("email_service")
 logging.basicConfig(level=logging.INFO)
@@ -58,10 +61,17 @@ OTP_EXPIRE_MINUTES = int(os.getenv("OTP_EXPIRE_MINUTES", "5"))
 
 class EmailDeliveryError(Exception):
     """The email could not be handed to the provider (message is safe to log)."""
+    status_code = 502  # what signup answers
 
 
 class EmailNotConfiguredError(EmailDeliveryError):
     """No email backend is configured."""
+    status_code = 503
+
+
+class EmailTimeoutError(EmailDeliveryError):
+    """The provider did not answer in time."""
+    status_code = 504
 
 
 def _mask(email: str) -> str:
@@ -130,8 +140,12 @@ def _send(to_email: str, subject: str, body: str, otp: str, template_id: str | N
         try:
             _send_via_smtp(to_email, subject, body)
         except (smtplib.SMTPException, OSError) as exc:
-            logger.error("SMTP send to %s failed: %s", _mask(to_email), exc.__class__.__name__)
-            raise EmailDeliveryError("SMTP send failed") from exc
+            # smtplib turns a timeout after connecting into SMTPServerDisconnected
+            timed_out = isinstance(exc, TimeoutError) or isinstance(exc.__context__, TimeoutError)
+            logger.error("SMTP send to %s failed: %s%s%s", _mask(to_email), exc.__class__.__name__,
+                         f" (code {exc.smtp_code})" if isinstance(exc, smtplib.SMTPResponseException) else "",
+                         " (timed out)" if timed_out else "")
+            raise (EmailTimeoutError if timed_out else EmailDeliveryError)("SMTP send failed") from exc
         logger.info("OTP email sent via SMTP to %s", _mask(to_email))
     elif backend == "console":
         # Explicit local-development backend: the code is printed on purpose.
@@ -162,7 +176,8 @@ def _send_via_msg91(to_email: str, otp: str, template_id: str | None) -> dict:
         )
     except requests.RequestException as exc:
         logger.error("MSG91 email [%s] to %s: request failed (%s)", request_id, _mask(to_email), exc.__class__.__name__)
-        raise EmailDeliveryError("MSG91 email API unreachable") from exc
+        raise (EmailTimeoutError if isinstance(exc, requests.Timeout) else EmailDeliveryError)(
+            "MSG91 email API unreachable") from exc
     try:
         data = response.json()
     except ValueError:
@@ -193,7 +208,7 @@ def _send_via_smtp(to_email: str, subject: str, body: str) -> None:
 
 def _check(to_email: str | None) -> int:
     """Diagnose email delivery on a server: which settings are present (never
-    their values) and, with an address, a real test send with MSG91's reply."""
+    their values) and, with an address, a real test send with the code 000000."""
     print("EMAIL_BACKEND:", EMAIL_BACKEND)
     for name in ("MSG91_AUTHKEY", "MSG91_EMAIL_DOMAIN", "MSG91_EMAIL_FROM", "MSG91_EMAIL_OTP_TEMPLATE_ID",
                  "MSG91_EMAIL_RESET_TEMPLATE_ID", "SMTP_HOST", "SMTP_USERNAME", "SMTP_PASSWORD"):
@@ -207,6 +222,13 @@ def _check(to_email: str | None) -> int:
             print("MSG91 reply:", reply)
         except EmailDeliveryError as exc:
             print("MSG91 send failed:", exc, "(see the error log line above for MSG91's reply)")
+            return 1
+    elif to_email and active_backend(reset=True) == "smtp":
+        try:
+            send_password_reset_email(to_email, "000000")
+            print("SMTP server accepted the email")
+        except EmailDeliveryError:
+            print("SMTP send failed (see the error log line above)")
             return 1
     return 0 if active_backend(reset=True) else 1
 

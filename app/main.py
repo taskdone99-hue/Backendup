@@ -163,11 +163,14 @@ def _log_media_config() -> None:
     video renderer can draw — shows up in api.log / journalctl after a restart."""
     import logging
 
-    from app.services import chat_attachment_service, push_service, video_render_service
+    from app.services import chat_attachment_service, email_service, push_service, sms_service, video_render_service
 
     log = logging.getLogger("startup")
     try:
         log.warning(chat_attachment_service.gif_config_summary())
+        log.warning("Verification codes: email=%s sms=%s",
+                    email_service.active_backend() or "NOT CONFIGURED, email signup answers 503",
+                    "msg91" if sms_service.delivery_configured() else "not configured")
         log.warning("Push notifications (FCM): %s", "configured" if push_service.configured() else "NOT CONFIGURED, nothing is sent")
         env = video_render_service.environment_report()
         log.warning("Video renderer: ffmpeg=%s text_font=%s emoji_font=%s emoji_ok=%s",

@@ -138,14 +138,15 @@ def _issue_otp(db: Session, identifier: str, channel: OTPChannel, purpose: OTPPu
                 send_otp_email(identifier, otp)
         else:
             send_otp_sms(identifier, otp, reset=purpose == OTPPurpose.reset_password)
-    except (EmailDeliveryError, SmsDeliveryError):
+    except (EmailDeliveryError, SmsDeliveryError) as exc:
         # The code never reached the user: drop it (so the resend cooldown
         # doesn't block a retry) and say so. email_service logged why,
         # without the code.
         db.delete(record)
         db.commit()
         raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            # signup: 502 refused / unreachable, 503 not configured, 504 timeout
+            status_code=exc.status_code if purpose == OTPPurpose.signup else status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="We couldn't send the code right now. Please try again in a moment.",
         )
 
