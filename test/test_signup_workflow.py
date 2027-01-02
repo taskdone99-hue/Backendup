@@ -150,7 +150,7 @@ def test_register_needs_a_valid_phone_or_email(api, identifier):
     assert api.post(f"{A}/register", json={"identifier": identifier}).status_code == 400
     assert api.post(f"{A}/register", json={}).status_code == 400
     r = api.post(f"{A}/register", json={"identifier": "not-an-email"})
-    assert r.json() == {"message": "This does not look like a valid phone number"}
+    assert r.json()["message"] == "This does not look like a valid phone number"
     assert not api.codes
 
 
@@ -202,11 +202,11 @@ def test_resend_cooldown_and_old_code(api, db):
 
 
 @pytest.mark.parametrize("change, message", [
-    ({"full_name": None}, "Input should be a valid string"),
-    ({"full_name": "   "}, "Name is required"),
-    ({"full_name": "x" * 101}, "String should have at most 100 characters"),
-    ({"date_of_birth": None}, "Input should be a valid date"),
-    ({"date_of_birth": "31-02-2000"}, None),
+    ({"full_name": None}, "full_name is required"),
+    ({"full_name": "   "}, "full_name is required"),
+    ({"full_name": "x" * 101}, "full_name: String should have at most 100 characters"),
+    ({"date_of_birth": None}, "date_of_birth is required"),
+    ({"date_of_birth": "31-02-2000"}, "date_of_birth must be a valid date (YYYY-MM-DD)"),
     ({"date_of_birth": "2999-01-01"}, "Date of birth can't be in the future"),
     ({"date_of_birth": str(date.today() - timedelta(days=12 * 365))}, "You must be at least 13 years old to sign up"),
     ({"gender": "robot"}, None),
@@ -214,10 +214,11 @@ def test_resend_cooldown_and_old_code(api, db):
 def test_wrong_personal_details(api, change, message):
     h = _session(api)
     r = _details(api, h, **change)
-    assert r.status_code == 400 and (message is None or r.json() == {"message": message})
+    assert r.status_code == 400 and (message is None or r.json() == {
+        "message": message, "errors": [{"field": next(iter(change)), "message": message}]})
     for missing in DETAILS:
         r = api.put(f"{A}/signup/personal-details", headers=h, json={k: v for k, v in DETAILS.items() if k != missing})
-        assert r.status_code == 400 and r.json() == {"message": "Field required"}
+        assert r.status_code == 400 and r.json()["message"] == f"{missing} is required"
 
 
 @pytest.mark.parametrize("gender", ["male", "female", "other", "prefer_not_to_say", None])
@@ -236,7 +237,8 @@ def test_wrong_passwords(api, db, password, confirm, message):
     h = _session(api)
     _details(api, h)
     r = _password(api, h, password, confirm)
-    assert r.status_code == 400 and r.json() == {"message": message}
+    assert r.status_code == 400 and r.json() == {
+        "message": message, "errors": [{"field": "confirm_password" if "match" in message else "password", "message": message}]}
     assert db.query(models.PendingSignup).one().hashed_password is None
 
 
@@ -367,7 +369,8 @@ def test_all_in_one_register_still_works(api, db):
     assert r.json()["user"]["username"] == "old_app"
     for field in OLD:
         r = api.post(f"{A}/register", json={k: v for k, v in {**OLD, "identifier": PHONE}.items() if k != field})
-        assert r.status_code == 400 and r.json() == {"message": "Field required"}, field
+        assert r.status_code == 400 and r.json() == {
+            "message": f"{field} is required", "errors": [{"field": field, "message": f"{field} is required"}]}
 
 
 def test_code_login_still_creates_or_opens_an_account(api, db):
@@ -425,3 +428,66 @@ def test_existing_pending_signups_table_gets_the_new_columns():
     with engine.connect() as conn:
         assert conn.execute(text("SELECT count(*) FROM pending_signups")).scalar() == 2
     assert schema_sync.sync_schema(engine) == []
+
+
+# ---- what is wrong with a /register request ----
+
+@pytest.mark.parametrize("change,errors", [
+    ({"username": "", "password": " ", "date_of_birth": ""},
+     {"username": "username is required", "password": "password is required",
+      "date_of_birth": "date_of_birth is required"}),
+    ({"identifier": None}, {"identifier": "identifier is required"}),
+    ({"confirm_password": ""}, {"confirm_password": "confirm_password is required"}),
+    ({"confirm_password": "different1"}, {"confirm_password": "Password and confirm password do not match"}),
+    ({"username": "z"}, {"username": "Username must be at least 3 characters long"}),
+    ({"username": 5}, {"username": "username must be text"}),
+    ({"password": "short"}, {"password": "Password must be at least 8 characters long"}),
+    ({"date_of_birth": "31/12/1999"}, {"date_of_birth": "date_of_birth must be a valid date (YYYY-MM-DD)"}),
+    ({"gender": "robot"}, {"gender": None}),
+])
+def test_register_names_every_wrong_field(api, change, errors):
+    r = api.post(f"{A}/register", json={**OLD, **change})
+    body = r.json()
+    assert r.status_code == 400 and body["message"] == body["errors"][0]["message"]
+    assert [e["field"] for e in body["errors"]] == list(errors)
+    assert all(errors[e["field"]] in (None, e["message"]) for e in body["errors"])
+    assert not api.codes
+
+
+@pytest.mark.parametrize("email", ["a@b", "a@", "@b.com", "a b@c.com", "a..b@c.com", ".a@c.com", "a@c..com",
+                                   "a@c.1", "<a@c.com>", "x" * 250 + "@e.com"])
+def test_register_refuses_a_wrong_email(api, email):
+    for body in ({"identifier": email}, {**OLD, "identifier": email}):
+        r = api.post(f"{A}/register", json=body)
+        assert r.status_code == 400 and r.json()["errors"] == [
+            {"field": "identifier", "message": "This does not look like a valid email address"}]
+
+
+@pytest.mark.parametrize("email", ["a@b.co", "First.Last+tag@sub.example-site.com", "o'neil_1@example.travel"])
+def test_register_accepts_normal_emails(api, email):
+    r = api.post(f"{A}/register", json={"identifier": f"  {email} "})
+    assert r.status_code == 201 and r.json()["identifier"] == email.lower()
+
+
+def test_register_with_only_an_email_ignores_null_fields(api):
+    r = api.post(f"{A}/register", json={**dict.fromkeys(OLD), "identifier": EMAIL})
+    assert r.status_code == 201 and r.json()["message"] == "Enter the code we sent to continue your signup"
+
+
+def test_register_without_a_json_object(api):
+    for sent in ({"data": OLD}, {"content": "{x", "headers": {"Content-Type": "application/json"}}, {}):
+        r = api.post(f"{A}/register", **sent)
+        assert r.status_code == 400 and r.json()["message"] == "Send the fields as JSON (Content-Type: application/json)"
+
+
+def test_register_refuses_taken_email_phone_and_username(api, make_user, db):
+    user = make_user("dup")
+    user.phone_number = "+919876500001"
+    db.commit()
+    taken = {"message": "An account with this email/phone number already exists"}
+    for identifier in (user.email.upper(), "98765 00001"):
+        for body in ({"identifier": identifier}, {**OLD, "identifier": identifier}):
+            r = api.post(f"{A}/register", json=body)
+            assert r.status_code == 409 and r.json() == taken
+    r = api.post(f"{A}/register", json={**OLD, "username": user.username.upper()})
+    assert r.status_code == 409 and "username" in r.json()["message"].lower()

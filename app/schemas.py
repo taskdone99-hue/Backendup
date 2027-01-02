@@ -50,6 +50,11 @@ MIN_SIGNUP_AGE_YEARS = int(os.getenv("MIN_SIGNUP_AGE_YEARS", "13"))
 DEFAULT_PHONE_REGION = os.getenv("DEFAULT_PHONE_REGION", "IN")
 
 _EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+# New signups only (an existing account must still be able to log in): no
+# empty part ("a..b@c.com", ".a@c.com"), no quotes or brackets, a real ending.
+_EMAIL_PART = r"[^@\s.()<>\[\],;:\\\"]+"
+_SIGNUP_EMAIL_RE = re.compile(
+    rf"{_EMAIL_PART}(?:\.{_EMAIL_PART})*@{_EMAIL_PART}(?:\.{_EMAIL_PART})*\.[^\W\d_][\w-]*[^\W_]")
 # Letters, numbers, periods, and underscores only; must start and end with a
 # letter or number (no leading/trailing punctuation) — same shape as
 # Instagram's own username rules.
@@ -142,7 +147,16 @@ def normalize_identifier(value: str) -> tuple[str, OTPChannel]:
         raise ValueError("Please enter your email or phone number")
     if _EMAIL_RE.match(value):
         return value.lower(), OTPChannel.email
+    if "@" in value:
+        raise ValueError("This does not look like a valid email address")
     return _normalize_phone(value), OTPChannel.phone
+
+
+def _signup_identifier(value: str) -> str:
+    normalized, channel = normalize_identifier(value)
+    if channel == OTPChannel.email and (len(normalized) > 254 or not _SIGNUP_EMAIL_RE.fullmatch(normalized)):
+        raise ValueError("This does not look like a valid email address")
+    return normalized
 
 
 def _validate_password_strength(password: str) -> str:
@@ -158,6 +172,13 @@ def _validate_username_format(username: str) -> str:
             "Username must be 3-30 characters, using only letters, numbers, "
             "periods, or underscores, and can't start or end with a period/underscore"
         )
+    return username
+
+
+def _validate_new_username(username: str) -> str:
+    username = _validate_username_format(username)
+    if len(username) < 3:  # the shared pattern lets one character through (old accounts log in with it)
+        raise ValueError("Username must be at least 3 characters long")
     return username
 
 
@@ -236,10 +257,7 @@ class CheckUsernameRequest(BaseModel):
     @field_validator("username")
     @classmethod
     def validate_username(cls, v: str) -> str:
-        username = _validate_username_format(v)
-        if len(username) < 3:  # the shared pattern lets one character through (old accounts log in with it)
-            raise ValueError("Username must be at least 3 characters long")
-        return username
+        return _validate_new_username(v)
 
 
 class CheckUsernameResponse(BaseModel):
@@ -270,13 +288,12 @@ class RegisterRequest(BaseModel):
     @field_validator("username")
     @classmethod
     def validate_username(cls, v: str) -> str:
-        return _validate_username_format(v)
+        return _validate_new_username(v)
 
     @field_validator("identifier")
     @classmethod
     def validate_identifier(cls, v: str) -> str:
-        normalized, _ = normalize_identifier(v)
-        return normalized
+        return _signup_identifier(v)
 
     @field_validator("password")
     @classmethod
@@ -307,15 +324,14 @@ class SignupStartRequest(BaseModel):
     @field_validator("identifier")
     @classmethod
     def validate_identifier(cls, v: str) -> str:
-        normalized, _ = normalize_identifier(v)
-        return normalized
+        return _signup_identifier(v)
 
 
 def _register_kind(body) -> str:
-    """"steps" only when none of the other /register fields is sent, so an
-    incomplete all-in-one request still gets its usual error."""
+    """"steps" only when none of the other /register fields is sent (null counts
+    as not sent), so an incomplete all-in-one request is told what is missing."""
     if isinstance(body, dict):
-        return "all" if set(body) & (set(RegisterRequest.model_fields) - {"identifier"}) else "steps"
+        return "all" if {k for k, v in body.items() if v is not None} & (set(RegisterRequest.model_fields) - {"identifier"}) else "steps"
     return "steps" if isinstance(body, SignupStartRequest) else "all"
 
 
