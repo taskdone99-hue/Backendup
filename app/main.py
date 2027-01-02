@@ -21,6 +21,7 @@ from app.services.media_service import RawStorageNotConfigured
 from app.routers import (
     explore_routes,
     auth_routes,
+    signup_routes,
     user_routes,
     privacy_routes,
     settings_routes,
@@ -330,6 +331,7 @@ class MediaFiles(StaticFiles):
 app.mount("/static", MediaFiles(directory=STATIC_DIR), name="static")
 
 app.include_router(auth_routes.router)
+app.include_router(signup_routes.router)
 app.include_router(privacy_routes.router)  # Privacy routes, including /api/privacy/blocked
 app.include_router(user_routes.router)
 app.include_router(settings_routes.router)

@@ -1021,6 +1021,13 @@ def _chat_list_query(viewer_id: int, filter: str = "all", direction: str = "inco
         me.deleted_at.is_(None),
         func.coalesce(last_sq.c.last_id, 0) > func.coalesce(me.cleared_before_message_id, 0),
     ))
+    term = (q or "").strip()
+    # The same for a group I deleted. I am still a member, so a search finds it.
+    if not term:
+        base = base.where(or_(
+            me.list_hidden_until_message_id.is_(None),
+            func.coalesce(last_sq.c.last_id, 0) > me.list_hidden_until_message_id,
+        ))
     # A 1:1 chat with only me in it and no record of who the other person
     # was can't show anyone: leave it out (rows are kept).
     base = base.where(not_(chat_read_service.unknown_partner_clause(models.Conversation.id, viewer_id)))
@@ -1060,7 +1067,6 @@ def _chat_list_query(viewer_id: int, filter: str = "all", direction: str = "inco
         elif filter == "groups":
             base = base.where(models.Conversation.is_group.is_(True))
 
-    term = (q or "").strip()
     if term:
         like = f"%{_escape_like(term.lower())}%"
         other_cp = aliased(models.ConversationParticipant)
@@ -1117,7 +1123,8 @@ def get_conversations(
     ),
     q: str | None = Query(
         None, max_length=100,
-        description="Search group title or other participants' username / full name",
+        description="Search group title or other participants' username / full name. "
+                    "Also finds groups you deleted from your list",
     ),
     direction: RequestDirection = Query("incoming", description=_DIRECTION_HELP),
     page: int | None = Query(None, ge=1, description="1-based page. Omit page AND limit for the full list."),
@@ -1619,11 +1626,12 @@ def _hand_off_admin_if_last(conversation: models.Conversation, leaving_user_id: 
 
 def _delete_conversation_for(db: Session, conversation_id: int, user_id: int) -> None:
     """
-    Removes the conversation from the caller's own inbox — same as
-    WhatsApp/Instagram's "delete chat": the other participant(s) keep
-    their copy and their message history untouched. Implemented by
-    removing just the caller's ConversationParticipant row; once nobody
-    is left in a conversation, it (and its messages) are deleted outright.
+    Removes the conversation from the caller's own chat list until a newer
+    message arrives; the other participant(s) notice nothing.
+      * group: only hidden from the list. The caller stays a member and keeps
+        the history; the group is never deleted. Leaving is POST .../leave.
+      * 1:1: the history up to now is hidden from the caller too. Once both
+        people deleted it, the chat and its messages are deleted outright.
     """
     # One at a time per chat: deletes, and new messages (their foreign key needs
     # this row), wait here. Rolled back first so that what is read after the
@@ -1636,14 +1644,19 @@ def _delete_conversation_for(db: Session, conversation_id: int, user_id: int) ->
     my_participant = _get_participant_or_403(db, conversation_id, user_id)
 
     others = [p for p in conversation.participants if p.user_id != user_id]
-    if not conversation.is_group and others:
+    last_id = db.query(func.max(models.Message.id)).filter(
+        models.Message.conversation_id == conversation_id
+    ).scalar() or 0
+    if conversation.is_group:
+        # not through the object: a /leave in the same instant may remove the row
+        db.query(models.ConversationParticipant).filter_by(id=my_participant.id).update(
+            {"list_hidden_until_message_id": last_id})
+        nobody_left = False
+    elif others:
         # 1:1 "delete for me": keep the row (so the other person still sees
         # who they're chatting with, and the same chat is reused later) and
         # hide everything up to now from the caller. A newer message brings
         # the chat back for them, with only the new messages.
-        last_id = db.query(func.max(models.Message.id)).filter(
-            models.Message.conversation_id == conversation_id
-        ).scalar() or 0
         my_participant.deleted_at = datetime.now(timezone.utc)
         my_participant.cleared_before_message_id = last_id
         my_participant.media_cleared_before_message_id = None
@@ -1651,10 +1664,8 @@ def _delete_conversation_for(db: Session, conversation_id: int, user_id: int) ->
         nobody_left = all(p.deleted_at is not None and chat_read_service.hidden_before(p) >= last_id
                           for p in conversation.participants)
     else:
-        if conversation.is_group:
-            _hand_off_admin_if_last(conversation, user_id)
         db.delete(my_participant)
-        nobody_left = not others
+        nobody_left = True
 
     if nobody_left:
         db.delete(conversation)  # cascades messages, reactions, statuses
@@ -1667,7 +1678,9 @@ def delete_conversation(
     db: Session = Depends(get_db),
     current_user: models.User = Depends(get_current_user),
 ):
-    """Delete one chat for the caller only, see _delete_conversation_for."""
+    """Removes the chat from your own chat list only; a new message brings it back.
+    Group: you stay a member (to leave: POST /conversations/{id}/leave).
+    1:1: the history up to now is hidden from you too."""
     _delete_conversation_for(db, conversation_id, current_user.id)
     return schemas.MessageResponse(message="Conversation deleted")
 
@@ -1679,8 +1692,8 @@ def bulk_delete_conversations(
     current_user: models.User = Depends(get_current_user),
 ):
     """Delete up to 100 chats for the caller only. Each one is exactly
-    `DELETE /conversations/{id}` (so a group is left, and the others keep
-    everything); one that fails doesn't stop the rest."""
+    `DELETE /conversations/{id}` (so a group is only hidden, not left); one
+    that fails doesn't stop the rest."""
     user_id = current_user.id
     results = []
     for conversation_id in dict.fromkeys(payload.conversation_ids):

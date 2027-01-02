@@ -12,7 +12,7 @@ and `.media_type` were added in the model plus a manual script
 `video_comments` table never got the columns.
 
 This module closes that gap for the columns this code depends on. It only
-ever ADDs nullable columns / widens an ENUM, never drops or rewrites data,
+ever ADDs nullable columns / widens an ENUM / drops a NOT NULL, never drops or rewrites data,
 and is safe to run on every boot (each step checks the live schema first).
 It can also be run by hand:
 
@@ -151,10 +151,20 @@ _REQUIRED_COLUMNS: dict[str, list[tuple[str, str]]] = {
         # 1:1 delete-for-me (row kept; history before this id hidden)
         ("deleted_at", "DATETIME NULL"),
         ("cleared_before_message_id", "INTEGER NULL"),
+        # group delete-for-me (still a member, only hidden from the list)
+        ("list_hidden_until_message_id", "INTEGER NULL"),
         ("media_cleared_before_message_id", "INTEGER NULL"),
         # Disappearing Messages: this participant's own ON/OFF preference
         # (NULL = ON). Chat mode = AND of all participants' preferences.
         ("disappearing_enabled", "BOOLEAN NULL"),
+    ],
+    # Step-by-step signup (app/services/signup_service.py).
+    "pending_signups": [
+        ("full_name", "VARCHAR(100) NULL"),
+        ("bio", "VARCHAR(150) NULL"),
+        ("avatar_url", "VARCHAR(500) NULL"),
+        ("session_expires_at", "DATETIME NULL"),
+        ("session_token_hash", "VARCHAR(255) NULL"),
     ],
     # Chat presence "last seen" (privacy-gated on read).
     "users": [
@@ -179,6 +189,15 @@ _REQUIRED_INDEXES: list[tuple[str, str, str]] = [
 _REQUIRED_UNIQUE_INDEXES: list[tuple[str, str, str]] = [
     ("posts", "ix_posts_post_uid", "post_uid"),
     ("notifications", "uq_notifications_user_dedupe", "user_id, dedupe_key"),
+    ("pending_signups", "ix_pending_signups_session_token_hash", "session_token_hash"),
+]
+
+# NOT NULL columns that became optional (MySQL only).
+_NOW_NULLABLE: list[tuple[str, str, str]] = [
+    # A step-by-step signup starts with only the phone number / email.
+    ("pending_signups", "username", "VARCHAR(30)"),
+    ("pending_signups", "hashed_password", "VARCHAR(255)"),
+    ("pending_signups", "date_of_birth", "DATE"),
 ]
 
 # Run once, right after the column was added to an existing table.
@@ -200,6 +219,8 @@ _REQUIRED_ENUMS: dict[tuple[str, str], tuple[list[str], bool]] = {
         "violence_or_dangerous_content", "false_information", "intellectual_property", "self_injury",
         "impersonation", "other",
     ], False),
+    ("users", "gender"): (["male", "female", "non_binary", "prefer_not_to_say", "other"], True),
+    ("pending_signups", "gender"): (["male", "female", "non_binary", "prefer_not_to_say", "other"], True),
 }
 
 
@@ -273,6 +294,11 @@ def sync_schema(engine: Engine) -> list[str]:
                 enum_sql = ",".join(f"'{v}'" for v in merged)
                 null_sql = "NULL" if nullable else "NOT NULL"
                 run(f"ALTER TABLE {table} MODIFY COLUMN {column} ENUM({enum_sql}) {null_sql}")
+
+        for table, column, ddl_type in _NOW_NULLABLE:
+            if table in tables and any(
+                    c["name"] == column and not c["nullable"] for c in inspector.get_columns(table)):
+                run(f"ALTER TABLE {table} MODIFY COLUMN {column} {ddl_type} NULL")
 
     if "reels" in tables:
         applied.extend(_backfill_reel_uids(engine))

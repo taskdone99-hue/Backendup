@@ -6,7 +6,7 @@ from datetime import date, datetime, timezone
 from typing import Annotated, Any, Literal
 
 import phonenumbers
-from pydantic import AliasChoices, BaseModel, BeforeValidator, Field, field_validator, model_serializer, model_validator
+from pydantic import AliasChoices, BaseModel, BeforeValidator, Discriminator, Field, Tag, field_validator, model_serializer, model_validator
 from pydantic_core import PydanticCustomError
 
 from app.services import admob_service, chat_option_service
@@ -236,7 +236,10 @@ class CheckUsernameRequest(BaseModel):
     @field_validator("username")
     @classmethod
     def validate_username(cls, v: str) -> str:
-        return _validate_username_format(v)
+        username = _validate_username_format(v)
+        if len(username) < 3:  # the shared pattern lets one character through (old accounts log in with it)
+            raise ValueError("Username must be at least 3 characters long")
+        return username
 
 
 class CheckUsernameResponse(BaseModel):
@@ -290,6 +293,104 @@ class RegisterRequest(BaseModel):
         if self.password != self.confirm_password:
             raise ValueError("Password and confirm password do not match")
         return self
+
+
+# ---- Step-by-step signup (app/services/signup_service.py) ----
+
+SIGNUP_STEPS = ["personal_details", "password", "username"]  # mandatory, in this order
+
+
+class SignupStartRequest(BaseModel):
+    """POST /api/auth/register with only `identifier`: step 1 of the step-by-step signup."""
+    identifier: str = Field(description="Email address or E.164 phone number")
+
+    @field_validator("identifier")
+    @classmethod
+    def validate_identifier(cls, v: str) -> str:
+        normalized, _ = normalize_identifier(v)
+        return normalized
+
+
+def _register_kind(body) -> str:
+    """"steps" only when none of the other /register fields is sent, so an
+    incomplete all-in-one request still gets its usual error."""
+    if isinstance(body, dict):
+        return "all" if set(body) & (set(RegisterRequest.model_fields) - {"identifier"}) else "steps"
+    return "steps" if isinstance(body, SignupStartRequest) else "all"
+
+
+# The route passes REGISTER_KIND to Body(): FastAPI drops a Discriminator written in the annotation.
+RegisterBody = Annotated[RegisterRequest, Tag("all")] | Annotated[SignupStartRequest, Tag("steps")]
+REGISTER_KIND = Discriminator(_register_kind)
+
+
+class SignupPersonalDetails(BaseModel):
+    full_name: str = Field(max_length=100)
+    date_of_birth: date
+    gender: Gender | None = Field(
+        default=None, description="Optional: male, female, other, prefer_not_to_say or non_binary")
+
+    @field_validator("full_name")
+    @classmethod
+    def validate_full_name(cls, v: str) -> str:
+        return validate_profile_name(v)
+
+    @field_validator("date_of_birth")
+    @classmethod
+    def validate_dob(cls, v: date) -> date:
+        return _validate_dob(v)
+
+
+class SignupPassword(BaseModel):
+    password: str
+    confirm_password: str
+
+    @field_validator("password")
+    @classmethod
+    def validate_password(cls, v: str) -> str:
+        _validate_password_strength(v)
+        if not any(c.isalpha() for c in v) or not any(c.isdigit() for c in v):
+            raise ValueError("Password must contain at least one letter and one number")
+        if len(v.encode()) > 72:  # bcrypt ignores everything after that
+            raise ValueError("Password must be at most 72 bytes long")
+        return v
+
+    @model_validator(mode="after")
+    def validate_password_confirmation(self) -> "SignupPassword":
+        if self.password != self.confirm_password:
+            raise ValueError("Password and confirm password do not match")
+        return self
+
+
+class SignupBio(BaseModel):
+    bio: str | None = Field(max_length=150)
+
+    @field_validator("bio")
+    @classmethod
+    def strip_bio(cls, v: str | None) -> str | None:
+        return v.strip() if v is not None else v
+
+
+class SignupStatusResponse(BaseModel):
+    message: str
+    identifier: str
+    full_name: str | None
+    date_of_birth: date | None
+    gender: Gender | None
+    password_set: bool
+    username: str | None
+    avatar_url: str | None
+    bio: str | None
+    missing_steps: list[str]
+    next_step: str
+    can_complete: bool
+
+
+class SignupSessionResponse(SignupStatusResponse):
+    """The OTP was right and the signup continues: no account yet."""
+    signup_token: str
+    token_type: str = "bearer"
+    expires_in_seconds: int
 
 
 class LoginRequest(BaseModel):
@@ -426,6 +527,13 @@ class TokenResponse(BaseModel):
     refresh_token: str
     token_type: str = "bearer"
     user: UserOut
+
+
+class SignupCompleteResponse(TokenResponse):
+    message: str
+    signup_completed: bool
+    next_screen: str
+    profile: UserProfileOut
 
 
 class AccessTokenResponse(BaseModel):

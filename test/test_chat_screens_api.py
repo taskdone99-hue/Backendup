@@ -368,7 +368,7 @@ def test_last_admin_leaving_hands_over_admin(client, make_user):
     a, b, c = make_user("la"), make_user("lb"), make_user("lc")
     grp = _group(client, a, [b, c])
     client.login(a)
-    assert client.delete(f"/api/chat/conversations/{grp}").status_code == 200  # existing leave endpoint
+    assert client.post(f"/api/chat/conversations/{grp}/leave").status_code == 200
     client.login(b)
     d = client.get(f"/api/chat/conversations/{grp}").json()
     assert d["member_count"] == 2 and len(d["admin_ids"]) == 1 and d["admin_ids"][0] in (b.id, c.id)
@@ -700,7 +700,7 @@ def test_removed_or_left_member_and_outsider_cannot_send(client, make_user):
     client.login(admin)
     assert client.delete(f"/api/chat/conversations/{gid}/members/{m1.id}").status_code == 200
     client.login(m2)
-    assert client.delete(f"/api/chat/conversations/{gid}").status_code == 200   # leaves
+    assert client.post(f"/api/chat/conversations/{gid}/leave").status_code == 200
     for u in (m1, m2, outsider):
         r = _try_send(client, u, gid, "let me in")
         assert r.status_code == 403 and "not a participant" in r.json()["message"]

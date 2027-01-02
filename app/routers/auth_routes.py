@@ -5,11 +5,11 @@ from fastapi import HTTPException
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
-from app.database import get_db
+from app.database import get_db, retry_on_conflict
 from app import models, schemas
 from app.models import OTPChannel, OTPPurpose
 from app.auth import (
@@ -28,7 +28,7 @@ from app.auth import (
     OTP_RESEND_COOLDOWN_SECONDS,
     OTP_MAX_ATTEMPTS,
 )
-from app.services import sms_service
+from app.services import signup_service, sms_service
 from app.services.sms_service import SmsDeliveryError, send_otp_sms
 from app.services import email_service
 from app.services.email_service import EmailDeliveryError, send_otp_email, send_password_reset_email
@@ -152,6 +152,21 @@ def _issue_otp(db: Session, identifier: str, channel: OTPChannel, purpose: OTPPu
     return otp
 
 
+def _issue_signup_otp(db: Session, pending: models.PendingSignup) -> str:
+    """Code for the step-by-step signup. Without an SMS provider the shared
+    sender only writes the code to the server log: say that it wasn't sent,
+    unless SMS_BACKEND=console asks for that. (The signup stays open, so the
+    MSG91 widget + /verify-msg91-token can still verify the number.)"""
+    if (pending.channel == OTPChannel.phone and sms_service.SMS_BACKEND != "console"
+            and not sms_service.delivery_configured()):
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="We couldn't send the code right now. Please try again in a moment.",
+        )
+    return _issue_otp(db, pending.identifier, pending.channel, OTPPurpose.signup)
+
+
 def _consume_otp(db: Session, identifier: str, purpose: OTPPurpose, otp: str) -> models.OTP:
     """Validates and marks an OTP as used, raising HTTPException on any failure."""
     now = datetime.now(timezone.utc)
@@ -164,7 +179,8 @@ def _consume_otp(db: Session, identifier: str, purpose: OTPPurpose, otp: str) ->
             models.OTP.is_used == False,
         )
         .order_by(models.OTP.created_at.desc())
-        .first()
+        # locked: simultaneous guesses are all counted, and a code works once
+        .populate_existing().with_for_update().first()
     )
 
     if otp_record is None:
@@ -216,7 +232,7 @@ def _issue_token_pair(db: Session, user: models.User) -> schemas.TokenResponse:
 
 def _finalize_verified_identifier(
     db: Session, identifier: str, channel: OTPChannel
-) -> schemas.TokenResponse:
+) -> schemas.TokenResponse | schemas.SignupSessionResponse:
     """
     Shared find-or-create-user + issue-JWT logic for anything that has
     already independently confirmed ownership of `identifier` (a local
@@ -225,6 +241,8 @@ def _finalize_verified_identifier(
     otherwise a new account is created (from a matching PendingSignup if
     /register was called first, or a placeholder-username account
     otherwise), matching Instagram's passwordless-first-login pattern.
+    A step-by-step signup gets its signup token instead: no account exists
+    until POST /api/auth/signup/complete.
     """
     user = _get_user_by_identifier(db, identifier, channel)
     is_new_user = user is None
@@ -235,6 +253,9 @@ def _finalize_verified_identifier(
             .filter(models.PendingSignup.identifier == identifier)
             .first()
         )
+
+        if pending is not None and pending.session_expires_at is not None:
+            return signup_service.open_session(db, pending)
 
         if pending is not None:
             username = pending.username
@@ -334,7 +355,13 @@ def check_username(payload: schemas.CheckUsernameRequest, db: Session = Depends(
 # ---- Register (steps 1-4: username -> identifier -> password -> DOB) ----
 
 @router.post("/register", response_model=schemas.OTPResponse, status_code=status.HTTP_201_CREATED)
-def register(payload: schemas.RegisterRequest, db: Session = Depends(get_db)):
+@retry_on_conflict
+def register(
+    payload: schemas.RegisterBody = Body(discriminator=schemas.REGISTER_KIND),
+    db: Session = Depends(get_db),
+):
+    """With only `identifier`: step 1 of the step-by-step signup
+    (app/services/signup_service.py). With all fields: everything at once."""
     identifier, channel = schemas.normalize_identifier(payload.identifier)
 
     existing = _get_user_by_identifier(db, identifier, channel)
@@ -342,6 +369,15 @@ def register(payload: schemas.RegisterRequest, db: Session = Depends(get_db)):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email/phone number already exists",
+        )
+
+    if isinstance(payload, schemas.SignupStartRequest):
+        otp = _issue_signup_otp(db, signup_service.start(db, identifier, channel))
+        return schemas.OTPResponse(
+            message="Enter the code we sent to continue your signup",
+            identifier=identifier,
+            expires_in_seconds=OTP_EXPIRE_MINUTES * 60,
+            debug_otp=_debug_otp(otp, channel),
         )
 
     if _username_taken(db, payload.username):
@@ -352,14 +388,17 @@ def register(payload: schemas.RegisterRequest, db: Session = Depends(get_db)):
 
     # Store (or overwrite) the pending signup — the real account isn't
     # created until the OTP below is verified.
-    pending = (
-        db.query(models.PendingSignup)
-        .filter(models.PendingSignup.identifier == identifier)
-        .first()
-    )
+    pending = signup_service.lock(db, identifier)
     if pending is None:
         pending = models.PendingSignup(identifier=identifier)
         db.add(pending)
+    elif signup_service.is_open(pending):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A signup for this email/phone number is already in progress",
+        )
+    elif pending.session_expires_at is not None:
+        signup_service.reset(pending)  # replaces an expired step-by-step signup
 
     pending.channel = channel
     pending.username = payload.username
@@ -573,7 +612,12 @@ def request_otp(payload: schemas.RequestOTPRequest, db: Session = Depends(get_db
             detail="This OTP purpose is available only through its authenticated account endpoint",
         )
     identifier, channel = schemas.normalize_identifier(payload.identifier)
-    otp = _issue_otp(db, identifier, channel, OTPPurpose(payload.purpose))
+    pending = signup_service.lock(db, identifier) if payload.purpose == "signup" else None
+    if pending is not None and pending.session_expires_at is not None:
+        signup_service.renew(pending)
+        otp = _issue_signup_otp(db, pending)
+    else:
+        otp = _issue_otp(db, identifier, channel, OTPPurpose(payload.purpose))
 
     return schemas.OTPResponse(
         message="OTP sent successfully",
@@ -583,7 +627,7 @@ def request_otp(payload: schemas.RequestOTPRequest, db: Session = Depends(get_db
     )
 
 
-@router.post("/verify-otp", response_model=schemas.TokenResponse)
+@router.post("/verify-otp", response_model=schemas.TokenResponse | schemas.SignupSessionResponse)
 def verify_otp(
     payload: schemas.VerifyOTPRequest,
     db: Session = Depends(get_db)
@@ -608,7 +652,7 @@ def verify_otp(
 
 # ---- MSG91 OTP Widget verification (phone login/signup) ----
 
-@router.post("/verify-msg91-token", response_model=schemas.TokenResponse)
+@router.post("/verify-msg91-token", response_model=schemas.TokenResponse | schemas.SignupSessionResponse)
 def verify_msg91_token(
     payload: schemas.MSG91VerifyTokenRequest,
     db: Session = Depends(get_db),
